@@ -1,0 +1,5 @@
+BLUEPRINT.html
+*.db
+*.db-wal
+*.db-shm
+/bin/

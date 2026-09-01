@@ -1,0 +1,933 @@
+# Fabric — v0 Blueprint (2026-09-01)
+
+A Go-native typed work fabric for *these* machines: omen (RTX 3090), depths-mac (M3 Ultra), the Hetzner box, the Pi island and four armv7s iPads. Declare capabilities and resources, submit work, let the runtime place it with fenced leases, move big data by reference, and keep streams out of the queue.
+
+This document is the spec the ChatGPT plan asked for but never produced (its message [4] admits it). It is grounded in eight research reports under `research/` and in code that already runs here. Where the plan and reality disagree, reality wins and the disagreement is written down.
+
+**Evidence bands** (borrowed from QUASAR-DC §1.1): **[A]** verified locally, with `file:line`. **[B]** verified upstream (release page, docs) on 2026-09-01. **[C]** design decision, not yet tested here.
+
+Reading order: §1 verdict → §4 API → §5 state machine → §17 phases. Everything else is reference.
+
+## 0. Model vs bindings
+
+Two documents live here. The **model** is portable to any fleet of devices, ML APIs, routers and screens; the **bindings** are this fleet's instance of it. A stranger keeps the first column and rewrites the second.
+
+| Model (portable) | Bindings (this fleet) |
+|---|---|
+| §3 concept model · §4 API and errors · §5 task state machine and fenced SQL · §7 stride fair-pick · §8 placement pipeline and §8.5 cost · §9.1 bus interface and §9.4 auth · §10 wire · §11 objects · §12 streams · §13 cells and §13.1 coordinator failover · §14 blocked state · §16 invariants | §2 machines · §6 the two adverts · §7 queue names, weights, quota · §8.2 llama-swap as arbiter · §9.2–9.3 subjects and topology · §15 adapters and iPad mapping · §17 phases · §19 reuse ledger · every timing number |
+
+Evidence that the model is the shape of the problem and not a preference: Ray, Kueue, Temporal, Nomad and Kubernetes converge on the same nouns and the same pipeline (research/03), and this fleet's own code reinvented the same pieces independently before any of this was written: halgw's at-most-once, DeepData's epochs, agentd's leases (research/05, /07, /08).
+
+---
+
+## 1. Verdict
+
+The plan's shape survives. Four of its facts do not, and one of its assumptions about this fleet is wrong:
+
+| Plan said | Reality | Band |
+|---|---|---|
+| Protobuf **Edition 2026** | Not released. protobuf v36.0 (2026-08-20) ships editions 2023 and 2024. Use `edition = "2024"`. | B |
+| **Zenoh** as the first bus | zenoh-go is a 4-month-old cgo wrapper requiring zenoh-c built with an *unstable* API flag, ubuntu-only CI, no shm. Ship **NATS** (pure Go, embeds in-process, KV + object store) as v0 behind a `Bus` interface; Zenoh is the second backend when a video/telemetry firehose is the workload. [research/01] | B |
+| `ObjectRef` "like Ray": durable, locality-aware | Ray objects live in the in-memory object store and are lost on owner death; Ray's locality scheduling applies to tasks only, not actors. The fabric's `ObjectRef` is a cowrie hash over a CAS directory, which is both stronger and simpler. | B |
+| Robots/edge devices run the fabric | Go has no `ios/arm` target. The iPads (armv7s) can never run a Go worker. They are **leaves behind an adapter**, and that adapter (`ipad-lab/host/halgw/halgw.py`) already exists. | A |
+| "Build a durable core" | **agentd already is a single-node fabric worker with correct crash semantics** — journal, dedupe, leases, recovery, durable approvals. It lacks exactly: a wire-level `lease_epoch`, a worker table, and a bus. | A |
+
+**Thesis.** The durable core (agentd), content addressing (cogs/cowrie), epoch fencing (DeepData), a typed error envelope (DeepData `apierror`), a jailed worker envelope (poster-agent), the fleet adapter (halgw), and the VRAM arbiter (llama-swap) all exist. The blueprint adds only what is **genuinely absent** [A, research/07 §"absent"]: the Bus, Queues with admission, the Worker/Capability/Resource registry, and Task typing — and threads one `lease_epoch` through everything.
+
+**One-line equation, localized.** `Fabric = agentd's journal + DeepData's epoch + cowrie's hash + NATS + (new) Queue/Advert/Task`.
+
+---
+
+## 2. The machines this has to be elegant on
+
+| Node | Arch | Compute | Reach | Runs today [A] | Role in fabric |
+|---|---|---|---|---|---|
+| **omen** | Fedora 43 x86_64 | RTX 3090 24 GB (at **97 %** used), 30 GB RAM (swapping) | local, Tailscale `100.108.6.13` | llama-swap :8080 → llama-server :10004 (Qwen3.6-35B), agentd :4244, control-deck :3333, vectordb :4242, mini-exa :8099, parakeet :8084, voice-api :8000, camofox :9377, fleethub :7475 | **Coordinator** (owns SQLite + embedded NATS) and GPU worker |
+| **depths-mac** | macOS 26.4 arm64 | M3 Ultra, 96 GB unified (~72 GB for weights) | `ssh depths-mac`, Tailscale `100.106.156.40` | mlx :8090 (Qwen3.8-27B, streams `reasoning_content`), Llama.app :9931 (gemma-4-26B MoE + vision), LM Studio | Big-model worker; voice lane |
+| **Hetzner** | Linux x86_64 | CPU | public `46.62.210.42` | nginx | Public ingress; NATS hub leaf (phase 7, not v0) |
+| **Pi (vizpi)** | Linux arm64 | CPU | USB gadget `10.55.0.1`, island AP `10.0.40.0/24` | ap-island.sh, emergency leader | Fleet-cell adapter host when pads are on the island |
+| **iPad b/c/d/e** | iOS 8.4.1 armv7s | display sinks | LAN or via Pi, `ssh -J jethrovic@10.55.0.1` | nodehald :7473, noderender :7474, vizspring cast :7476 | **Leaves**, never workers |
+| Fire TV Cube | Fire OS | — | ADB `10.0.0.172:5555` | firetv-mcp | Leaf (display) |
+
+Two facts shape everything below:
+
+1. **VRAM on omen is a contended pool with an existing arbiter.** llama-swap already decides what is resident (`~/.config/llama-swap/config.yaml`, evict costs q36=40 s, L=60 s). The fabric requests residency *through* it; it does not launch a second CUDA process on a guess. [A, research/06]
+2. **Tailscale already solves NAT between omen and the Mac.** v0 does not need the Hetzner hub. The embedded NATS server on omen at `100.108.6.13:4222` is the whole bus until a non-Tailscale node joins. [A: both nodes have Tailscale IPs; C: the decision]
+
+---
+
+## 3. Concept model, mapped to what exists
+
+Eight nouns, five semantics (plan §17, §50). Each row names the thing here that already is, or nearly is, that noun.
+
+| Noun | Definition | Already here [A] | Gap |
+|---|---|---|---|
+| **Identity** | `NodeID`, `WorkerID` (= node + `boot_id`), `TaskID` (ULID), `CellID` | ipad-lab `boot_id` UUID per process (`SceneServer.m:66-72`); agentd `RecoveryConfig.WorkerID` UUID (`recovery.go:32`) | Worker table |
+| **Scope** | Namespace string, `home/`, `fleet/`, `pub/`; affinity hint, not security | — | trivial |
+| **Schema** | Proto descriptor, fingerprinted BLAKE3 | DeepData `api/contract` go:embed registry + drift tests | Swap JSON-Schema for proto descriptors |
+| **Capability** | `name` + attrs + `idempotent` + `risk`/`side_effect` + `timeout` | agentd `core/tool.go:7-14` `Tool{Name, Parameters, Risk, Idempotent, Run}`; control-deck `ToolManifestEntry{risk, sideEffect, timeoutMs, dynamicRisk, redactForLog}` | Merge the two; put on the wire |
+| **Resource** | `Resources map[string]int64` in milli-units/bytes; exclusive units are custom keys with capacity 1 | llama-swap groups (`exclusive`), pad level-10000 window (one owner), single radio | Advertisement |
+| **Message** | Command / Event / Query | halgw verb table: `display.*`/`system.reboot` = Command at-most-once; `power.status` = Query; `touch`/`heartbeat` = Event | Envelope proto |
+| **Task** | Durable, leased, fenced unit of work | agentd `runs` + `run_events` + `TryAcquireLease` (`runlog_sqlite.go:735`) | `lease_epoch`, typed request/result, queue |
+| **Stream** | Flow-controlled sequence with explicit policy | vizspring :7476 cast (`[4B len][1B type][1B flags][8B ts]`), `input.subscribe`, GS1 framing in cogs/glyph | `Stream[T]` + policy |
+| **Object** | `ObjectRef` content-addressed | cowrie multihash SHA-256 canonical bytes (Go module, DeepData dep); ATP `asset.*` sha256 on pads | CAS dir + transfer |
+| **Queue** | Real object: weight, quota, max running | poster-agent `tasks/state.json offline_queue/blocked` (hand-rolled) | Build |
+| **Lease** | `{Owner, Epoch, Until}` | DeepData `election.go:59 LeaderEpoch`, `quorum.go:589 FencingState{CurrentEpoch, ExpiresAt}`; agentd TTL lease; ipad `lease.acquire/renew/release/steal` (TTL, **no epoch on wire**) | Thread epoch through all three |
+| **Cell** | Single-writer stateful identity with a mailbox | fleethub (871 lines of Python that *is* the fleet Cell controller); DeepData leadership | `Spawn` + epoch |
+
+---
+
+## 4. Public API (`package fabric`)
+
+Go 1.25 is installed [A]; it has no generic methods, so every generic entry point is a package-level function taking `*Fabric`. Callers write the type argument (`Do[Reply]`) because `O` is never inferred from a return position [B, research/04 §6].
+
+```go
+package fabric
+
+// ---- open ---------------------------------------------------------------
+
+type Config struct {
+	Node      string        // "omen", "depths-mac"
+	Cell      string        // "home" (v0 has one cell per SQLite file)
+	Bus       BusConfig     // nats: URL or Embedded{Listen: "100.108.6.13:4222"}
+	Store     string        // sqlite path; coordinator only
+	Objects   string        // CAS dir; every node
+	Resources Resources     // advertised total; discovered if zero (nvml / hw.memsize)
+	MaxConcurrency int
+}
+
+func Open(ctx context.Context, cfg Config) (*Fabric, error)
+func (f *Fabric) Close() error
+
+// ---- provide work (worker side) ----------------------------------------
+
+type Capability struct {
+	Name       string            // "llm.generate", "browser.fetch", "display.cast"
+	Attrs      map[string]string // model=qwen3.6, loaded=true, ctx=16384, server=llama-swap
+	Requires   Resources         // per-call reservation (Invariant II)
+	Cost       Cost              // micro-USD; zero for local hardware (§8.5)
+	Idempotent bool              // agentd Tool.Idempotent: safe to re-run after a lost lease
+	Risk       Risk              // read_only | low_write | medium_write | high_write | sensitive | dangerous
+	SideEffect SideEffect        // none | reversible | persistent | external | destructive | security_sensitive
+	Timeout    time.Duration
+	Redact     func(proto.Message) proto.Message // for logs; control-deck redactForLog
+}
+
+// Provide registers h for cap on this worker. I and O are proto messages; their
+// descriptor fingerprints are advertised so the coordinator can refuse a mismatch.
+func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.Context, in I) (O, error)) error
+
+// ProvideStream is Provide for capabilities whose reply is a stream (token streams, frames).
+func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.Context, in I, out Sender[O]) error) error
+
+// ---- the five semantics (caller side) ----------------------------------
+
+// Do: Command. Synchronous, at-most-once, no queue, no lease. Errors are typed (§4.2).
+func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...CallOption) (O, error)
+
+// Submit: Task. Durable, queued, admitted, placed, leased, fenced. Returns immediately.
+func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...TaskOption) (TaskID, error)
+func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error)
+func Watch(ctx context.Context, f *Fabric, id TaskID) (<-chan TaskEvent, error)
+func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error
+
+// Publish / Subscribe: Event. Fire-and-forget; durable only if the topic is declared so.
+func Publish(ctx context.Context, f *Fabric, topic string, ev proto.Message) error
+func Subscribe[E proto.Message](f *Fabric, topic string, h func(context.Context, E)) (Subscription, error)
+
+// Query: read-only request/reply. Never lease-gated, never approval-gated.
+func Query[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Message) (O, error)
+
+// Stream: subscribe to a named flow with an explicit policy (Invariant V).
+func Stream[T proto.Message](ctx context.Context, f *Fabric, name string, pol StreamPolicy) (Receiver[T], error)
+func Broadcast[T proto.Message](f *Fabric, name string, pol StreamPolicy) (Sender[T], error)
+
+// Spawn: Cell. One logical writer, mailbox, epoch-fenced ownership (Invariant IV).
+func Spawn[S any](f *Fabric, name string, init S, h func(ctx context.Context, s *S, msg proto.Message) (proto.Message, error)) (CellHandle, error)
+func Tell(ctx context.Context, f *Fabric, cell string, msg proto.Message) error
+func Ask[O proto.Message](ctx context.Context, f *Fabric, cell string, msg proto.Message) (O, error)
+
+// ---- objects -------------------------------------------------------------
+
+func Put(ctx context.Context, f *Fabric, r io.Reader, schema string) (ObjectRef, error)
+func Get(ctx context.Context, f *Fabric, ref ObjectRef) (io.ReadCloser, error)
+```
+
+Options that matter in v0:
+
+```go
+type TaskOption func(*TaskSpec)
+func Queue(id string) TaskOption            // default "batch"
+func Priority(p int) TaskOption             // within a queue only
+func Attr(k, v string) TaskOption           // capability attribute constraint: model=qwen3.6
+func Needs(r Resources) TaskOption          // override Capability.Requires
+func EstimatedUnits(n int64) TaskOption     // for Cost.Estimate at admission (§8.5); default from the capability
+func MaxCost(micro int64) TaskOption        // caller's own ceiling; BUDGET_EXCEEDED if the estimate exceeds it
+func Inputs(refs ...ObjectRef) TaskOption   // locality hint for placement
+func Idempotency(key string) TaskOption     // unique per queue; duplicate Submit returns the same TaskID
+func Deadline(t time.Time) TaskOption
+func MaxAttempts(n int) TaskOption          // default 3; 1 for non-idempotent capabilities
+func Scope(s string) TaskOption
+
+type CallOption func(*CallSpec)
+func Prefer(node string) CallOption
+func Timeout(d time.Duration) CallOption
+```
+
+### 4.1 Core types
+
+```go
+// Resources is one int64 map, not a struct. Well-known keys: cpu_milli, ram_bytes, gpu_milli,
+// vram_bytes, disk_bytes. Anything else is a custom unit ("window.level10000": 1, "radio.ibss": 1,
+// "printer.mp560": 1). Integers, never floats: Ray rounds to 1e-4 and K8s Quantity is milli for the
+// same reason — 0.1+0.2 GPUs must fit on a 0.3 GPU node. [B, research/03]
+type Resources map[string]int64
+func (r Resources) Fits(in Resources) bool      // ∀k in `in`: in[k] <= r[k]; missing key reads 0
+func (r Resources) Sub(o Resources) Resources
+func (r Resources) Frac(total Resources, k string) float64
+
+// Cost is what a metered capability charges, in micro-USD. Zero for local hardware. §8.5
+type Cost struct {
+	PerCall int64
+	PerUnit int64
+	Unit    string // "token", "second", "image"; "" when PerUnit == 0
+}
+func (c Cost) Estimate(units int64) int64 { return c.PerCall + c.PerUnit*units }
+
+type Lease struct {
+	Owner WorkerID
+	Epoch uint64
+	Until time.Time
+}
+
+type ObjectRef struct {
+	Hash   string // cowrie multihash, "1220<64 hex>" (SHA-256)  — [A] cogs/cowrie SPEC
+	Size   uint64
+	Schema string // proto full name, "" for raw bytes
+}
+
+type StreamPolicy struct {
+	Reliability  Reliability  // Reliable | BestEffort
+	Backpressure Backpressure // Block | DropOldest | KeepLatest
+	Priority     Priority     // Control | Data | Bulk
+	Buffer       int
+}
+
+type TaskEvent struct {
+	TaskID TaskID; Seq uint64; Epoch uint64; Type string; At time.Time; Payload proto.Message
+}
+```
+
+### 4.2 Errors — one vocabulary, taken from DeepData
+
+`internal/apierror/apierror.go:49` [A] is adopted verbatim as the wire error and the Go error:
+
+```go
+type Error struct {
+	Code       string        // LEASE_LOST, ADMISSION_REJECTED, NO_WORKER, WORKER_LOST, TIMEOUT, CANCELLED, BLOCKED, SCHEMA_MISMATCH,
+	                         // INTERRUPTED_NON_IDEMPOTENT, BUDGET_EXCEEDED, UNAUTHORIZED, STALE_COORDINATOR, NOT_FOUND
+	Message    string
+	Hint       string
+	Field      string
+	RequestID  string
+	Retryable  bool
+	RetryAfter time.Duration
+	Docs       string
+}
+func (e *Error) Error() string
+var (
+	ErrLeaseLost         = &Error{Code: "LEASE_LOST", Retryable: false}
+	ErrAdmissionRejected = &Error{Code: "ADMISSION_REJECTED", Retryable: true}
+	ErrNoWorker          = &Error{Code: "NO_WORKER", Retryable: true}
+	ErrWorkerLost        = &Error{Code: "WORKER_LOST", Retryable: true}
+	ErrTimeout           = &Error{Code: "TIMEOUT", Retryable: true}
+	ErrBlocked           = &Error{Code: "BLOCKED"} // awaiting approval or human review
+	ErrBudgetExceeded    = &Error{Code: "BUDGET_EXCEEDED", Retryable: true}  // §8.5; RetryAfter = window reset
+	ErrUnauthorized      = &Error{Code: "UNAUTHORIZED"}                       // §9.4; principal ≠ claimed worker_id
+	ErrStaleCoordinator  = &Error{Code: "STALE_COORDINATOR"}                  // §13.1; worker has seen a higher coord_epoch
+	ErrNotFound          = &Error{Code: "NOT_FOUND"}                          // task unknown to this coordinator
+)
+```
+
+`errors.Is` works on `Code`. Remote failure is visible (Invariant VIII): a `Do` that times out says `TIMEOUT`, a `Do` with no provider says `NO_WORKER`, never a bare `context deadline exceeded`.
+
+---
+
+## 5. Task: state machine, storage, and the fence
+
+### 5.1 States
+
+Eight. The plan's seven plus `blocked`, because agentd's `awaiting_approval` / `needs_review` are load-bearing [A, research/05 §2, §4] and a durable human-in-the-loop state is the difference between a queue and a runtime.
+
+```
+                 ┌──────────────────────────────────────────────────────┐
+                 │                                                      │
+ Submit ──► pending ──admit──► eligible ──assign+ack──► leased ──start──► running ──commit──► succeeded
+              ▲  │                                        │                 │
+              │  │   reaper (lease_until<now, idempotent, attempt<max)      │
+              │  │   fail (retryable, attempt<max)        │                 │
+              └──┼──────── not_before = now + attempt⁴ s ─┴─────────────────┤
+                 │                                                          ├──fail(final) / reaper(attempt>=max)──► failed
+                 │                                                          └──approval needed / non-idempotent interrupted──► blocked
+ Cancel ─────────┴───────── any non-terminal ──────────────────────────────────────────────────────────────────────► cancelled
+                                                                                blocked ──approve/resume──► eligible
+                                                                                blocked ──reject──► failed
+```
+
+Rules:
+- `pending → eligible` is **admission** (queue allows it: max_pending, quota, deadline not passed). `eligible → leased` is **placement** (a worker accepted the reservation). They are separate steps, separate errors (plan §6).
+- Every transition out of `leased`/`running` is **fenced by `lease_epoch`** (Invariant I).
+- A task whose capability is not idempotent and whose lease expired goes to `blocked{reason: INTERRUPTED_NON_IDEMPOTENT}`, not back to `eligible`. This is agentd's `needs_review` rule (`recovery.go:370-443`) and it is what makes crash-resume safe for `system.reboot`, `social.post`, `print.job`.
+- Retries re-enter through `pending`, never straight to `eligible`, so backoff (`not_before = now + attempt⁴ s ± 10 %`, River's curve) and admission both apply again. A bare reaper that requeues immediately is a crash loop with a 5 s period [B, research/02].
+- `cancelled` is best-effort at the worker (context cancel over the bus) and authoritative in the store.
+
+### 5.2 Storage (SQLite v0, coordinator only)
+
+Extends agentd's style (`runlog_sqlite.go:120-241`: WAL, `synchronous=NORMAL`, 5 s busy timeout, migrations by `ALTER TABLE ... ADD COLUMN` ignoring "duplicate column") and intent's discipline (`STRICT`, `CHECK` enums, seq assigned in SQL, not AUTOINCREMENT) [A].
+
+```sql
+CREATE TABLE IF NOT EXISTS queues (
+  queue_id     TEXT PRIMARY KEY,
+  weight       REAL    NOT NULL DEFAULT 1 CHECK (weight > 0),   -- Kueue trap: weight 0 = infinite share
+  pass         REAL    NOT NULL DEFAULT 0,                       -- stride-scheduling pass, §7
+  max_running  INTEGER,                 -- NULL = unbounded
+  max_pending  INTEGER,
+  quota_json   TEXT,                    -- Resources; NULL = unbounded
+  budget_micro      INTEGER,            -- §8.5: micro-USD per window; NULL = unbounded
+  budget_window_ms  INTEGER,
+  spent_micro       INTEGER NOT NULL DEFAULT 0,
+  window_started_at INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS workers (
+  worker_id         TEXT PRIMARY KEY,   -- "<node>/<boot_id>"
+  node              TEXT NOT NULL,
+  boot_id           TEXT NOT NULL,
+  advert            BLOB NOT NULL,      -- proto Advert (caps + resources)
+  total_json        TEXT NOT NULL,      -- Resources
+  last_heartbeat_at INTEGER NOT NULL,   -- unix ms
+  draining          INTEGER NOT NULL DEFAULT 0 CHECK (draining IN (0,1))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id         TEXT PRIMARY KEY,     -- ULID
+  queue_id        TEXT NOT NULL REFERENCES queues(queue_id),
+  capability      TEXT NOT NULL,
+  scope           TEXT NOT NULL DEFAULT '',
+  attrs_json      TEXT NOT NULL DEFAULT '{}',   -- attribute constraints
+  requires_json   TEXT NOT NULL,                 -- Resources to reserve
+  request_fp      BLOB NOT NULL,                 -- blake3 of request descriptor
+  request         BLOB,                          -- proto bytes if <= 64 KiB
+  request_ref     TEXT,                          -- cowrie multihash if spilled
+  inputs_json     TEXT NOT NULL DEFAULT '[]',    -- ObjectRefs for locality
+  idempotency_key TEXT,
+  idempotent      INTEGER NOT NULL CHECK (idempotent IN (0,1)),
+  priority        INTEGER NOT NULL DEFAULT 0,
+  est_cost_micro  INTEGER NOT NULL DEFAULT 0,    -- §8.5: Cost.Estimate at Submit
+  cost_micro      INTEGER,                       -- §8.5: actual, from Complete
+  state           TEXT NOT NULL CHECK (state IN
+                    ('pending','eligible','leased','running','blocked','succeeded','failed','cancelled')),
+  block_reason    TEXT,
+  attempt         INTEGER NOT NULL DEFAULT 0,
+  max_attempts    INTEGER NOT NULL DEFAULT 3,
+  lease_owner     TEXT,
+  lease_epoch     INTEGER NOT NULL DEFAULT 0,    -- monotonic, never reset
+  lease_until     INTEGER,                       -- unix ms
+  reserved_json   TEXT,                          -- Resources actually reserved on lease_owner
+  not_before      INTEGER,                       -- Submit's NotBefore, and the retry backoff
+  deadline        INTEGER,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  finalized_at    INTEGER,
+  result          BLOB,
+  result_ref      TEXT,
+  error_json      TEXT,                          -- fabric.Error
+  trace_json      TEXT NOT NULL DEFAULT '{}',    -- OTel MapCarrier
+  CHECK ((finalized_at IS NULL) = (state NOT IN ('succeeded','failed','cancelled')))   -- River's invariant
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem  ON tasks(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_fetch ON tasks(state, queue_id, priority DESC, not_before, created_at);  -- River's fetch index
+CREATE INDEX IF NOT EXISTS tasks_lease ON tasks(lease_until) WHERE state IN ('leased','running');
+
+-- append-only, epoch-stamped; same dedupe trick as agentd idx_events_dedupe (runlog_sqlite.go:214)
+CREATE TABLE IF NOT EXISTS task_events (
+  task_id     TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  ts          INTEGER NOT NULL,
+  epoch       INTEGER NOT NULL,
+  type        TEXT NOT NULL,      -- SUBMITTED ADMITTED ASSIGNED STARTED PROGRESS RENEWED COMPLETED FAILED BLOCKED RESUMED CANCELLED LEASE_EXPIRED
+  payload_json TEXT,
+  dedupe_key  TEXT,
+  PRIMARY KEY (task_id, seq)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS task_events_dedupe ON task_events(task_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+```
+
+Durability class **A** (journal, fail-closed) for `tasks`/`task_events`; class **C** (rebuildable from heartbeats) for `workers` — the DeepData vocabulary (`docs/ARCHITECTURE.md:14`) [A].
+
+### 5.3 The seven statements that are the protocol
+
+All run on the coordinator, each inside its own `BEGIN IMMEDIATE`, and `now` is always a parameter (River does this; tests become deterministic and the process clock is the DB clock). `RowsAffected() == 1` is the only success signal, exactly as `TryAcquireLease` does today (`runlog_sqlite.go:735-753`) [A]. **Every write a worker triggers carries its epoch — START, RENEW, PROGRESS, COMMIT, FAIL — not just COMMIT.** Temporal checks the task token on heartbeat too; a worker whose heartbeat is rejected cancels its context immediately instead of finishing work nobody will accept [B, research/02].
+
+```sql
+-- ADMIT (pending → eligible). Run per queue by the admission loop, §7.
+UPDATE tasks SET state='eligible', updated_at=:now
+WHERE task_id=:id AND state='pending' AND (not_before IS NULL OR not_before<=:now);
+
+-- LEASE (eligible → leased). Run only after the worker ACKed the reservation (§8).
+UPDATE tasks
+SET state='leased', lease_owner=:worker, lease_epoch=lease_epoch+1, lease_until=:until,
+    attempt=attempt+1, reserved_json=:reserved, updated_at=:now
+WHERE task_id=:id AND state='eligible'
+RETURNING lease_epoch;                       -- the epoch goes in the Assign message
+
+-- START (leased → running, fenced). Worker sends it when the handler actually begins.
+UPDATE tasks SET state='running', updated_at=:now
+WHERE task_id=:id AND lease_epoch=:epoch AND state='leased';
+
+-- RENEW (heartbeat). Worker sends {task_id, epoch}. 0 rows ⇒ worker cancels the attempt's context now.
+UPDATE tasks SET lease_until=:until, updated_at=:now
+WHERE task_id=:id AND lease_epoch=:epoch AND state IN ('leased','running');
+
+-- COMMIT (fenced). 0 rows ⇒ reply LEASE_LOST; the result is discarded.
+UPDATE tasks
+SET state='succeeded', finalized_at=:now, result=:result, result_ref=:ref,
+    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=:now
+WHERE task_id=:id AND lease_epoch=:epoch AND state IN ('leased','running');
+
+-- FAIL (fenced). :retry is computed by the worker from Error.Retryable; backoff_ms = attempt⁴·1000 ± 10 % in Go.
+UPDATE tasks
+SET state        = CASE WHEN :retry AND attempt < max_attempts THEN 'pending' ELSE 'failed' END,
+    not_before   = CASE WHEN :retry AND attempt < max_attempts THEN :now + :backoff_ms END,
+    finalized_at = CASE WHEN :retry AND attempt < max_attempts THEN NULL ELSE :now END,
+    error_json=:err, lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=:now
+WHERE task_id=:id AND lease_epoch=:epoch AND state IN ('leased','running');
+
+-- REAP (every 5 s). Epoch is NOT reset, so a late COMMIT from the dead owner still fails the fence.
+-- Requeues through `pending` with backoff (no jitter here; it is set-based SQL).
+UPDATE tasks
+SET state = CASE
+      WHEN idempotent=0            THEN 'blocked'
+      WHEN attempt >= max_attempts THEN 'failed'
+      ELSE 'pending' END,
+    not_before   = CASE WHEN idempotent=1 AND attempt < max_attempts
+                        THEN :now + attempt*attempt*attempt*attempt*1000 END,
+    finalized_at = CASE WHEN idempotent=1 AND attempt >= max_attempts THEN :now END,
+    block_reason = CASE WHEN idempotent=0 THEN 'INTERRUPTED_NON_IDEMPOTENT' END,
+    error_json   = CASE WHEN idempotent=1 AND attempt >= max_attempts
+                        THEN json_object('code','WORKER_LOST','retryable',0,'message','lease expired after max attempts') END,
+    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=:now
+WHERE state IN ('leased','running') AND lease_until < :now;
+```
+
+This is the shape every system that actually fences uses [B, research/02]: Temporal (`token.Attempt != ai.Attempt` → the completion is rejected), Hatchet (`retry_count` in the runtime row's composite key), go-workflows (`… AND worker = ?`, `rowsAffected != 1` → error), and DeepData's own `FencingState.CurrentEpoch` [A]. River does **not** fence — `JobSetStateIfRunning … WHERE state='running'` lets a rescued-then-reclaimed job be completed by its stale worker — which is the one thing not copied from it. Nothing here is novel; that is the point.
+
+**Timings (v0).** Lease 30 s, renew every 10 s, reap every 5 s, worker heartbeat every 5 s, worker dead after 15 s. These are agentd's numbers (`recovery.go:60-66`) [A] and the Asynq (30 s / 5 s) and Hatchet (4 s / 5 s) ratios [B]. Non-idempotent capabilities get `max_attempts = 1`. **The lease TTL is tied to worker liveness (heartbeat), never to dispatch latency**: Kubernetes removed its assumed-pod TTL after a 30 s bind timeout double-booked nodes (issue #106361) [B, research/03]. Retention, River's numbers: succeeded/cancelled rows deleted after 24 h, failed after 7 d; `task_events` follow their task.
+
+### 5.4 Idempotency on Submit
+
+`Idempotency(key)` maps to the partial unique index. A duplicate `INSERT ... ON CONFLICT(queue_id, idempotency_key) DO NOTHING RETURNING task_id` followed by a `SELECT` returns the existing id. This is the ATP `asset.begin` idempotency and agentd's `approval:<requestID>` dedupe applied to submission.
+
+### 5.5 Why not River / Temporal / Hatchet — and what is copied from them
+
+**Embed nothing** [B, research/02]. No Go library gives SQLite + epoch fencing + this state machine. River's `riversqlite` is experimental and, as above, fences on state only; Temporal, Hatchet, Restate and Inngest need their servers; DBOS is Postgres-only; goqite is SQS-style without an epoch. What *is* lifted, verbatim: River's `finalized_at` CHECK, fetch-index shape, `attempt⁴ ± 10 %` backoff and 24 h / 7 d retention; goqite's claim shape (`UPDATE … WHERE task_id = (SELECT … ORDER BY … LIMIT 1) RETURNING *`, no `SKIP LOCKED` needed with one writer); Temporal's rule that the token is checked on heartbeat.
+
+**Driver: `modernc.org/sqlite` v1.57.0** — cgo-free, SQLite 3.53.3 (`RETURNING` needs ≥ 3.35), linux/arm64 + darwin/arm64, the driver River tests against, **and already what agentd pins** (`agentd/go.mod:9`) [A]. Connection discipline from River and goqite: WAL, `busy_timeout` 5 s, `_txlock=immediate` (turns the deferred→write upgrade `SQLITE_BUSY` into a wait), one `*sql.DB` with `SetMaxOpenConns(1)` for all writes, a second read-only pool for `Watch` and queries. Never run a handler inside a store transaction. Never build the DSN from user input (`_pragma=` values execute unvalidated).
+
+Postgres is the phase-8 driver swap; the statements above survive it unchanged except for `FOR UPDATE SKIP LOCKED` in the claim subquery, and the Postgres server clock replaces `:now`.
+
+---
+
+## 6. Workers: registration, advertisement, heartbeat
+
+```go
+// proto/fabric/v0/worker.proto
+message Advert {
+  string worker_id = 1;          // "<node>/<boot_id>"
+  string node = 2;
+  string boot_id = 3;            // new per process start; a changed boot_id invalidates every reservation (ipad-lab rule)
+  string build = 4;              // git describe of the worker binary
+  Resources total = 5;
+  Resources free = 6;            // refreshed on heartbeat; hint, not reservation ledger
+  repeated Capability caps = 7;
+  uint32 max_concurrency = 8;
+  bool draining = 9;
+}
+message Capability {
+  string name = 1;
+  map<string,string> attrs = 2;  // model, loaded, ctx, quant, server, hwaccel ...
+  Resources requires = 3;
+  bool idempotent = 4;
+  string risk = 5;
+  string side_effect = 6;
+  uint32 timeout_ms = 7;
+  bytes request_fp = 8;          // blake3(FileDescriptorProto) of the request type's file
+  bytes reply_fp = 9;
+  Cost cost = 10;                // §8.5; absent = free
+}
+message Cost { int64 per_call_micro = 1; int64 per_unit_micro = 2; string unit = 3; }
+message Resources { map<string,int64> units = 1; }   // cpu_milli, ram_bytes, gpu_milli, vram_bytes, disk_bytes, custom…
+```
+
+**Lifecycle.**
+1. `Open` discovers `Resources` if zero: NVML on Linux (`go-nvml`, cgo behind a build tag), `hw.memsize` × 0.75 on Apple Silicon, `/proc/meminfo` on Jetson, `gpu: 0` otherwise [B, research/04 §3].
+2. Every `Provide` appends a `Capability`; adapters refresh dynamic attrs (`loaded`, `vram_free`) on a ticker.
+3. The worker `Announce`s its `Advert` into the bus KV bucket `FABRIC_WORKERS` (key = worker_id, TTL 15 s) every 5 s. The coordinator `Watch`es the bucket and upserts `workers`. **A worker that stops heartbeating disappears from placement in ≤15 s; its leases expire on their own clock (30 s).**
+4. `draining=true` stops new assignments; running tasks finish.
+5. Advertised attributes are matched exactly on strings and `>=` on integers parsed from strings (`ctx>=32768`). `loaded` and `free` are **hints**; the reservation ledger (§8.3) is the truth.
+
+**The two adverts that exist today, in fabric terms** [A, research/04 §4, research/06]:
+
+```yaml
+node: omen
+resources: {cpu_milli: 16000, ram_bytes: 32212254720, gpu_milli: 1000, vram_bytes: 25769803776}
+caps:
+  - {name: llm.generate, attrs: {server: llama-swap, model: qwen3.6,    ctx: 16384,  loaded: true,  swap_cost_s: 40}, requires: {vram_bytes: 17800000000}}
+  - {name: llm.generate, attrs: {server: llama-swap, model: qwen3.5-35b, ctx: 49152, loaded: false, swap_cost_s: 60}, requires: {vram_bytes: 21000000000}}
+  - {name: llm.generate, attrs: {server: llama-swap, model: qwen3.5-9b,  ctx: 262144, loaded: false, vision: true},   requires: {vram_bytes: 5800000000}}
+  - {name: audio.transcribe, attrs: {server: parakeet, model: nemotron-3.5-asr-0.6b, streaming: true}, requires: {vram_bytes: 1200000000}}
+  - {name: browser.fetch,    attrs: {server: camofox}, requires: {ram_bytes: 1073741824}, idempotent: true}
+  - {name: vector.search,    attrs: {server: vectordb}, idempotent: true}
+  - {name: search.local,     attrs: {server: mini-exa}, idempotent: true}
+  - {name: tts.speak,        attrs: {server: voice-api, engine: chatterbox}}
+  - {name: image.generate,   attrs: {server: comfyui, preset: flux2-klein}, requires: {vram_bytes: 9000000000}}
+  - {name: agent.run,        attrs: {runtime: agentd}, requires: {}, idempotent: false, risk: high_write}
+node: depths-mac
+resources: {cpu_milli: 32000, ram_bytes: 103079215104, gpu_milli: 1000, vram_bytes: 77309411328, accel.metal: 1}
+caps:
+  - {name: llm.generate, attrs: {server: mlx, model: qwen3.8-27b, quant: 4bit, loaded: true, reasoning_stream: true}, requires: {vram_bytes: 16000000000}}
+  - {name: llm.generate, attrs: {server: llama-app, model: gemma-4-26b-a4b, vision: true, loaded: true},        requires: {vram_bytes: 18000000000}}
+  - {name: voice.stt, ...}, {name: voice.llm, ...}
+```
+
+---
+
+## 7. Queues and admission
+
+Four queues seeded on first boot. Weights are the plan's numbers; the quota is the local fact that makes them real:
+
+| queue | weight | max_running | quota | who |
+|---|---|---|---|---|
+| `interactive` | 10 | 4 | — | `Do` never queues; this is for `Submit` from a human-facing surface (control-deck, voice) |
+| `agents` | 5 | 8 | — | agentd runs, delegated agent jobs |
+| `batch` | 1 | 2 | `vram_bytes: 24 GB` on omen | ltx-video, kohya, autokernel, strata |
+| `background` | 0.25 | 1 | `cpu_milli: 4000` | scrapers, ingest, OCR |
+
+**Admission loop (every 500 ms, coordinator).** For each queue: count `running+leased`; if `< max_running` and the sum of `reserved_json` over its running tasks plus the candidate's `requires_json` fits the quota, move the oldest highest-priority `pending` to `eligible`. Otherwise the task stays `pending` and `Watch` reports `ADMISSION_REJECTED{retryable, retry_after}` — visibly (Invariant VIII), not silently.
+
+**Fair pick across queues (v0): stride scheduling, Temporal's matcher** [B, research/03]. Kueue's weighted dominant-resource share, YARN's fair scheduler, Slurm's fair-tree and Temporal's Priority & Fairness (GA 2026-05-05, server v1.31.0) all reduce to "serve the queue with the lowest served/weight". Temporal's form is the cheapest: one `pass` column per queue, O(1) per dispatch.
+
+```sql
+-- PICK: the live, under-quota queue with the smallest pass
+SELECT queue_id FROM queues q
+WHERE EXISTS (SELECT 1 FROM tasks WHERE queue_id=q.queue_id AND state='eligible')
+  AND <under max_running and quota, §7 admission>
+ORDER BY pass LIMIT 1;
+
+-- after each dispatch from q   (STRIDE = 1<<20; cost = 1)
+UPDATE queues SET pass = pass + (1048576.0 * :cost) / weight WHERE queue_id=:q;
+
+-- on Submit into a queue that had no pending/eligible work: idle queues bank no credit
+UPDATE queues SET pass = MAX(pass, (SELECT MIN(pass) FROM queues q2
+   WHERE EXISTS (SELECT 1 FROM tasks WHERE queue_id=q2.queue_id AND state IN ('pending','eligible'))))
+WHERE queue_id=:q;
+```
+
+Within a queue the order is `priority DESC, not_before, created_at` — strict priority tiers first, exactly Temporal's `(priority, pass, id)`. Weight 10 vs 1 yields a 10:1 dispatch ratio.
+
+```
+// ponytail: cost = 1 (count-weighted). Set cost = reserved vram_bytes / GiB when `batch`
+// starves `agents` off the GPU; that turns it into dominant-resource fairness with no new column.
+```
+
+---
+
+## 8. Placement v0: Filter → Score → Reserve → Lease
+
+Push model with a reservation handshake. The coordinator sees every advert and chooses; the worker's ACK is the reservation (Invariant II). A worker that self-claims cannot know about residency on other nodes; a coordinator that assigns without an ACK cannot know the worker's ledger is still valid. Both halves are needed.
+
+The whole cycle — PICK (§7), filter, score, the ACK round-trip, LEASE — runs in **one coordinator goroutine, serially**; the Kubernetes framework does the same ("scheduling cycles are run serially, binding cycles may run concurrently") and Nomad funnels every plan through one leader applier [B, research/03]. Free capacity is **derived from `reserved_json` over leased/running rows at the top of every cycle, never cached in memory**: an in-memory "assumed" reservation with its own expiry is exactly the K8s bug that double-booked nodes (#106361). With one coordinator and one SQLite writer there is no other race to close; a second coordinator would need a `version` CAS on `workers`, and v0 does not have a second coordinator.
+
+```go
+func place(t *Task, ws []*Worker) (*Worker, error) {
+	var cands []*Worker
+	for _, w := range ws {                                   // FILTER
+		if w.draining || now-w.lastHeartbeat > 15*time.Second { continue }
+		c, ok := w.cap(t.capability, t.attrs)                // name exact, attrs exact / >=
+		if !ok { continue }
+		if !bytes.Equal(c.RequestFP, t.requestFP) { continue } // SCHEMA_MISMATCH surfaced in Watch
+		if !w.free().Fits(t.requires) { continue }           // free = total - Σ reserved (ledger, not hint)
+		cands = append(cands, w)
+	}
+	if len(cands) == 0 { return nil, ErrNoWorker }
+	sort.SliceStable(cands, func(i, j int) bool { return score(t, cands[i]) > score(t, cands[j]) })
+	// ponytail: strict best-first. Ray's DEFAULT strategy picks randomly among the top-k to avoid
+	// herding; add that when there are >3 interchangeable nodes, which there are not.
+	for _, w := range cands {                                // RESERVE
+		ack, err := bus.Request(ctx, "fabric.home.task.assign."+w.id, marshal(Assign{t, epoch: t.epoch+1, ...}), 2*time.Second)
+		if err == nil && ack.Accepted { return w, nil }      // then LEASE (§5.3) with the epoch the worker was told
+	}
+	return nil, ErrNoWorker
+}
+
+func score(t *Task, w *Worker) (s float64) {
+	c := w.cap(t.capability, t.attrs)
+	if c.attrs["loaded"] == "true"        { s += 50 }        // residency: a cold swap on omen costs 40–60 s [A]
+	s += 30 * fracOfInputsOn(w, t.inputs)                    // locality: ObjectRefs already in w's CAS
+	if t.scope != "" && strings.HasPrefix(t.scope, w.node)   { s += 20 } // scope affinity
+	s -= 20 * float64(w.running) / float64(w.maxConcurrency) // load
+	s -= 10 * (1 - w.free().Frac(w.total, "vram_bytes"))     // VRAM pressure
+	return
+}
+```
+
+### 8.1 Why residency dominates
+On omen, `qwen3.6` resident vs `qwen3.5-35b` cold is a 60 s difference on a 5 s call. On the Mac, everything is resident and the score is flat, so locality and load decide. This one term is the entire "local model routing becomes capability resolution" of plan §34, and it is why `ModelPreset` gains `Resident bool` + `LoadCostSec int` (research/05 §C) [A].
+
+### 8.2 The llama-swap adapter is the VRAM arbiter, not the fabric
+`adapters/llamaswap` advertises one `llm.generate` per configured model, reads `GET /running` for `loaded`, and reserves `requires.vram_bytes` = the model's file size + KV estimate. If placement picks a non-resident model, the adapter's handler makes the request and llama-swap swaps; the fabric never runs `nvidia-smi` to decide. Eviction cost lives in the advert (`swap_cost_s`) so the score can see it. This is Invariant XI (§16).
+
+### 8.3 Reservation ledger on the worker
+`worker/ledger.go`: `map[TaskID]Resources`, `free = total − Σ`. `Assign` is accepted iff `free.Fits(requires)` **at the worker** — the coordinator's view may be stale by one heartbeat. The ledger is cleared for a task on COMMIT/FAIL ack, or when the worker's own renew fails (lease lost ⇒ release locally, abort the handler via context).
+
+### 8.4 Gang / topology
+Not in v0. When needed [B, research/03]: `Gang{Count, Per Resources, Strategy PACK|SPREAD}` on `Submit`, a `group_id` column on `tasks`, and **one all-or-nothing transaction** — snapshot free capacity per feasible node, walk the slots in strategy order (PACK: most-used node first; SPREAD: round-robin), `ROLLBACK` the moment a slot has no home. That is Volcano's Statement pattern (`stmt.Allocate` per task, `Commit` if `JobReady` else `Discard`); in SQLite a statement is just a transaction. Kueue's `waitForPodsReady` is a timeout heuristic, not gang, and must not be mistaken for it. Only ltx-video + a second GPU would need this here, and there is no second GPU.
+
+If this ever delegates to Kueue, a task maps onto its Workload as a field mapping, not a rewrite: `{queueName, priority, podSets[{count, resources}]}`; states `Pending → QuotaReserved → Admitted → Finished | Evicted`; `blocked` is an AdmissionCheck answering `Pending`.
+
+### 8.5 Cost and metered capabilities
+
+Residency and locality are the right score for GPUs and the wrong one for a metered API. An OpenAI or fal capability is always "resident", has no locality, and costs money per call. Three additions make such capabilities first-class without a second scheduler:
+
+1. **Advertised cost.** `Capability.Cost{PerCall, PerUnit, Unit}` in micro-USD (§4.1, §6). Local hardware advertises zero; electricity is not modelled.
+2. **Budget is admission.** `queues.budget_micro` per `budget_window_ms` (NULL = unbounded). At `Submit` the coordinator stores `est_cost_micro = Cost.Estimate(EstimatedUnits)`; admission adds it to the queue's `spent_micro` for the current window and refuses to admit when the sum would exceed the budget. The task stays `pending` with `BUDGET_EXCEEDED{retry_after: window reset}`, visibly (Invariant VIII). `Complete.cost_micro` carries the actual; the counter is corrected from actual on completion. Budget lives on the queue because the queue is already the unit of policy; `MaxCost` is the caller's own ceiling and is checked at `Submit`.
+3. **Cost in the score.** `s -= 25 * est_cost / max(est_cost over candidates)`. A free local model beats a paid API when both fit; the paid API wins when the local model is not resident and the caller's `Deadline` is tighter than the swap cost.
+
+**Rate limits are not a resource.** A metered API's concurrency limit is a custom resource (`api.openai.inflight: 50`) and is reserved like any other. Its requests-per-minute limit is the adapter's to enforce by making the handler wait; a token bucket in the scheduler would be a second scheduler. Latency is an attribute, not a score term: adapters advertise `latency_ms_p50` and callers that care constrain on it.
+
+```go
+// ponytail: one window counter per queue, reset when now - window_started_at > budget_window_ms.
+// Add a sliding window when a burst at the window edge shows up in the bill, not before.
+```
+
+---
+
+## 9. Bus
+
+NATS v0, Zenoh later, both behind one interface; the comparison and the exact library versions are in research/01 [B].
+
+### 9.1 Interface (what Zenoh must later satisfy)
+
+```go
+type Bus interface {
+	Request(ctx context.Context, subject string, data []byte, timeout time.Duration) ([]byte, error)
+	Publish(ctx context.Context, subject string, data []byte) error
+	Subscribe(subject, queueGroup string, h func(Msg)) (Sub, error)                // core, best-effort
+	DurablePublish(ctx context.Context, subject string, data []byte) error          // JetStream / advanced pub
+	DurableSubscribe(subject, consumer string, h func(Msg) error) (Sub, error)       // ack-based
+	Announce(ctx context.Context, key string, val []byte, ttl time.Duration) error   // liveness
+	Watch(prefix string, h func(key string, val []byte, gone bool)) (Sub, error)
+	PutObject(ctx context.Context, name string, r io.Reader) error                   // blob transfer
+	GetObject(ctx context.Context, name string) (io.ReadCloser, error)
+}
+```
+
+| Method | NATS (v0) | Zenoh (later) |
+|---|---|---|
+| Request | `nc.Request` / `m.Respond` | Queryable + Get |
+| Publish/Subscribe | core NATS, queue groups | Put / DeclareSubscriber |
+| Durable* | JetStream stream + consumer | advanced pub/sub w/ history |
+| Announce/Watch | JetStream KV, per-key TTL, `Watch` | Liveliness token + subscriber |
+| Put/GetObject | JetStream Object Store | none — HTTP fallback |
+
+### 9.2 Subject layout (v0, `cell = home`)
+
+```
+fabric.home.cmd.<capability>              request/reply, queue group "<capability>"     Do
+fabric.home.qry.<capability>              request/reply                                  Query
+fabric.home.evt.<topic>                   core pub/sub; JetStream stream FABRIC_EVT for declared-durable topics
+fabric.home.task.submit                   request → coordinator                          Submit
+fabric.home.task.assign.<worker_id>       request → worker: Assign / AssignAck           §8
+fabric.home.task.renew                    publish → coordinator: Renew{task_id, epoch}
+fabric.home.task.complete                 request → coordinator: Complete{task_id, epoch, result|ref|error}
+fabric.home.task.cancel.<worker_id>       publish → worker
+fabric.home.task.ev.<task_id>             JetStream FABRIC_TASK_EV (Watch / Await)
+fabric.home.stream.<name>                 core (BestEffort) or JetStream FABRIC_STREAM_<name> (Reliable)
+fabric.home.cell.<name>                   request/reply; exactly one subscriber = the epoch holder
+KV  FABRIC_WORKERS   key <worker_id>      Advert, TTL 15 s
+KV  FABRIC_CELLS     key <name>           {owner, epoch, until}; CAS on revision = the Cell lease
+OBJ FABRIC_OBJECTS   name <multihash>     content-addressed blobs (chunked)
+```
+
+Capability identity never contains a host (Invariant VI): `vision.detect` is a subject, not `10.0.0.4:7000`. `Do` with no subscriber gets NATS's no-responders error in one round trip ⇒ `NO_WORKER`.
+
+### 9.3 Topology
+
+- **v0:** `fabricd` on omen embeds `nats-server` (`server.NewServer(&server.Options{JetStream: true, Host: "100.108.6.13", Port: 4222})`) [B]. Workers dial `nats://100.108.6.13:4222` over Tailscale. Local `Do` on omen never leaves the process (Invariant VII — `Open` with `Bus: Embedded` also serves in-process).
+- **Phase 7:** Hetzner runs a plain `nats-server` hub; omen's embedded server becomes a **leaf node** dialing out (`leafnodes.remotes`); JetStream `domain = "home"`. Public ingress capabilities (`publish.static`, `http.ingress`) advertise from Hetzner.
+- **Fleet cell:** the Pi cannot be a JetStream leaf reliably over the USB gadget; it runs `fabric-worker` with `adapters/halgw` and dials omen when the island has a path, otherwise the island is its own cell with its own SQLite (leader/emergency split already exists in `host/leader/leader.py`) [A].
+
+### 9.4 Who may speak on the bus
+
+v0 trusts Tailscale membership. That is fine on one desk and wrong the moment a router, a rented box or a third-party device joins. One step up, and all of it NATS configuration rather than fabric code [B, research/01]:
+
+- **Every bus principal is an nkey.** `fabric enroll <node>` on the coordinator mints a user credential (`.creds`) under the fabric account; the worker loads it at `Open`. The `worker_id` a message claims must equal the identity of the connection that sent it. The coordinator rejects a mismatch with `UNAUTHORIZED` and records it as a `task_events` row, because a mismatch is either a bug or an intruder and both deserve a journal entry.
+- **Permissions are per principal, least privilege.** Worker `W` may subscribe `fabric.<cell>.task.assign.W` and `fabric.<cell>.task.cancel.W`, publish `fabric.<cell>.task.{renew,progress,complete,fail}` and `_INBOX.>`, and write only key `W` in `FABRIC_WORKERS`. A client may publish `task.submit` and subscribe `task.ev.>`. Only the coordinator publishes `task.assign.*` or writes `FABRIC_CELLS`.
+- **Unmanaged devices never hold a credential.** Routers, pads, cameras and cloud APIs are leaves behind an adapter that does (Invariants VI, XII); the adapter's credential is scoped to the capabilities it advertises.
+- **In-process bus:** no auth, by construction. **Zenoh later:** its ACL config generated from the same principal table. **Hetzner (phase 7):** TLS on the leaf connection; nkeys identify *inside* TLS, they do not replace it.
+
+The principal table is one file, `fabricd`'s `auth.json` (nkey → worker_id → allowed capabilities), and rotation is `fabric enroll --rotate <node>`. No new package: `bus/nats` passes the credential, and the coordinator checks the identity claim before every fenced statement.
+
+---
+
+## 10. Wire: Protobuf 2024 + fingerprints + OTel
+
+`buf v1.72.0`, `google.golang.org/protobuf v1.36.12`, `edition = "2024"` [B]. One module `proto/fabric/v0/`. `buf breaking` against `main` in CI is Invariant IX.
+
+```proto
+edition = "2024";
+package fabric.v0;
+import "google/protobuf/timestamp.proto";
+
+enum Kind { KIND_UNSPECIFIED = 0; COMMAND = 1; EVENT = 2; QUERY = 3; TASK = 4; STREAM = 5; }
+
+message Envelope {
+  string id = 1;                       // ULID
+  Kind kind = 2;
+  string capability = 3;               // or topic / stream / cell name
+  string scope = 4;
+  bytes  schema_fp = 5;                // blake3-256(FileDescriptorProto, deterministic)
+  string type_name = 6;                // proto full name, for debugging / protojson
+  map<string,string> trace = 7;        // OTel MapCarrier — no adapter needed
+  bytes  payload = 8;                  // <= 64 KiB inline
+  string payload_ref = 9;              // cowrie multihash when spilled
+  string caller = 10;                  // worker_id or "user:<name>"
+  google.protobuf.Timestamp sent_at = 11;
+}
+
+message Assign    { string task_id = 1; uint64 epoch = 2; google.protobuf.Timestamp lease_until = 3; Envelope task = 4; Resources reserve = 5; uint64 coord_epoch = 6; }
+message AssignAck { string task_id = 1; uint64 epoch = 2; bool accepted = 3; string reason = 4; Resources free = 5; }
+message Renew     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
+message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6; }
+message Error     { string code = 1; string message = 2; string hint = 3; string field = 4; string request_id = 5; bool retryable = 6; uint32 retry_after_ms = 7; string docs = 8; }
+message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; string note = 4; }
+```
+
+**Fingerprint** [B, research/04 §5]:
+
+```go
+fdp := protodesc.ToFileDescriptorProto(m.ProtoReflect().Descriptor().ParentFile())
+b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(fdp)
+fp := blake3.Sum256(b)   // github.com/zeebo/blake3 — has NEON, lukechampine's does not
+```
+
+Stable across builds, changes on any edit to the `.proto` file. Advert carries it per capability; placement compares (§8). Mismatch is a filtered-out worker plus a `SCHEMA_MISMATCH` event, not a silent misroute.
+
+**Tracing** [B]: `propagation.NewCompositeTextMapPropagator(TraceContext{}, Baggage{})` injects into `env.Trace` on send and extracts on receive; every handler runs under `tracer.Start(ctx, "fabric."+kind, WithSpanKind(Server))`. `go.opentelemetry.io/otel v1.46.0`, pin 1.47.0 when final. Task events carry `trace_json` so `Await` on another process still joins the trace.
+
+**Codecs**: proto and raw bytes. Nothing else (plan §21). Debug output via `protojson` with `UseProtoNames`.
+
+---
+
+## 11. Objects
+
+`ObjectRef.Hash` is a **cowrie multihash** (SHA-256 of canonical bytes, `1220…` hex) [A, cogs/cowrie SPEC.md]. Not BLAKE3 for object identity, because the four-language conformance suite, DeepData's WAL codec and the pads' ATP `sha256:` ids already agree on SHA-256. BLAKE3 is used where speed matters and nothing else has to agree: schema fingerprints and the CAS integrity check on read. Two hashes, two jobs, written down once.
+
+**Local CAS** (`object/cas.go`, every node): `objects/<hex[0:2]>/<hex[2:]>`, write to temp + `rename`, verify on read. A `Shard` container (cogs/shard, role `0x04` manifest) bundles a task's multi-file result into one ObjectRef.
+
+**Transfer** (v0): `Bus.PutObject`/`GetObject` → JetStream object store, chunked. `Get` checks local CAS first, then the bus, then (fleet) ATP `asset.pull{id, from}` via halgw. Placement's locality term (§8) reads `inputs_json` against each worker's CAS index, which workers publish as a bloom filter in the advert's `attrs["cas.bloom"]`. *ponytail: bloom in the advert, upgrade to a KV index when adverts exceed 64 KiB.*
+
+**Spill rule**: any `Envelope.payload` > 64 KiB is written to CAS and sent as `payload_ref`. The coordinator stores at most 64 KiB per task row. Invariant III holds by construction, and phase-3's test asserts it by byte-counting the coordinator.
+
+---
+
+## 12. Streams
+
+`Stream[T]`/`Broadcast[T]` map a `StreamPolicy` onto the bus:
+
+| Reliability | Backpressure | NATS mapping | Example |
+|---|---|---|---|
+| BestEffort | KeepLatest | core subject, receiver keeps a 1-slot buffer | camera frames, cast to a pad, `sensor` events |
+| BestEffort | DropOldest | core subject, ring buffer of `Buffer` | telemetry |
+| Reliable | Block | JetStream stream + pull consumer, explicit ack | token stream from `llm.generate`, transcripts |
+
+`ProvideStream` handlers get a `Sender[O]` whose `Send` respects the policy; a Reliable stream's `Send` blocks when the consumer is behind (Invariant V: no accidental unbounded queues). The :7476 cast wire is *not* re-encoded onto NATS; `adapters/halgw` exposes it as a `Broadcast[H264AU]` with BestEffort/KeepLatest and the last-connection-wins semantics the pad already has [A, research/08 §6]. Timestamps in the pad's clock stay the pad's problem (three clock domains, §15.6).
+
+Token streaming for `llm.generate` is the first Reliable stream, and it replaces agentd's non-streaming `llm_client.go:142` [A, research/05 §6].
+
+---
+
+## 13. Cells
+
+A Cell is a named single-writer with a mailbox and an epoch-fenced lease in `FABRIC_CELLS`:
+
+1. `Spawn` tries `KV.Create(name, {owner, epoch: prev+1, until})` (CAS on revision). Winner subscribes `fabric.home.cell.<name>`; losers watch and retry when the key expires.
+2. Every `Ask`/`Tell` reply carries the responding epoch; a caller that sees a lower epoch than it last saw gets `LEASE_LOST` from the old holder's perspective.
+3. State is a value the handler mutates; the Cell snapshots it to CAS every N messages (agentd `snapshots` pattern) and the next holder restores from the latest snapshot.
+
+**First Cell: the fleet controller.** `host/hub/fleethub.py` (871 lines) is already this — holds 60 s controller leases on pads, patrols, arbitrates ownership of the level-10000 window, hands off cast [A]. Rewritten as a Go Cell it gains the one thing it lacks: an epoch on the wire to noderender, so a controller that was paused past its lease cannot issue `scene.present` after a new controller took over. That requires a small noderender change (`lease.acquire` returns and `scene.*` verbs accept `epoch`) and is the only iOS-side code in this blueprint [C].
+
+**The `viznode-fleet-smoke.timer` incident** (stole leases from the hub every 30 min, disabled) [A, research/05 §E] is the concrete failure Cells prevent: two controllers on one resource.
+
+### 13.1 The coordinator is itself a Cell
+
+v0 runs one `fabricd`, on omen, and its SQLite file is the truth. That is a single point of failure: acceptable on a desk, not in a fleet someone else runs. The failover design costs v0 one field and is the phase-8 build:
+
+1. **Leadership is a Cell lease.** `fabricd` holds `FABRIC_CELLS/coord.<cell>` as `{owner, coord_epoch, until}` under the same CAS rule as any Cell. A standby `fabricd` watches the key.
+2. **`coord_epoch` rides on every coordinator-originated message** (`Assign`, `Cancel`). A worker remembers the highest `coord_epoch` it has seen in KV and refuses anything lower with `STALE_COORDINATOR`. This is the task fence lifted one level: a partitioned old leader can still write its own SQLite, and no worker will act on it. *This one field is in v0's proto from day one so that phase 8 is a config change, not a wire change.*
+3. **The store is replicated, not shared.** Continuous WAL shipping from leader to standby, Litestream as a library (`github.com/benbjohnson/litestream`) into the bus's object store or plain rsync over Tailscale. On takeover the standby restores the latest replica, bumps `coord_epoch`, and runs REAP once so every lease from the old epoch is re-judged on its own clock.
+4. **What is lost:** submissions and completions inside the replication lag. RPO is the lag, seconds. A client whose `Submit` was acknowledged by the old leader and then lost gets `NOT_FOUND` on `Await`; its idempotency key makes the resubmit safe. A lost completion re-runs if idempotent and lands in `blocked` if not, the same rule as a lease expiry.
+5. **RTO** is lease TTL plus restore time, tens of seconds. Nothing hot-fails-over. A fleet that needs sub-second coordinator failover needs Postgres and two `fabricd` behind it, which is the other phase-8 option and the same statements (§5.5).
+
+The tests that make this real: partition the leader with `iptables`, assert the standby takes over within RTO, assert every worker refuses the old leader's next `Assign`, assert no task has two `COMPLETED` events.
+
+---
+
+## 14. Risk, approvals, and the blocked state
+
+Adopt control-deck's two-axis model (`RiskLevel` × `SideEffectKind`) and its fail-closed gate [A, `lib/approvals/gate.ts:207`]: unknown or side-effecting capabilities are denied on gate failure, read-only ones pass. agentd's flat `ToolRisk` is retired in favor of it (Rule 7: the deck's model is newer and tested against real tools).
+
+Approval is a **Task state**, not a broker object. When a handler calls `fabric.RequireApproval(ctx, reason)`:
+1. Coordinator writes `task_events{type: BLOCKED, dedupe_key: "approval-req:<task>:<attempt>"}`, sets `state='blocked'`, and the worker releases its reservation and returns. The lease lapses; nothing holds VRAM while a human thinks.
+2. `POST /tasks/<id>/approve` writes `RESUMED` under `dedupe_key: "approval:<id>"` and sets `eligible`. Replay reads the decision instead of asking twice.
+
+This is `agent_loop.go:612` + `server.go:1187` [A] lifted one level up, and it survives reboots for the same reason. hermes-agent's `DANGEROUS_PATTERNS` table and permanent allowlist [A, research/07] become the `dynamicRisk` function for `tool.bash`.
+
+---
+
+## 15. Adapters (the elegant-in-real-life part)
+
+An adapter is a Go package with one `Register(f *fabric.Fabric, cfg)` that calls `Provide` a few times. No manager layer. The first five are chosen because they are already running and already HTTP [A, research/06 §"cheapest"]:
+
+| Adapter | Capability | Backend | Idempotent | Notes |
+|---|---|---|---|---|
+| `adapters/llamaswap` | `llm.generate` (+stream) | `:8080` OpenAI, `/running` for residency | yes | one Provide per model in `config.yaml`; advert `loaded`, `swap_cost_s`; this is the VRAM arbiter |
+| `adapters/camofox` | `browser.fetch` | `:9377` | yes | zero GPU; the day-one smoke worker |
+| `adapters/parakeet` | `audio.transcribe` (stream) | `:8084` | yes | input as `ObjectRef` (audio never inline) |
+| `adapters/voiceapi` | `tts.speak`, `tts.clone` | `:8000` chatterbox; `coqui_tts.py` as second backend | yes | proves one capability, two backends |
+| `adapters/vectordb` + `miniexa` | `vector.search`, `search.local` | `:4242`, `:8099` | yes | Query, not Task |
+| `adapters/comfy` | `image.generate`, `image.edit`, `upscale` | ComfyUI HTTP | yes | control-deck presets table as attrs |
+| `adapters/mlx` / `llamaapp` | `llm.generate` on depths-mac | `:8090`, `:9931` | yes | `reasoning_stream=true` attr |
+| `adapters/agentd` | `agent.run` | in-process (same binary) or `:4244` | **no** | a run is a Task in queue `agents`; tool calls become `Do`; approvals become `blocked` |
+| `adapters/halgw` | `display.show`, `display.cast`, `scene.present`, `asset.put`, `sensors.*`, `camera.ptz` | nodehald/noderender/vizspring via `halgw.py` semantics | **no** for Commands | at-most-once, never retried (Invariant XII); Query verbs never lease-gated |
+| `adapters/deck` | exposes the fabric as MCP tools | control-deck `/api/tools/catalog` | — | the deck's `ToolManifestEntry` is generated from `Capability` |
+
+### 15.1 Day one, end to end (40 lines)
+
+```go
+// cmd/fabric-worker/main.go — on omen
+f, _ := fabric.Open(ctx, fabric.Config{Node: "omen", Cell: "home", Bus: fabric.Embedded("100.108.6.13:4222"), Store: "~/.local/share/fabric/home.db", Objects: "~/.local/share/fabric/cas"})
+camofox.Register(f, camofox.Config{URL: "http://127.0.0.1:9377"})
+llamaswap.Register(f, llamaswap.Config{URL: "http://127.0.0.1:8080", ConfigPath: "~/.config/llama-swap/config.yaml"})
+parakeet.Register(f, parakeet.Config{URL: "http://127.0.0.1:8084"})
+<-ctx.Done()
+```
+
+```go
+// a script anywhere on Tailscale
+f, _ := fabric.Open(ctx, fabric.Config{Node: "laptop", Cell: "home", Bus: fabric.Dial("nats://100.108.6.13:4222")})
+page, err := fabric.Do[camofox.FetchReply](ctx, f, "browser.fetch", &camofox.FetchRequest{Url: u})          // Command
+audio, _ := fabric.Put(ctx, f, wavFile, "fabric.audio.Wav")                                                   // Object
+id, _  := fabric.Submit(ctx, f, "audio.transcribe", &parakeet.Request{Audio: audio.Proto()}, fabric.Queue("batch"), fabric.Inputs(audio)) // Task
+tx, _  := fabric.Await[parakeet.Transcript](ctx, f, id)
+sum, _ := fabric.Do[llm.Reply](ctx, f, "llm.generate", &llm.Request{Model: "qwen3.6", Prompt: tx.Text}, fabric.Timeout(60*time.Second)) // placed on omen (resident) or mac
+_ = fabric.Do[halgw.Ack](ctx, f, "display.show", &halgw.Show{Node: "ipad-b", Text: sum.Text})                 // at-most-once Command
+```
+
+The same script works with `Bus: fabric.InProcess()` and every adapter loaded locally (Invariant VII).
+
+### 15.2 iPad fleet mapping [A, research/08 §8]
+
+| Fabric | Pad lane | Adapter behavior |
+|---|---|---|
+| Advert | `hal.describe`, cached on `(boot_id, build)` | one worker per reachable pad, `custom: {window.level10000: 1, radio.ibss: 1}` |
+| Command | `display.*`, `apps.launch`, `system.reboot`, `'C'` camera verbs | at-most-once; `max_attempts` forced to 1; `Do` only, never `Submit` with retries |
+| Query | `power.status`, `network.status`, `sensors.*`, `time.now` | never lease-gated |
+| Task (two-phase) | `scene.prepare` + `scene.present{at_mono_us}` | reserve `window.level10000`; present time converted via `time_offset` |
+| Lease | `lease.acquire/renew/release/steal` | Cell epoch → pad `epoch` field (phase 6 noderender change) |
+| Event | `touch`, `sensor`, `heartbeat` (no `id`) | `Publish` to `fabric.home.evt.pad.<node>.<kind>` |
+| Stream | `input.subscribe`, :7476 `'V'` cast | `Stream`/`Broadcast` BestEffort/KeepLatest |
+| ObjectRef | ATP `asset.begin/commit`, `asset.pull` | `Get` falls through to `asset.pull{from: peer}` for swarm replication |
+| Epoch bump | `boot_id` change | invalidate every reservation on that pad |
+
+Clock domains stay explicit: Unix ms (`time.now.wall_ms`), CFAbsoluteTime (`CF_EPOCH_MS = 978307200000`), device monotonic µs. The adapter owns the conversion; the fabric never sees a pad timestamp.
+
+---
+
+## 16. Invariants
+
+Plan §48's ten, verbatim in spirit, plus three this fleet has already paid for and two a fleet someone else runs would pay for:
+
+I. **Task ownership is fenced.** Only the current `lease_epoch` can start, renew, report progress on, complete or fail a task. The lease's lifetime is a function of worker liveness, not of how long dispatch took.
+II. **Resource reservation happens before execution.** The worker's ACK is the reservation; a worker never knowingly oversubscribes.
+III. **Large outputs travel by reference.** ≤ 64 KiB inline; the coordinator is never a bulk-data pipe.
+IV. **Stateful Cells have one logical writer**, elected by CAS with an epoch.
+V. **Streams have explicit backpressure and reliability.** No unbounded buffers anywhere.
+VI. **Network location never determines capability identity.**
+VII. **Local execution is always available.** In-process bus, same API.
+VIII. **Remote failure is visible.** Every error is a `fabric.Error` with a code.
+IX. **Schema evolution is intentional.** `buf breaking` in CI; fingerprints on the wire.
+X. **Agents receive no magical privileges.** `agent.run` is a capability in queue `agents`.
+XI. **One VRAM arbiter per GPU.** On omen it is llama-swap; the fabric requests residency through it and never launches a competing CUDA process without a reservation. *(97 % VRAM, memory pressure — research/06.)*
+XII. **Commands to physical devices are at-most-once and never auto-retried.** A blind retry runs `system.reboot` twice. *(halgw.py:22-27.)*
+XIII. **Cell membership on a single-radio device is exclusive and the return is armed before departure.** *(mesh-session.sh; dead-man `keep` file.)*
+XIV. **Every bus principal is authenticated and permissioned to its own subjects.** A worker receives only its own assignments and writes only its own advert. *(§9.4.)*
+XV. **Coordinator authority is epoch-fenced like task ownership.** A worker never acts on a message carrying a lower `coord_epoch` than it has seen. *(§13.1.)*
+
+---
+
+## 17. Phases, each with a success criterion that can fail
+
+| # | Scope | Success criterion (Rule 4) | Reuses |
+|---|---|---|---|
+| **0** Spec freeze | `proto/fabric/v0`, `buf.yaml`, fingerprint test, `Error` type | `buf lint` + `buf breaking` green; fingerprint of `Envelope` identical across two clean builds | DeepData contract tests pattern |
+| **1** One process, no bus | `store/`, `sched/` admission+reaper, in-process bus, `Provide/Do/Submit/Await` | Red-team test in `testing/synctest`: two workers, worker A `SIGSTOP`ped past 30 s, B completes, A resumes and its `Complete` gets `LEASE_LOST`; row shows B's epoch. `kill -9` mid-task ⇒ task re-eligible in ≤ 35 s. Non-idempotent cap ⇒ `blocked` | agentd lease SQL + `modernc.org/sqlite`, dedupe index, intent's `seq = max+1`, River's schema extras, goqite's claim shape |
+| **2** Two nodes | embedded NATS on omen, `fabric-worker` on depths-mac over Tailscale, `llamaswap` + `mlx` adapters | 100 `llm.generate` tasks: zero double-commits (assert `COUNT(*) FROM task_events WHERE type='COMPLETED' GROUP BY task_id` = 1); ≥ 90 % of `model=qwen3.6` land on omen while resident; per-node tok/s in trace | llama-swap config, Tailscale |
+| **3** Objects + streams | cowrie CAS, JetStream object store, `parakeet` (ObjectRef in, Reliable stream out), `halgw` cast as BestEffort/KeepLatest | A 4 GB input never enters the coordinator (bytes-in counter < 1 MB for the run); transcript stream backpressures when the consumer sleeps (no OOM) | cowrie, shard, ATP, :7476 wire |
+| **4** Queues + admission | four queues, VRAM quota on `batch`, budget on one metered adapter (§8.5), `comfy` adapter, ltx-video as the eviction case | `batch` ltx-video stays `pending` with `ADMISSION_REJECTED` while `interactive` holds VRAM; admitted within 10 s of release; llama-swap swap count matches fabric's decisions (no surprise evictions) | poster-agent's blocked/offline queue idea |
+| **5** agentd on fabric | `adapters/agentd`: run = Task, tool call = `Do`, approval = `blocked` | agentd's existing resume/approval tests pass unchanged through the fabric; `/runs` API preserved | agentd whole |
+| **6** Fleet cell | fleethub → Go Cell; `lease_epoch` on the wire to noderender; Pi as adapter host | Paused controller past lease cannot `scene.present` (pad rejects lower epoch); `viznode-fleet-smoke` re-enabled and *cannot* steal | halgw, registry, leader.py |
+| **7** Hetzner hub | leaf-node dial-out, `publish.static` from Hetzner | `Do` from a non-Tailscale client reaches omen via hub; JetStream domains isolated | nats leaf |
+| **8** Later | coordinator failover (§13.1), bus auth (§9.4), Postgres driver, historical fair share, gang, Zenoh backend | Failover: partition test in §13.1 passes; auth: a worker with a foreign credential cannot receive another worker's `Assign` | Litestream, NATS nkeys |
+
+Phase 1 is the phase that matters. If its red-team test cannot be made to fail (by deleting the epoch predicate) and then pass, the rest is jewelry.
+
+---
+
+## 18. Package layout
+
+```
+github.com/phenomenon0/fabric
+  fabric.go            Open/Provide/Do/Submit/Await/Watch/Publish/Subscribe/Query/Stream/Spawn/Put/Get
+  types.go             Capability, Resources, Lease, ObjectRef, StreamPolicy, Error
+  proto/fabric/v0/     envelope.proto worker.proto task.proto  (edition 2024) + buf.yaml + buf.gen.yaml
+  bus/                 Bus interface; bus/nats (embedded + dial); bus/inproc
+  store/               sqlite: schema.sql, migrate.go, tasks.go (the seven statements), events.go
+  sched/               admit.go (queues), place.go (filter/score/reserve), reap.go
+  worker/              register.go, heartbeat.go, assign.go, ledger.go, renew.go
+  object/              cas.go (cowrie multihash), shard.go, transfer.go
+  cell/                spawn.go (KV CAS lease), mailbox.go, snapshot.go
+  cmd/fabricd/         coordinator = embedded nats + store + sched + HTTP (/tasks /workers /queues /approve)
+  cmd/fabric-worker/   loads adapters from a YAML list
+  adapters/{llamaswap,camofox,parakeet,voiceapi,vectordb,miniexa,comfy,mlx,agentd,halgw,deck}
+  internal/telemetry/  OTel setup, MapCarrier helpers
+```
+
+Estimated size: core (fabric, bus/nats, store, sched, worker, object, cell) ≈ 4–5 k lines; each adapter ≈ 150–400. No retry framework, no config system beyond one struct, no logging framework beyond `slog` + OTel.
+
+---
+
+## 19. Reuse / replace / ignore ledger
+
+**Reuse as-is or lift:** agentd journal schema + dedupe index + lease SQL + recovery loop + durable approvals + `Tool`/`Registry` + snapshot codec; DeepData `apierror`, `election.go`/`quorum.go` epoch types, `api/contract` drift-test pattern, durability classes, `gates.py` evidence discipline (for this project's own phase gates); cogs cowrie (ObjectRef), shard (bundles), glyph GS1 (Cell state preconditions); intent `audit.rs` chain (optional `fabric verify` later) and `seq=max+1`; poster-agent `WorkerEnvelope` (for stdio Python workers such as sam3/LAM); control-deck manifest + gate + presets; Agent-GO `tls_config.go`; ipad-lab halgw, registry, ATP, cast wire, mesh-session/deadman, OTA, fleet-ssh.
+
+**Replace:** agentd `llm_client.go` (streaming capability); agentd `ToolRisk` (→ deck's two-axis); Agent-GO `cluster/` bus/registry/load balancer; `llm_router.go` `GetBestFor` switch (→ placement with residency); fleethub/ensemble/lease.py (→ Go Cell); vizmesh peer table (→ registry-driven).
+
+**Ignore:** agentd `dag.go`; DeepData replication/rebalance; QUASAR_DC, pipewire, meshtastic, soundlab, phone-pbx in the fleet tree; every project research/07 marks IGNORE.
+
+---
+
+## 20. Open items
+
+- **noderender epoch field** — the one change on the iOS side; needs the armv7s toolchain recipe in memory (`noderender-build-toolchain.md`).
+- **Fleet reach** — the pads are on the Pi island today; phase 6's adapter host is the Pi, and the Pi's route to omen is the USB gadget, not Wi-Fi. Verify before phase 6, not now.
