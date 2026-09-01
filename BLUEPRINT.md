@@ -348,6 +348,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   result_ref      TEXT,
   error_json      TEXT,                          -- fabric.Error
   trace_json      TEXT NOT NULL DEFAULT '{}',    -- OTel MapCarrier
+  parent          TEXT,                          -- '<cell>/<task_id>' of the delegating task (§13.2); NULL when local
   CHECK ((finalized_at IS NULL) = (state NOT IN ('succeeded','failed','cancelled')))   -- River's invariant
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem  ON tasks(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -390,7 +391,10 @@ RETURNING lease_epoch;                       -- the epoch goes in the Assign mes
 UPDATE tasks SET state='running', updated_at=:now
 WHERE task_id=:id AND lease_epoch=:epoch AND lease_owner=:worker AND state='leased';
 
--- RENEW (heartbeat). Worker sends {task_id, epoch, worker_id}. 0 rows ⇒ worker cancels the attempt's context now.
+-- RENEW is per worker, not per task. Every 10 s a worker sends ONE Renew{worker_id, leases:[{task_id, epoch}…]}
+-- covering every lease it holds; the coordinator runs the UPDATE below once per lease inside ONE BEGIN IMMEDIATE
+-- (one fsync per worker per tick, not one per running task) and replies RenewAck{lost:[task_id…]} naming each
+-- lease whose UPDATE hit 0 rows. The worker cancels those attempts' contexts now; the others carry on.
 -- PROGRESS writes its task_events row under the same predicate.
 UPDATE tasks SET lease_until=:until, updated_at=:now
 WHERE task_id=:id AND lease_epoch=:epoch AND lease_owner=:worker AND state IN ('leased','running');
@@ -428,7 +432,7 @@ WHERE state IN ('leased','running') AND lease_until < :now;
 
 This is the shape every system that actually fences uses [B, research/02]: Temporal (`token.Attempt != ai.Attempt` → the completion is rejected), Hatchet (`retry_count` in the runtime row's composite key), go-workflows (`… AND worker = ?`, `rowsAffected != 1` → error), and DeepData's own `FencingState.CurrentEpoch` [A]. River does **not** fence — `JobSetStateIfRunning … WHERE state='running'` lets a rescued-then-reclaimed job be completed by its stale worker — which is the one thing not copied from it. Nothing here is novel; that is the point.
 
-**Timings (v0).** Lease 30 s, renew every 10 s, reap every 5 s, worker heartbeat every 5 s, worker dead after 15 s. These are agentd's numbers (`recovery.go:60-66`) [A] and the Asynq (30 s / 5 s) and Hatchet (4 s / 5 s) ratios [B]. Non-idempotent capabilities get `max_attempts = 1`. **The lease TTL is tied to worker liveness (heartbeat), never to dispatch latency**: Kubernetes removed its assumed-pod TTL after a 30 s bind timeout double-booked nodes (issue #106361) [B, research/03]. Retention, River's numbers: succeeded/cancelled rows deleted after 24 h, failed after 7 d; `task_events` follow their task.
+**Timings (v0).** Lease 30 s, one Renew per worker every 10 s covering all its leases (§5.3), reap every 5 s, worker heartbeat every 5 s, worker dead after 15 s. These are agentd's numbers (`recovery.go:60-66`) [A] and the Asynq (30 s / 5 s) and Hatchet (4 s / 5 s) ratios [B]. Non-idempotent capabilities get `max_attempts = 1`. **The lease TTL is tied to worker liveness (heartbeat), never to dispatch latency**: Kubernetes removed its assumed-pod TTL after a 30 s bind timeout double-booked nodes (issue #106361) [B, research/03]. Retention, River's numbers: succeeded/cancelled rows deleted after 24 h, failed after 7 d; `task_events` follow their task.
 
 ### 5.4 Idempotency on Submit
 
@@ -594,7 +598,7 @@ On omen, `qwen3.6` resident vs `qwen3.5-35b` cold is a 60 s difference on a 5 s 
 `adapters/llamaswap` advertises one `llm.generate` per configured model, reads `GET /running` for `loaded`, and reserves `requires.vram_bytes` = the model's file size + KV estimate. If placement picks a non-resident model, the adapter's handler makes the request and llama-swap swaps; the fabric never runs `nvidia-smi` to decide. Eviction cost lives in the advert (`swap_cost_s`) so the score can see it. This is Invariant XI (§16).
 
 ### 8.3 Reservation ledger on the worker
-`worker/ledger.go`: `map[TaskID]Resources`, `free = total − Σ`. `Assign` is accepted iff `free.Fits(requires)` **at the worker** — the coordinator's view may be stale by one heartbeat. The ledger is cleared for a task on COMMIT/FAIL ack, or when the worker's own renew fails (lease lost ⇒ release locally, abort the handler via context).
+`worker/ledger.go`: `map[TaskID]Resources`, `free = total − Σ`. `Assign` is accepted iff `free.Fits(requires)` **at the worker** — the coordinator's view may be stale by one heartbeat. The ledger is cleared for a task on COMMIT/FAIL ack, or when its task_id comes back in `RenewAck.lost` (lease lost ⇒ release locally, abort the handler via context).
 
 ### 8.4 Gang / topology
 Not in v0. When needed [B, research/03]: `Gang{Count, Per Resources, Strategy PACK|SPREAD}` on `Submit`, a `group_id` column on `tasks`, and **one all-or-nothing transaction** — snapshot free capacity per feasible node, walk the slots in strategy order (PACK: most-used node first; SPREAD: round-robin), `ROLLBACK` the moment a slot has no home. That is Volcano's Statement pattern (`stmt.Allocate` per task, `Commit` if `JobReady` else `Discard`); in SQLite a statement is just a transaction. Kueue's `waitForPodsReady` is a timeout heuristic, not gang, and must not be mistaken for it. Only ltx-video + a second GPU would need this here, and there is no second GPU.
@@ -654,7 +658,7 @@ fabric.home.qry.<capability>              request/reply                         
 fabric.home.evt.<topic>                   core pub/sub; JetStream stream FABRIC_EVT for declared-durable topics
 fabric.home.task.submit                   request → coordinator                          Submit
 fabric.home.task.assign.<worker_id>       request → worker: Assign / AssignAck           §8
-fabric.home.task.renew                    publish → coordinator: Renew{task_id, epoch}
+fabric.home.task.renew                    request → coordinator: Renew{worker_id, leases[]} / RenewAck{lost[]}  §5.3
 fabric.home.task.complete                 request → coordinator: Complete{task_id, epoch, result|ref|error}
 fabric.home.task.cancel.<worker_id>       publish → worker
 fabric.home.task.ev.<task_id>             JetStream FABRIC_TASK_EV (Watch / Await)
@@ -715,7 +719,9 @@ message Assign    { string task_id = 1; uint64 epoch = 2; google.protobuf.Timest
 message AssignAck { string task_id = 1; uint64 epoch = 2; bool accepted = 3; string reason = 4; Resources free = 5; Error error = 6; }
 message Cancel    { string task_id = 1; uint64 epoch = 2; string reason = 3; uint64 coord_epoch = 4; }
 message Start     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
-message Renew     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
+message LeaseRef  { string task_id = 1; uint64 epoch = 2; }
+message Renew     { string worker_id = 1; repeated LeaseRef leases = 2; }   // one per worker per tick, every lease it holds (§5.3)
+message RenewAck  { repeated string lost = 1; }                             // task_ids whose fenced UPDATE hit 0 rows
 message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6 [features.field_presence = EXPLICIT]; string worker_id = 7; }
 message Error     { string code = 1; string message = 2; string hint = 3; string field = 4; string request_id = 5; bool retryable = 6; uint32 retry_after_ms = 7; string docs = 8; }
 message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; string note = 4; string worker_id = 5; }
@@ -814,6 +820,18 @@ v0 runs one `fabricd`, on omen, and its SQLite file is the truth. That is a sing
 5. **RTO** is lease TTL plus restore time, tens of seconds. Nothing hot-fails-over. A fleet that needs sub-second coordinator failover needs Postgres and two `fabricd` behind it, which is the other phase-8 option and the same statements (§5.5).
 
 The tests that make this real: partition the leader with `iptables`, assert the standby takes over within RTO, assert every worker refuses the old leader's next `Assign`, assert no task has two `COMPLETED` events.
+
+### 13.2 Federation: a cell is a worker to its parent (phase 9, not before)
+
+One coordinator per **ledger** is the rule, not one per fleet. The fleet grows by adding cells, each small enough that one SQLite writer is enough, never by making one coordinator bigger.
+
+1. **A child coordinator advertises itself as a worker** of the parent cell: one `Capability` per capability its members offer, `requires` summed over its members, `Cost` its cheapest path. The parent leases work to it like any other worker; the child records the task in its own ledger with `tasks.parent = '<parent cell>/<task_id>'` and leases it to a real node. Two ledgers, two fences, one task handed across the boundary. The parent's row stays `leased`/`running` on the child until the child's `Complete` arrives; the parent never reads the child's rows.
+2. **A project is a cell with an envelope.** The parent hands the child a `Resources` envelope, a budget (§8.5) and credentials limited to `fabric.<child>.>` plus its own `task.assign.<child>` subject (§9.4). The child subdivides the envelope among its queues. Kueue cohorts, Nomad regions, Erlang supervisors: nothing new.
+3. **`Spawn` is the verb.** A parent spawning a child coordinator is `Spawn` of a Cell whose body runs the coordinator loop against a fresh store file.
+
+Two things never split: a task's epoch is owned by exactly one ledger, and an exclusive resource (a GPU, a radio) has exactly one arbiter, which advertises it upward and is never claimed by two cells (Invariants XI, XIII).
+
+Costs when the time comes: the `parent` column (already in the v0 schema, so no migration), a virtual-worker adapter `adapters/cell` that wraps a child cell as a worker, a `parent` field on `Envelope` (pure addition, not a wire break). Placement at that size also stops scoring every eligible task against every worker: index workers by capability name and score a sample (Kubernetes' percentage-of-nodes, Sparrow's power of two). None of this is in phases 0–8.
 
 ---
 
@@ -915,14 +933,14 @@ XV. **Coordinator authority is epoch-fenced like task ownership.** A worker neve
 | # | Scope | Success criterion (Rule 4) | Reuses |
 |---|---|---|---|
 | **0** Spec freeze | `proto/fabric/v0`, `buf.yaml`, fingerprint test, `Error` type | `buf lint` + `buf breaking` green; fingerprint of `Envelope` identical across two clean builds | DeepData contract tests pattern |
-| **1** One process, no bus | `store/`, `sched/` admission+reaper, in-process bus, `Provide/Do/Submit/Await` | Red-team test in `testing/synctest`: two workers, worker A `SIGSTOP`ped past 30 s, B completes, A resumes and its `Complete` gets `LEASE_LOST`; row shows B's epoch. `kill -9` mid-task ⇒ task re-eligible in ≤ 35 s. Non-idempotent cap ⇒ `blocked` | agentd lease SQL + `modernc.org/sqlite`, dedupe index, intent's `seq = max+1`, River's schema extras, goqite's claim shape |
+| **1** One process, no bus | `store/`, `sched/` admission+reaper, in-process bus, `Provide/Do/Submit/Await` | Red-team test in `testing/synctest`: two workers, worker A `SIGSTOP`ped past 30 s, B completes, A resumes and its `Complete` gets `LEASE_LOST`; row shows B's epoch. `kill -9` mid-task ⇒ task re-eligible in ≤ 35 s. Non-idempotent cap ⇒ `blocked`. Batched renew (§5.3): a worker holding two leases, one of them reaped and re-leased to another worker, gets `RenewAck.lost` naming only that one while the other's `lease_until` advances in the same transaction | agentd lease SQL + `modernc.org/sqlite`, dedupe index, intent's `seq = max+1`, River's schema extras, goqite's claim shape |
 | **2** Two nodes | embedded NATS on omen, `fabric-worker` on depths-mac over Tailscale, `llamaswap` + `mlx` adapters | 100 `llm.generate` tasks: zero double-commits (assert `COUNT(*) FROM task_events WHERE type='COMPLETED' GROUP BY task_id` = 1); ≥ 90 % of `model=qwen3.6` land on omen while resident; per-node tok/s in trace | llama-swap config, Tailscale |
 | **3** Objects + streams | cowrie CAS, JetStream object store, `parakeet` (ObjectRef in, Reliable stream out), `halgw` cast as BestEffort/KeepLatest | A 4 GB input never enters the coordinator (bytes-in counter < 1 MB for the run); transcript stream backpressures when the consumer sleeps (no OOM) | cowrie, shard, ATP, :7476 wire |
 | **4** Queues + admission | four queues, VRAM quota on `batch`, budget on one metered adapter (§8.5), `comfy` adapter, ltx-video as the eviction case | `batch` ltx-video stays `pending` with `ADMISSION_REJECTED` while `interactive` holds VRAM; admitted within 10 s of release; llama-swap swap count matches fabric's decisions (no surprise evictions) | poster-agent's blocked/offline queue idea |
 | **5** agentd on fabric | `adapters/agentd`: run = Task, tool call = `Do`, approval = `blocked` | agentd's existing resume/approval tests pass unchanged through the fabric; `/runs` API preserved | agentd whole |
 | **6** Fleet cell | fleethub → Go Cell; `lease_epoch` on the wire to noderender; Pi as adapter host | Paused controller past lease cannot `scene.present` (pad rejects lower epoch); `viznode-fleet-smoke` re-enabled and *cannot* steal | halgw, registry, leader.py |
 | **7** Hetzner hub | leaf-node dial-out, `publish.static` from Hetzner | `Do` from a non-Tailscale client reaches omen via hub; JetStream domains isolated | nats leaf |
-| **8** Later | coordinator failover (§13.1), bus auth (§9.4), Postgres driver, historical fair share, gang, Zenoh backend | Failover: partition test in §13.1 passes; auth: a worker with a foreign credential cannot receive another worker's `Assign` | Litestream, NATS nkeys |
+| **8** Later | coordinator failover (§13.1), bus auth (§9.4), Postgres driver, historical fair share, gang, Zenoh backend, federation (§13.2) | Failover: partition test in §13.1 passes; auth: a worker with a foreign credential cannot receive another worker's `Assign` | Litestream, NATS nkeys |
 
 Phase 1 is the phase that matters. If its red-team test cannot be made to fail (by deleting the epoch predicate) and then pass, the rest is jewelry.
 
@@ -1015,3 +1033,14 @@ Re-recorded in the same commits: the three frozen fingerprint constants in `inte
 | §18 | `proto/fabric/v0/ … + buf.yaml + buf.gen.yaml + frozen.binpb` | `proto/` holds the three; `proto/fabric/v0/` holds the `.proto` files | Forced by the freeze: the buf module root must be the import-path root or `PACKAGE_DIRECTORY_MATCH` cannot pass with imports written as `fabric/v0/envelope.proto`. |
 
 Not a spec change, recorded because a reviewer will see it in the diff: `Resources.Frac` answers **1** for an undeclared total, not 0. Its only consumer is §8's `s -= 10 * (1 - free.Frac(total, "vram_bytes"))`, and a node that advertises no `vram_bytes` (Hetzner, the Pi) has no VRAM pressure rather than total VRAM pressure — otherwise a CPU-only capability would prefer the GPU box on a term that means nothing for either.
+
+### 2026-09-01 — owner, between phase 0 and phase 1 (batch renew, federation)
+
+Decided by the owner after the "I intend to scale" review; not forced by code. Phase 1 implements the renew change and re-freezes `proto/frozen.binpb` and the fingerprint constants in `internal/fp/fp_test.go` in the same commit. Nothing has shipped, so the freeze moves once more, here, and is disclosed here.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §5.3 RENEW, §6 timings, §8.3, §9.2, §10 | one `Renew{task_id, epoch, worker_id}` per task every 10 s, publish, no reply | one `Renew{worker_id, leases[]}` per worker every 10 s, request/reply, `RenewAck{lost[]}`; the UPDATE runs once per lease inside one `BEGIN IMMEDIATE` | Per-task renew is one fsync per running task per 10 s and caps a ledger near 20k running tasks; per-worker renew makes it one per worker. The reply exists because "0 rows" must name the lease that was lost. `LeaseRef` and `RenewAck` are new; `Renew` is a wire break of a frozen file, accepted before phase 1 shipped. |
+| §5.2 `tasks` | — | `parent TEXT` | §13.2's delegation handle; a column now costs nothing, a migration later is not nothing. |
+| §13 | ends at 13.1 | §13.2 federation, phase 9 | Answer to "why one coordinator": one per ledger; cells are the unit of scale. Written down so no phase builds a global singleton by accident. |
+| §17 row 1, row 8 | — | batched-renew test; `federation (§13.2)` under Later | Same. |
