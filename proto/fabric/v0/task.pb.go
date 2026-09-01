@@ -108,12 +108,17 @@ func (x *Assign) GetCoordEpoch() uint64 {
 }
 
 type AssignAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
-	Accepted      bool                   `protobuf:"varint,3,opt,name=accepted" json:"accepted,omitempty"` // the ACK is the reservation (Invariant II)
-	Reason        string                 `protobuf:"bytes,4,opt,name=reason" json:"reason,omitempty"`
-	Free          *Resources             `protobuf:"bytes,5,opt,name=free" json:"free,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	TaskId   string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch    uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	Accepted bool                   `protobuf:"varint,3,opt,name=accepted" json:"accepted,omitempty"` // the ACK is the reservation (Invariant II)
+	Reason   string                 `protobuf:"bytes,4,opt,name=reason" json:"reason,omitempty"`      // human text only; never the branch key
+	Free     *Resources             `protobuf:"bytes,5,opt,name=free" json:"free,omitempty"`
+	// A refusal MUST set error.code — STALE_COORDINATOR (Invariant XV, a lower
+	// coord_epoch), ADMISSION_REJECTED (the worker's own ledger says no) or
+	// SCHEMA_MISMATCH — so the coordinator branches on a code rather than
+	// string-matching `reason`. Invariant VIII holds on the reservation path too.
+	Error         *Error `protobuf:"bytes,6,opt,name=error" json:"error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -179,6 +184,13 @@ func (x *AssignAck) GetReason() string {
 func (x *AssignAck) GetFree() *Resources {
 	if x != nil {
 		return x.Free
+	}
+	return nil
+}
+
+func (x *AssignAck) GetError() *Error {
+	if x != nil {
+		return x.Error
 	}
 	return nil
 }
@@ -387,8 +399,12 @@ type Complete struct {
 	//	*Complete_Result
 	//	*Complete_ResultRef
 	//	*Complete_Error
-	Outcome       isComplete_Outcome `protobuf_oneof:"outcome"`
-	CostMicro     int64              `protobuf:"varint,6,opt,name=cost_micro,json=costMicro" json:"cost_micro,omitempty"`
+	Outcome isComplete_Outcome `protobuf_oneof:"outcome"`
+	// EXPLICIT presence: unset means "this adapter does not report cost", which
+	// §8.5's correction of the queue's spent_micro must skip, not read as free.
+	// Under the file's IMPLICIT default a metered adapter that forgot the field
+	// would bill zero and BUDGET_EXCEEDED would never fire.
+	CostMicro     *int64 `protobuf:"varint,6,opt,name=cost_micro,json=costMicro" json:"cost_micro,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -472,8 +488,8 @@ func (x *Complete) GetError() *Error {
 }
 
 func (x *Complete) GetCostMicro() int64 {
-	if x != nil {
-		return x.CostMicro
+	if x != nil && x.CostMicro != nil {
+		return *x.CostMicro
 	}
 	return 0
 }
@@ -581,13 +597,14 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x04task\x18\x04 \x01(\v2\x13.fabric.v0.EnvelopeR\x04task\x12.\n" +
 	"\areserve\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\areserve\x12\x1f\n" +
 	"\vcoord_epoch\x18\x06 \x01(\x04R\n" +
-	"coordEpoch\"\x98\x01\n" +
+	"coordEpoch\"\xc0\x01\n" +
 	"\tAssignAck\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1a\n" +
 	"\baccepted\x18\x03 \x01(\bR\baccepted\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12(\n" +
-	"\x04free\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\x04free\"p\n" +
+	"\x04free\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\x04free\x12&\n" +
+	"\x05error\x18\x06 \x01(\v2\x10.fabric.v0.ErrorR\x05error\"p\n" +
 	"\x06Cancel\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x16\n" +
@@ -601,16 +618,16 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x05Renew\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
-	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"\xc8\x01\n" +
+	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"\xcf\x01\n" +
 	"\bComplete\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x18\n" +
 	"\x06result\x18\x03 \x01(\fH\x00R\x06result\x12\x1f\n" +
 	"\n" +
 	"result_ref\x18\x04 \x01(\tH\x00R\tresultRef\x12(\n" +
-	"\x05error\x18\x05 \x01(\v2\x10.fabric.v0.ErrorH\x00R\x05error\x12\x1d\n" +
+	"\x05error\x18\x05 \x01(\v2\x10.fabric.v0.ErrorH\x00R\x05error\x12$\n" +
 	"\n" +
-	"cost_micro\x18\x06 \x01(\x03R\tcostMicroB\t\n" +
+	"cost_micro\x18\x06 \x01(\x03B\x05\xaa\x01\x02\b\x01R\tcostMicroB\t\n" +
 	"\aoutcome\"i\n" +
 	"\bProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
@@ -649,12 +666,13 @@ var file_fabric_v0_task_proto_depIdxs = []int32{
 	8,  // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
 	9,  // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
 	9,  // 3: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
-	10, // 4: fabric.v0.Complete.error:type_name -> fabric.v0.Error
-	5,  // [5:5] is the sub-list for method output_type
-	5,  // [5:5] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	10, // 4: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
+	10, // 5: fabric.v0.Complete.error:type_name -> fabric.v0.Error
+	6,  // [6:6] is the sub-list for method output_type
+	6,  // [6:6] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_fabric_v0_task_proto_init() }

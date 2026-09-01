@@ -24,8 +24,13 @@ message AssignAck {
   string task_id = 1;
   uint64 epoch = 2;
   bool accepted = 3;  // the ACK is the reservation (Invariant II)
-  string reason = 4;
+  string reason = 4;  // human text only; never the branch key
   Resources free = 5;
+  // A refusal MUST set error.code — STALE_COORDINATOR (Invariant XV, a lower
+  // coord_epoch), ADMISSION_REJECTED (the worker's own ledger says no) or
+  // SCHEMA_MISMATCH — so the coordinator branches on a code rather than
+  // string-matching `reason`. Invariant VIII holds on the reservation path too.
+  Error error = 6;
 }
 
 // Cancel is coordinator-originated, so it carries coord_epoch for the same
@@ -62,7 +67,11 @@ message Complete {
     string result_ref = 4; // cowrie multihash when spilled
     Error error = 5;
   }
-  int64 cost_micro = 6;
+  // EXPLICIT presence: unset means "this adapter does not report cost", which
+  // §8.5's correction of the queue's spent_micro must skip, not read as free.
+  // Under the file's IMPLICIT default a metered adapter that forgot the field
+  // would bill zero and BUDGET_EXCEEDED would never fire.
+  int64 cost_micro = 6 [features.field_presence = EXPLICIT];
 }
 
 message Progress {

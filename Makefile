@@ -7,8 +7,10 @@
 
 # check is the gate. `go test` also runs buf lint, buf breaking and the
 # generated-code drift check (proto_test.go), so buf must be installed.
+# gofmt -l prints the unformatted files and still exits 0, so the gate has to
+# read its output rather than its status.
 check:
-	gofmt -l .
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; }
 	go vet ./...
 	go test -race -count=1 ./...
 

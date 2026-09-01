@@ -1,10 +1,12 @@
 package fabric
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -20,15 +22,51 @@ import (
 // ponytail: shelling out to buf beats vendoring a proto compiler, and one test
 // beats a CI file this repo has no remote to run. Move the same three commands
 // into a workflow the day there is a remote.
-const bufInstall = "go install github.com/bufbuild/buf/cmd/buf@v1.72.0 (BLUEPRINT §10 pins v1.72.0)"
+// BLUEPRINT §10 pins both tools, and both are load-bearing rather than
+// cosmetic: a different buf implements STANDARD lint and breaking-change
+// detection differently, so an older one weakens this gate while still
+// reporting green; and `buf generate` resolves protoc-gen-go from PATH, so a
+// different plugin writes a different .pb.go preamble and the drift test below
+// reports "stale, regenerate" for a file whose .proto never changed — advice
+// that, followed, overwrites the committed code with the wrong generator's
+// output. Version-check first so the failure names the real cause.
+const (
+	bufVersion         = "1.72.0"
+	protocGenGoVersion = "v1.36.12"
+	bufInstall         = "go install github.com/bufbuild/buf/cmd/buf@v" + bufVersion +
+		" && go install google.golang.org/protobuf/cmd/protoc-gen-go@" + protocGenGoVersion + " (BLUEPRINT §10)"
+)
+
+// toolchain resolves buf once and verifies both pinned versions.
+var toolchain = sync.OnceValues(func() (string, error) {
+	buf, err := exec.LookPath("buf")
+	if err != nil {
+		return "", fmt.Errorf("buf not on PATH: %w", err)
+	}
+	for _, tool := range []struct{ path, want string }{
+		{buf, bufVersion},
+		{"protoc-gen-go", protocGenGoVersion},
+	} {
+		out, err := exec.Command(tool.path, "--version").CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("%s --version: %w", tool.path, err)
+		}
+		// buf prints "1.72.0"; protoc-gen-go prints "protoc-gen-go v1.36.12".
+		if fields := strings.Fields(string(out)); len(fields) == 0 || fields[len(fields)-1] != tool.want {
+			return "", fmt.Errorf("%s is %q, but the pinned version is %s",
+				tool.path, strings.TrimSpace(string(out)), tool.want)
+		}
+	}
+	return buf, nil
+})
 
 func bufPath(t *testing.T) string {
 	t.Helper()
-	p, err := exec.LookPath("buf")
+	p, err := toolchain()
 	if err != nil {
 		// Deliberately fatal, not skipped: a skipped schema gate is an
 		// unguarded schema, which is the thing this phase exists to prevent.
-		t.Fatalf("buf not on PATH, so the wire is unguarded: %v\ninstall: %s", err, bufInstall)
+		t.Fatalf("the wire is unguarded: %v\ninstall: %s", err, bufInstall)
 	}
 	return p
 }
@@ -67,6 +105,7 @@ func TestProtoIsNotBreakingAgainstFrozenImage(t *testing.T) {
 func TestGeneratedProtoIsUpToDate(t *testing.T) {
 	out := t.TempDir()
 	runBuf(t, "generate", "--output", out)
+	generated := map[string]bool{}
 
 	got := filepath.Join(out, "fabric", "v0")
 	entries, err := os.ReadDir(got)
@@ -88,6 +127,23 @@ func TestGeneratedProtoIsUpToDate(t *testing.T) {
 		if string(fresh) != string(committed) {
 			t.Errorf("proto/fabric/v0/%s is stale: regenerate with `make proto` "+
 				"(%s) and commit the result in the same commit as the .proto edit", e.Name(), bufInstall)
+		}
+		generated[e.Name()] = true
+	}
+
+	// The loop above only walks what the generator produced, so a .pb.go whose
+	// .proto is gone stays green forever: `buf breaking` catches the deletion
+	// once, and stops catching it the moment `make freeze` records the
+	// intentional break — which is the workflow §10 prescribes. The orphan keeps
+	// compiling, keeps registering its file in protoregistry.GlobalFiles, and
+	// keeps handing out a fingerprint for a type with no source.
+	committed, err := os.ReadDir(filepath.Join("proto", "fabric", "v0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range committed {
+		if strings.HasSuffix(e.Name(), ".pb.go") && !generated[e.Name()] {
+			t.Errorf("proto/fabric/v0/%s is generated code with no .proto left to generate it; delete it", e.Name())
 		}
 	}
 }

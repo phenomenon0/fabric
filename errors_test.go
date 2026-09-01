@@ -3,7 +3,11 @@ package fabric
 import (
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -32,6 +36,13 @@ func TestErrorsIsMatchesOnCodeNotMessage(t *testing.T) {
 	if errors.Is(errors.New("LEASE_LOST"), ErrLeaseLost) {
 		t.Fatal("a bare error must not impersonate a code")
 	}
+	// A typed-nil target is reachable — a caller comparing against whatever the
+	// far side reported, which is nil on every success — and must be a
+	// non-match, not a segfault on the worker's success path.
+	var absent *Error
+	if errors.Is(got, absent) {
+		t.Fatal("a nil *Error target must not match")
+	}
 }
 
 func TestErrorMessage(t *testing.T) {
@@ -50,6 +61,11 @@ func TestSentinelRetryability(t *testing.T) {
 			t.Errorf("%s must be retryable", e.Code)
 		}
 	}
+	// ErrWorkerLost's Retryable is the code's default, asserted here as such:
+	// §5.3's REAP builds its own non-retryable WORKER_LOST for the branch where
+	// attempt >= max_attempts. This asserts the sentinel, not "WORKER_LOST is
+	// always retryable".
+	//
 	// Invariant XII: a lost lease or a rejected principal is never blind-retried.
 	for _, e := range []*Error{ErrLeaseLost, ErrUnauthorized, ErrStaleCoordinator, ErrNotFound, ErrBlocked} {
 		if e.Retryable {
@@ -83,19 +99,79 @@ func TestSentinelCodesAreTheSpecVocabulary(t *testing.T) {
 			t.Errorf("sentinel for %s carries Code %q", code, sentinel.Code)
 		}
 	}
-	// §4.2 lists exactly thirteen codes. A fourteenth sentinel, or a code in
-	// the spec with no sentinel, must fail here rather than be discovered by a
-	// peer that cannot match it.
-	if len(want) != 13 {
-		t.Fatalf("§4.2 has thirteen codes, this table has %d", len(want))
+	// §4.2 lists exactly thirteen codes. A code in the spec with no sentinel is
+	// a compile error above; a *fourteenth sentinel* is caught by reading the
+	// package's own source, because counting this table would only count the
+	// table. A peer that cannot match a code it was never told about is the
+	// failure this guards.
+	declared := declaredSentinelCodes(t)
+	for _, code := range declared {
+		if want[code] == nil {
+			t.Errorf("errors.go declares a sentinel with code %s that §4.2 does not list "+
+				"(add it to §4.2 and to this table, or delete it)", code)
+		}
+	}
+	if len(declared) != len(want) {
+		t.Errorf("errors.go declares %d sentinels, §4.2 lists %d", len(declared), len(want))
 	}
 	seen := map[string]bool{}
-	for code, sentinel := range want {
-		if seen[sentinel.Code] {
+	for _, code := range declared {
+		if seen[code] {
 			t.Errorf("two sentinels share code %s", code)
 		}
-		seen[sentinel.Code] = true
+		seen[code] = true
 	}
+}
+
+// declaredSentinelCodes reads the Code of every package-level `= &Error{...}`
+// in errors.go. Reflection cannot enumerate package variables, and a hand-kept
+// slice would be the same tautology as counting the table above.
+func declaredSentinelCodes(t *testing.T) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "errors.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse errors.go: %v", err)
+	}
+	var codes []string
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			for _, v := range spec.(*ast.ValueSpec).Values {
+				unary, ok := v.(*ast.UnaryExpr)
+				if !ok || unary.Op != token.AND {
+					continue
+				}
+				lit, ok := unary.X.(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				if id, ok := lit.Type.(*ast.Ident); !ok || id.Name != "Error" {
+					continue
+				}
+				for _, el := range lit.Elts {
+					kv, ok := el.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					if k, ok := kv.Key.(*ast.Ident); !ok || k.Name != "Code" {
+						continue
+					}
+					code, err := strconv.Unquote(kv.Value.(*ast.BasicLit).Value)
+					if err != nil {
+						t.Fatalf("sentinel Code is not a string literal: %v", err)
+					}
+					codes = append(codes, code)
+				}
+			}
+		}
+	}
+	if len(codes) == 0 {
+		t.Fatal("found no sentinels in errors.go; the guard is reading the wrong file")
+	}
+	return codes
 }
 
 // The round trip below is self-inverse and therefore blind to a symmetric
@@ -145,17 +221,23 @@ func TestRetryAfterIsClamped(t *testing.T) {
 	}
 }
 
-// ErrorFromProto returns a typed nil for a nil input, and Complete.GetError()
-// is nil on every successful task. The moment that result is handed to an
-// `error` variable the interface is non-nil, so the nil case must not panic —
-// a benign success path is not allowed to crash a worker.
-func TestTypedNilErrorIsInert(t *testing.T) {
+// Complete.GetError() is nil on every successful task, and §5.3's COMMIT path
+// is written as `if err := ErrorFromProto(c.GetError()); err != nil { fail }`.
+// A typed nil there is non-nil behind the interface, so every success would be
+// recorded as a failure carrying no code — the one thing §4.2 promises never
+// happens. The nil must be untyped.
+func TestNoErrorIsNoError(t *testing.T) {
 	var err error = ErrorFromProto(nil)
-	if errors.Is(err, ErrLeaseLost) {
-		t.Error("a nil *Error must not match a sentinel")
+	if err != nil {
+		t.Fatalf("a successful Complete produced a non-nil error %#v", err)
 	}
-	if got := err.Error(); got != "" {
+	// The methods stay nil-receiver safe anyway: a caller that kept the struct
+	// type and never checked it gets a no-op, not a panic.
+	if got := (*Error)(nil).Error(); got != "" {
 		t.Errorf("nil *Error message = %q, want empty", got)
+	}
+	if errors.Is(ErrLeaseLost, (*Error)(nil)) || (*Error)(nil).Is(ErrLeaseLost) {
+		t.Error("a nil *Error must not match a sentinel in either direction")
 	}
 }
 
@@ -170,7 +252,10 @@ func TestErrorProtoRoundTrip(t *testing.T) {
 		RetryAfter: 90 * time.Second,
 		Docs:       "BLUEPRINT.md#85-cost",
 	}
-	got := ErrorFromProto(want.Proto())
+	got, ok := ErrorFromProto(want.Proto()).(*Error)
+	if !ok {
+		t.Fatalf("ErrorFromProto returned %T, not *Error", got)
+	}
 	if *got != *want {
 		t.Fatalf("round trip lost data:\n got %+v\nwant %+v", got, want)
 	}
@@ -185,7 +270,7 @@ func TestErrorProtoRoundTrip(t *testing.T) {
 	// A non-retryable error must survive as non-retryable; the fixture above
 	// is retryable, so on its own it cannot see a hardcoded true.
 	lost := &Error{Code: "LEASE_LOST", Message: "epoch 6 is not 7"}
-	if back := ErrorFromProto(lost.Proto()); *back != *lost {
+	if back := ErrorFromProto(lost.Proto()).(*Error); *back != *lost {
 		t.Fatalf("non-retryable round trip:\n got %+v\nwant %+v", back, lost)
 	}
 }

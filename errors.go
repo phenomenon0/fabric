@@ -22,10 +22,8 @@ type Error struct {
 	Docs       string
 }
 
-// Error is nil-receiver safe. ErrorFromProto returns a typed nil for a nil
-// input, and the obvious caller shape — `return ErrorFromProto(c.GetError())`
-// from a function returning `error` — puts that typed nil behind a non-nil
-// interface. A success path must not panic there.
+// Error is nil-receiver safe: a *Error that reached an interface as a typed
+// nil must not crash the success path it is sitting on.
 func (e *Error) Error() string {
 	if e == nil {
 		return ""
@@ -44,14 +42,24 @@ func (e *Error) Is(target error) bool {
 		return false
 	}
 	t, ok := target.(*Error)
-	return ok && t.Code == e.Code
+	// A typed-nil target is reachable — any caller holding a *Error it has not
+	// checked — and matching nothing is the right answer, not a panic.
+	return ok && t != nil && t.Code == e.Code
 }
 
+// The §4.2 sentinels. They are templates: Code is the branch key and Retryable
+// is that code's *default*. A site with better information overrides it —
+// §5.3's REAP emits WORKER_LOST on the branch where attempt >= max_attempts,
+// where nothing is left to retry, so it constructs
+// &Error{Code: "WORKER_LOST", Retryable: false, Message: "lease expired after
+// max attempts"} rather than sending ErrWorkerLost, whose default is retryable
+// because the ordinary expiry is exactly a retry. Recorded in §4.2's
+// amendments so the two sections do not disagree across a phase boundary.
 var (
 	ErrLeaseLost                = &Error{Code: "LEASE_LOST"}
 	ErrAdmissionRejected        = &Error{Code: "ADMISSION_REJECTED", Retryable: true}
 	ErrNoWorker                 = &Error{Code: "NO_WORKER", Retryable: true}
-	ErrWorkerLost               = &Error{Code: "WORKER_LOST", Retryable: true}
+	ErrWorkerLost               = &Error{Code: "WORKER_LOST", Retryable: true} // default; §5.3 REAP's final branch sets false
 	ErrTimeout                  = &Error{Code: "TIMEOUT", Retryable: true}
 	ErrCancelled                = &Error{Code: "CANCELLED"}
 	ErrBlocked                  = &Error{Code: "BLOCKED"} // awaiting approval or human review
@@ -91,11 +99,14 @@ func (e *Error) Proto() *fabricv0.Error {
 	}
 }
 
-// ErrorFromProto is the inverse of Proto. It returns *Error, not error, so
-// that Proto/ErrorFromProto stay inverses; callers assigning the result to an
-// `error` must check `p != nil` themselves, and the methods above are
-// nil-receiver safe so that a slip is a no-op rather than a panic.
-func ErrorFromProto(p *fabricv0.Error) *Error {
+// ErrorFromProto is the inverse of Proto. It returns `error`, and an untyped
+// nil for a nil input, because the caller shape is `if err :=
+// ErrorFromProto(c.GetError()); err != nil { ... }` and Complete.GetError() is
+// nil on every successful task (§5.3's COMMIT path). A typed nil there would
+// be non-nil behind the interface and would record every success as a failure
+// carrying no code, which is §4.2's one promise. Callers that need the struct
+// use errors.As or a type assertion.
+func ErrorFromProto(p *fabricv0.Error) error {
 	if p == nil {
 		return nil
 	}

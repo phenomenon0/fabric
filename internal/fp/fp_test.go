@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/gofeaturespb"
 )
 
 // The wire identities frozen by phase 0. §17 row 0's criterion is that
@@ -28,9 +29,9 @@ var frozen = []struct {
 	msg  proto.Message
 	want string
 }{
-	{&fabricv0.Envelope{}, "5bf413f75b63a0e857e1f6d6562a13e41ea3622432f6a182cb4d9cb8415770a4"},
-	{&fabricv0.Assign{}, "bfdda00dd9e8de6a6c2e0a9c5ca360ca215b359e7f20551553ee3cd5ce7a30f0"},
-	{&fabricv0.Advert{}, "4a1d7d6cedaa1d0e227fdf51f8b7abc40b8870b833c5c6a0367588875753ad98"},
+	{&fabricv0.Envelope{}, "afe9b9d79a0831913977b70d2e0997857236a1f5511cfc9196cb31e6d5b3160f"},
+	{&fabricv0.Assign{}, "7b1e1f5b2b6832fc3b89798dfe9250693c25c7a86ea670b5f2e0465f4fe10a6b"},
+	{&fabricv0.Advert{}, "28df123a2437bc8b612ee51d789a26fa7cb74f18a6916b46ca337745d0047971"},
 }
 
 func TestFingerprintsAreFrozen(t *testing.T) {
@@ -64,26 +65,92 @@ func TestFingerprintCoversImportedFiles(t *testing.T) {
 	}
 	task := protodesc.ToFileDescriptorProto((&fabricv0.Assign{}).ProtoReflect().Descriptor().ParentFile())
 
-	files, err := protodesc.NewFiles(mutatedSet(t, env, task))
-	if err != nil {
-		t.Fatalf("rebuild descriptors: %v", err)
-	}
-	mutated, err := files.FindFileByPath(task.GetName())
-	if err != nil {
-		t.Fatalf("find task.proto: %v", err)
-	}
+	mutated := relink(t, task.GetName(), env, task)
 	if bytes.Equal(fp.Fingerprint(mutated), fp.FingerprintOf(&fabricv0.Assign{})) {
 		t.Fatal("changing Envelope.payload from bytes to string left Assign's fingerprint alone; " +
 			"the fingerprint does not cover imports and placement would admit an incompatible worker")
 	}
 }
 
-// mutatedSet is env + task plus every file they import, resolved from the
-// global registry so protodesc can link them.
-func mutatedSet(t *testing.T, env, task *descriptorpb.FileDescriptorProto) *descriptorpb.FileDescriptorSet {
+// The fingerprint must not move when only google.golang.org/protobuf moves.
+// envelope.proto imports go_features.proto, which imports descriptor.proto,
+// and those bytes are shipped by the runtime, not by this repo: descriptor.proto
+// grew between protobuf-go v1.36.11 and v1.36.12 with no .proto edit here. If
+// vendor bytes were hashed, omen on one patch release and depths-mac on another
+// would compute different request_fp for a byte-identical wire, §8's filter
+// (`RequestFP == t.requestFP`) would drop every worker, and phase 2 would get
+// NO_WORKER plus a SCHEMA_MISMATCH event for a break that never happened. That
+// is also what §17 row 0's "identical across two clean builds" has to mean: a
+// clean build may resolve a different patch of a dependency.
+//
+// The import *path* must still count, or dropping a well-known import would be
+// invisible.
+func TestFingerprintIgnoresVendorDescriptorBytes(t *testing.T) {
+	vendor := func(fields ...string) *descriptorpb.FileDescriptorProto {
+		return synthFile("google/protobuf/probe.proto", "probe", fields...)
+	}
+	dep := func(importPath string) *descriptorpb.FileDescriptorProto {
+		f := synthFile("fptest/dep.proto", "fptest", "x")
+		f.Dependency = []string{importPath}
+		return f
+	}
+
+	one := fp.Fingerprint(relink(t, "fptest/dep.proto", vendor("a"), dep("google/protobuf/probe.proto")))
+	two := fp.Fingerprint(relink(t, "fptest/dep.proto", vendor("a", "b"), dep("google/protobuf/probe.proto")))
+	if !bytes.Equal(one, two) {
+		t.Fatal("a field added to a google/protobuf/* descriptor moved the fingerprint; " +
+			"a protobuf-go patch bump would then read as an intentional schema break (Invariant IX inverted)")
+	}
+
+	other := fp.Fingerprint(relink(t, "fptest/dep.proto", synthFile("google/protobuf/other.proto", "probe", "a"), dep("google/protobuf/other.proto")))
+	if bytes.Equal(one, other) {
+		t.Fatal("changing which well-known file is imported left the fingerprint alone; " +
+			"the import path must stay in the hash")
+	}
+}
+
+// api_level chooses the generated Go struct API and has no wire meaning, but it
+// is a file option and therefore inside the descriptor. If it were hashed,
+// request_fp would answer "did this peer's Go plugin pick the same struct API"
+// as well as "can this peer parse my request", so a peer that regenerated with
+// API_HYBRID — or any non-Go implementation — would be unroutable and
+// indistinguishable from a real mismatch. field_presence is wire-relevant and
+// must keep moving it.
+func TestFingerprintIgnoresGoAPILevelButNotWireFeatures(t *testing.T) {
+	want := fp.FingerprintOf(&fabricv0.Envelope{})
+	envFDP := func() *descriptorpb.FileDescriptorProto {
+		return protodesc.ToFileDescriptorProto((&fabricv0.Envelope{}).ProtoReflect().Descriptor().ParentFile())
+	}
+	// Control: relinking without mutating must reproduce the frozen value, or
+	// the two comparisons below would be measuring the relink, not the option.
+	if got := fp.Fingerprint(relink(t, "fabric/v0/envelope.proto", envFDP())); !bytes.Equal(got, want) {
+		t.Fatalf("relinked envelope.proto fingerprint %x != %x", got, want)
+	}
+
+	hybrid := envFDP()
+	proto.SetExtension(hybrid.Options.Features, gofeaturespb.E_Go,
+		&gofeaturespb.GoFeatures{ApiLevel: gofeaturespb.GoFeatures_API_HYBRID.Enum()})
+	if got := fp.Fingerprint(relink(t, "fabric/v0/envelope.proto", hybrid)); !bytes.Equal(got, want) {
+		t.Fatal("flipping api_level moved the fingerprint; a Go codegen choice is inside the wire identity")
+	}
+
+	explicit := envFDP()
+	explicit.Options.Features.FieldPresence = descriptorpb.FeatureSet_EXPLICIT.Enum()
+	if got := fp.Fingerprint(relink(t, "fabric/v0/envelope.proto", explicit)); bytes.Equal(got, want) {
+		t.Fatal("flipping field_presence left the fingerprint alone; that one does change the wire")
+	}
+}
+
+// relink links files (plus every dependency resolved from the global registry)
+// into a private registry and returns want by path, so a test can fingerprint a
+// mutated descriptor without touching the process-wide registry.
+func relink(t *testing.T, want string, files ...*descriptorpb.FileDescriptorProto) protoreflect.FileDescriptor {
 	t.Helper()
 	set := &descriptorpb.FileDescriptorSet{}
-	seen := map[string]bool{env.GetName(): true, task.GetName(): true}
+	seen := map[string]bool{}
+	for _, f := range files {
+		seen[f.GetName()] = true
+	}
 	var add func(paths []string)
 	add = func(paths []string) {
 		for _, p := range paths {
@@ -100,10 +167,40 @@ func mutatedSet(t *testing.T, env, task *descriptorpb.FileDescriptorProto) *desc
 			set.File = append(set.File, fdp)
 		}
 	}
-	add(env.Dependency)
-	add(task.Dependency)
-	set.File = append(set.File, env, task)
-	return set
+	for _, f := range files {
+		add(f.Dependency)
+	}
+	set.File = append(set.File, files...)
+
+	reg, err := protodesc.NewFiles(set)
+	if err != nil {
+		t.Fatalf("link descriptors: %v", err)
+	}
+	fd, err := reg.FindFileByPath(want)
+	if err != nil {
+		t.Fatalf("find %s: %v", want, err)
+	}
+	return fd
+}
+
+// synthFile is a throwaway proto3 file with one string field per name.
+func synthFile(path, pkg string, fields ...string) *descriptorpb.FileDescriptorProto {
+	msg := &descriptorpb.DescriptorProto{Name: proto.String("M")}
+	for i, name := range fields {
+		msg.Field = append(msg.Field, &descriptorpb.FieldDescriptorProto{
+			Name:     proto.String(name),
+			JsonName: proto.String(name),
+			Number:   proto.Int32(int32(i + 1)),
+			Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+		})
+	}
+	return &descriptorpb.FileDescriptorProto{
+		Name:        proto.String(path),
+		Package:     proto.String(pkg),
+		Syntax:      proto.String("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{msg},
+	}
 }
 
 // The fingerprint identifies a type, not a value: it must not move when the
@@ -163,22 +260,7 @@ func TestFingerprintChangesWhenFieldAdded(t *testing.T) {
 // buildFile compiles a throwaway descriptor with one string field per name.
 func buildFile(t *testing.T, fields ...string) protoreflect.FileDescriptor {
 	t.Helper()
-	msg := &descriptorpb.DescriptorProto{Name: proto.String("M")}
-	for i, name := range fields {
-		msg.Field = append(msg.Field, &descriptorpb.FieldDescriptorProto{
-			Name:     proto.String(name),
-			JsonName: proto.String(name),
-			Number:   proto.Int32(int32(i + 1)),
-			Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
-			Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-		})
-	}
-	fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
-		Name:        proto.String("fptest/a.proto"),
-		Package:     proto.String("fptest"),
-		Syntax:      proto.String("proto3"),
-		MessageType: []*descriptorpb.DescriptorProto{msg},
-	}, nil)
+	fd, err := protodesc.NewFile(synthFile("fptest/a.proto", "fptest", fields...), nil)
 	if err != nil {
 		t.Fatalf("build descriptor: %v", err)
 	}

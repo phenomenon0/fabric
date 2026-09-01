@@ -3,21 +3,39 @@
 // A fingerprint is blake3-256 over the deterministically serialized
 // FileDescriptorProto of the file a message is declared in *and of every file
 // it transitively imports*. It is stable across builds and machines, and it
-// changes on any edit to any .proto in that closure. Workers advertise it per
-// capability; placement compares it, so a schema mismatch is a filtered-out
-// worker plus a SCHEMA_MISMATCH event rather than a silent misroute.
+// changes on any edit to any .proto in that closure. Two things are excluded
+// because they are not the wire: the bytes of google/protobuf/* descriptors
+// (owned by the protobuf-go release, not by this repo) and the Go codegen
+// feature api_level. Workers advertise it per capability; placement compares
+// it, so a schema mismatch is a filtered-out worker plus a SCHEMA_MISMATCH
+// event rather than a silent misroute.
 package fp
 
 import (
 	"encoding/binary"
 	"sort"
+	"strings"
 
 	"github.com/zeebo/blake3"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/gofeaturespb"
 )
+
+// vendorPrefix names the descriptors this repo does not own. They are recorded
+// by path only: their bytes ship with google.golang.org/protobuf and change
+// between its releases (descriptor.proto grew between v1.36.11 and v1.36.12),
+// while the wire they describe does not. Hashing them would make the
+// fingerprint a function of the protobuf-go patch release, so two nodes on
+// different patch releases would compute different request_fp for a
+// byte-identical wire, §8's placement filter would drop every worker, and the
+// coordinator would report SCHEMA_MISMATCH for a break that never happened —
+// the inverse of Invariant IX. §17 row 0 asks for a fingerprint identical
+// across two clean builds; a clean build is allowed to resolve a different
+// patch of a dependency.
+const vendorPrefix = "google/protobuf/"
 
 // Fingerprint hashes the transitive import closure of desc's file. The closure
 // is required, not decorative: a FileDescriptorProto names its imports by path
@@ -65,7 +83,26 @@ func collect(fd protoreflect.FileDescriptor, out map[string]*descriptorpb.FileDe
 	if _, seen := out[fd.Path()]; seen {
 		return
 	}
-	out[fd.Path()] = protodesc.ToFileDescriptorProto(fd)
+	if strings.HasPrefix(fd.Path(), vendorPrefix) {
+		// The path still enters the hash, so adding or dropping an import of a
+		// well-known type is visible; only the vendor's bytes are excluded.
+		out[fd.Path()] = &descriptorpb.FileDescriptorProto{Name: proto.String(fd.Path())}
+		return
+	}
+	fdp := protodesc.ToFileDescriptorProto(fd)
+	// api_level picks the generated Go struct API. It is a Go codegen choice
+	// with no wire meaning, but it lives in FileOptions and would otherwise be
+	// inside the identity placement filters on: a peer that regenerated with
+	// API_HYBRID, or any non-Go implementation, would be unroutable and
+	// indistinguishable from a real schema mismatch. field_presence and every
+	// other feature stay in the hash — those do change the wire.
+	//
+	// ponytail: file-level options only. A message- or field-level pb.go
+	// feature would re-enter the hash; walk the descriptors the day one is set.
+	if f := fdp.GetOptions().GetFeatures(); f != nil {
+		proto.ClearExtension(f, gofeaturespb.E_Go)
+	}
+	out[fd.Path()] = fdp
 	imports := fd.Imports()
 	for i := 0; i < imports.Len(); i++ {
 		collect(imports.Get(i).FileDescriptor, out)

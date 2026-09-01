@@ -1,7 +1,11 @@
 package fabric
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
+	"strings"
 	"testing"
 )
 
@@ -91,4 +95,90 @@ func TestCostEstimate(t *testing.T) {
 	if got := (Cost{}).Estimate(1 << 20); got != 0 {
 		t.Errorf("free capability estimated %d, want 0", got)
 	}
+}
+
+// §5.2's CHECK constraint spells the eight states and the task_events comment
+// spells the twelve event types. Both are protocol: store/ writes the state
+// into a column whose CHECK rejects anything else, and §17 row 2's success
+// criterion is literally `WHERE type='COMPLETED'`. A typo in either is
+// invisible at compile time and surfaces a phase later as a COMMIT that
+// violates a constraint at runtime, or as a Watch branch that matches nothing
+// and an assertion that trivially passes because it counted zero rows.
+//
+// The table carries both the identifier and the spec spelling, and the
+// identifier set is read back out of types.go, so a ninth state or a
+// thirteenth event type fails here too rather than only counting itself.
+func TestStateAndEventVocabulariesMatchTheSpec(t *testing.T) {
+	listed := map[string]map[string]bool{"State": {}, "Event": {}}
+	for _, v := range []struct{ kind, ident, spec, actual string }{
+		{"State", "StatePending", "pending", StatePending},
+		{"State", "StateEligible", "eligible", StateEligible},
+		{"State", "StateLeased", "leased", StateLeased},
+		{"State", "StateRunning", "running", StateRunning},
+		{"State", "StateBlocked", "blocked", StateBlocked},
+		{"State", "StateSucceeded", "succeeded", StateSucceeded},
+		{"State", "StateFailed", "failed", StateFailed},
+		{"State", "StateCancelled", "cancelled", StateCancelled},
+
+		{"Event", "EventSubmitted", "SUBMITTED", EventSubmitted},
+		{"Event", "EventAdmitted", "ADMITTED", EventAdmitted},
+		{"Event", "EventAssigned", "ASSIGNED", EventAssigned},
+		{"Event", "EventStarted", "STARTED", EventStarted},
+		{"Event", "EventProgress", "PROGRESS", EventProgress},
+		{"Event", "EventRenewed", "RENEWED", EventRenewed},
+		{"Event", "EventCompleted", "COMPLETED", EventCompleted},
+		{"Event", "EventFailed", "FAILED", EventFailed},
+		{"Event", "EventBlocked", "BLOCKED", EventBlocked},
+		{"Event", "EventResumed", "RESUMED", EventResumed},
+		{"Event", "EventCancelled", "CANCELLED", EventCancelled},
+		{"Event", "EventLeaseExpired", "LEASE_EXPIRED", EventLeaseExpired},
+	} {
+		if v.actual != v.spec {
+			t.Errorf("%s = %q, but §5.1/§5.2 spells it %q — store/, sched/ and worker/ "+
+				"must all use this exact string", v.ident, v.actual, v.spec)
+		}
+		listed[v.kind][v.ident] = true
+	}
+
+	for kind, idents := range listed {
+		for _, ident := range declaredConsts(t, "types.go", kind) {
+			if !idents[ident] {
+				t.Errorf("types.go declares %s, which no §5.1/§5.2 vocabulary entry covers "+
+					"(add it to the spec and to this table, or delete it)", ident)
+			}
+		}
+	}
+}
+
+// declaredConsts returns the names of the package-level string constants in
+// file whose identifier starts with prefix. Reflection cannot enumerate
+// constants, and a count of the test's own table would only count the table.
+func declaredConsts(t *testing.T, file, prefix string) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", file, err)
+	}
+	var names []string
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs := spec.(*ast.ValueSpec)
+			for i, n := range vs.Names {
+				if !strings.HasPrefix(n.Name, prefix) || i >= len(vs.Values) {
+					continue
+				}
+				if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					names = append(names, n.Name)
+				}
+			}
+		}
+	}
+	if len(names) == 0 {
+		t.Fatalf("no %s* constants found in %s; the guard is reading the wrong file", prefix, file)
+	}
+	return names
 }
