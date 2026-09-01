@@ -1,0 +1,45 @@
+edition = "2024";
+
+package fabric.v0;
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+
+// Resources is one int64 map, never floats (BLUEPRINT §4.1).
+// Well-known keys: cpu_milli, ram_bytes, gpu_milli, vram_bytes, disk_bytes.
+// Anything else is a custom unit ("window.level10000", "radio.ibss").
+message Resources {
+  map<string, int64> units = 1;
+}
+
+// Cost is what a metered capability charges, in micro-USD (BLUEPRINT §8.5).
+message Cost {
+  int64 per_call_micro = 1;
+  int64 per_unit_micro = 2;
+  string unit = 3;
+}
+
+message Capability {
+  string name = 1;
+  map<string, string> attrs = 2;  // model, loaded, ctx, quant, server, hwaccel ...
+  Resources requires = 3;
+  bool idempotent = 4;
+  string risk = 5;
+  string side_effect = 6;
+  uint32 timeout_ms = 7;
+  bytes request_fp = 8;  // blake3(FileDescriptorProto) of the request type's file
+  bytes reply_fp = 9;
+  Cost cost = 10;  // absent = free
+}
+
+message Advert {
+  string worker_id = 1;  // "<node>/<boot_id>"
+  string node = 2;
+  string boot_id = 3;    // new per process start; invalidates every reservation
+  string build = 4;      // git describe of the worker binary
+  Resources total = 5;
+  Resources free = 6;    // refreshed on heartbeat; hint, not reservation ledger
+  repeated Capability caps = 7;
+  uint32 max_concurrency = 8;
+  bool draining = 9;
+}

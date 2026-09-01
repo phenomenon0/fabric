@@ -1,0 +1,13 @@
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+  except:
+    # BLUEPRINT §10/§18 fix the package at fabric.v0; buf's PACKAGE_VERSION_SUFFIX
+    # only accepts v1 and up. The spec wins.
+    - PACKAGE_VERSION_SUFFIX
+breaking:
+  use:
+    - FILE

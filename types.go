@@ -1,0 +1,177 @@
+// Package fabric is a Go-native typed work fabric: declare capabilities and
+// resources, submit work, let the runtime place it with fenced leases.
+//
+// This file is BLUEPRINT §4.1 — the core types every other package speaks.
+package fabric
+
+import (
+	"time"
+
+	"google.golang.org/protobuf/proto"
+)
+
+// Well-known Resources keys (BLUEPRINT §4.1). Anything else is a custom unit;
+// an exclusive unit is a custom key with capacity 1 ("window.level10000": 1).
+const (
+	CPUMilli  = "cpu_milli"
+	RAMBytes  = "ram_bytes"
+	GPUMilli  = "gpu_milli"
+	VRAMBytes = "vram_bytes"
+	DiskBytes = "disk_bytes"
+)
+
+// Resources is one int64 map, not a struct, in milli-units and bytes.
+// Integers, never floats: 0.1+0.2 GPUs must fit on a 0.3 GPU node.
+type Resources map[string]int64
+
+// Fits reports whether in can be carved out of r: for every key in in,
+// in[k] <= r[k]. A key r does not advertise reads 0, so asking for a resource
+// this node never declared always fails — that is the point, an undeclared
+// exclusive unit ("radio.ibss") must not be silently available.
+func (r Resources) Fits(in Resources) bool {
+	for k, v := range in {
+		if v > r[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// Sub returns r - o over the union of both key sets. Keys present only in o
+// go negative rather than vanishing, so an over-subscription is visible to the
+// caller instead of rounding away to zero.
+func (r Resources) Sub(o Resources) Resources {
+	out := make(Resources, len(r)+len(o))
+	for k, v := range r {
+		out[k] = v
+	}
+	for k, v := range o {
+		out[k] = out[k] - v
+	}
+	return out
+}
+
+// Frac is r[k] as a fraction of total[k], for scoring in placement (§8).
+// A total of zero is "no capacity", which no request can fill: 0.
+func (r Resources) Frac(total Resources, k string) float64 {
+	t := total[k]
+	if t == 0 {
+		return 0
+	}
+	return float64(r[k]) / float64(t)
+}
+
+// Cost is what a metered capability charges, in micro-USD (BLUEPRINT §8.5).
+// Zero for local hardware.
+type Cost struct {
+	PerCall int64
+	PerUnit int64
+	Unit    string // "token", "second", "image"; "" when PerUnit == 0
+}
+
+// Estimate is what admission compares against MaxCost and the queue budget.
+func (c Cost) Estimate(units int64) int64 { return c.PerCall + c.PerUnit*units }
+
+// WorkerID is "<node>/<boot_id>": a changed boot_id is a different worker and
+// invalidates every reservation it held.
+type WorkerID string
+
+// TaskID is a ULID.
+type TaskID string
+
+// Lease is the fence (Invariant I). Only Epoch may act on the task.
+type Lease struct {
+	Owner WorkerID
+	Epoch uint64
+	Until time.Time
+}
+
+// ObjectRef names bulk data by content, so it never enters the coordinator
+// (Invariant III). Hash is a cowrie multihash, "1220" + 64 hex (SHA-256).
+type ObjectRef struct {
+	Hash   string
+	Size   uint64
+	Schema string // proto full name, "" for raw bytes
+}
+
+// Reliability, Backpressure and StreamPriority are the explicit policy every
+// stream must state (Invariant V): no unbounded buffers anywhere.
+type Reliability int
+
+const (
+	Reliable Reliability = iota
+	BestEffort
+)
+
+type Backpressure int
+
+const (
+	Block Backpressure = iota
+	DropOldest
+	KeepLatest
+)
+
+// StreamPriority is BLUEPRINT §4.1's StreamPolicy.Priority. It is not named
+// Priority because §4 already uses that identifier for the TaskOption.
+type StreamPriority int
+
+const (
+	Control StreamPriority = iota
+	Data
+	Bulk
+)
+
+type StreamPolicy struct {
+	Reliability  Reliability
+	Backpressure Backpressure
+	Priority     StreamPriority
+	Buffer       int
+}
+
+// Risk and SideEffect are the two axes a capability declares. They are strings
+// because that is how they travel (§6 Capability.risk / .side_effect) and
+// because an unknown value from a newer peer must survive the round trip.
+type Risk string
+
+const (
+	RiskReadOnly    Risk = "read_only"
+	RiskLowWrite    Risk = "low_write"
+	RiskMediumWrite Risk = "medium_write"
+	RiskHighWrite   Risk = "high_write"
+	RiskSensitive   Risk = "sensitive"
+	RiskDangerous   Risk = "dangerous"
+)
+
+type SideEffect string
+
+const (
+	SideEffectNone              SideEffect = "none"
+	SideEffectReversible        SideEffect = "reversible"
+	SideEffectPersistent        SideEffect = "persistent"
+	SideEffectExternal          SideEffect = "external"
+	SideEffectDestructive       SideEffect = "destructive"
+	SideEffectSecuritySensitive SideEffect = "security_sensitive"
+)
+
+// Capability is what a worker provides (BLUEPRINT §4).
+type Capability struct {
+	Name       string            // "llm.generate", "browser.fetch", "display.cast"
+	Attrs      map[string]string // model=qwen3.6, loaded=true, ctx=16384
+	Requires   Resources         // per-call reservation (Invariant II)
+	Cost       Cost              // micro-USD; zero for local hardware
+	Idempotent bool              // safe to re-run after a lost lease
+	Risk       Risk
+	SideEffect SideEffect
+	Timeout    time.Duration
+	Redact     func(proto.Message) proto.Message // for logs
+}
+
+// TaskEvent is one row of a task's journal, replayed by Watch.
+type TaskEvent struct {
+	TaskID  TaskID
+	Seq     uint64
+	Epoch   uint64
+	Type    string
+	At      time.Time
+	Payload proto.Message
+}

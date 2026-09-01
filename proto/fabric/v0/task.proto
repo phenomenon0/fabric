@@ -1,0 +1,51 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "fabric/v0/envelope.proto";
+import "fabric/v0/worker.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+
+message Assign {
+  string task_id = 1;
+  uint64 epoch = 2;
+  google.protobuf.Timestamp lease_until = 3;
+  Envelope task = 4;
+  Resources reserve = 5;
+  uint64 coord_epoch = 6;  // Invariant XV: coordinator authority is epoch-fenced
+}
+
+message AssignAck {
+  string task_id = 1;
+  uint64 epoch = 2;
+  bool accepted = 3;  // the ACK is the reservation (Invariant II)
+  string reason = 4;
+  Resources free = 5;
+}
+
+message Renew {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+}
+
+message Complete {
+  string task_id = 1;
+  uint64 epoch = 2;
+  oneof outcome {
+    bytes result = 3;      // <= 64 KiB inline (Invariant III)
+    string result_ref = 4; // cowrie multihash when spilled
+    Error error = 5;
+  }
+  int64 cost_micro = 6;
+}
+
+message Progress {
+  string task_id = 1;
+  uint64 epoch = 2;
+  float fraction = 3;
+  string note = 4;
+}

@@ -1,0 +1,46 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+
+// Kind is the five semantics of BLUEPRINT §3. Value names carry the enum
+// prefix so `buf lint` (ENUM_VALUE_PREFIX) and edition 2024's
+// enforce_naming_style both pass; the wire numbers are BLUEPRINT §10's.
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_COMMAND = 1;
+  KIND_EVENT = 2;
+  KIND_QUERY = 3;
+  KIND_TASK = 4;
+  KIND_STREAM = 5;
+}
+
+message Envelope {
+  string id = 1;                      // ULID
+  Kind kind = 2;
+  string capability = 3;              // or topic / stream / cell name
+  string scope = 4;
+  bytes schema_fp = 5;                // blake3-256(FileDescriptorProto, deterministic)
+  string type_name = 6;               // proto full name, for debugging / protojson
+  map<string, string> trace = 7;      // OTel MapCarrier — no adapter needed
+  bytes payload = 8;                  // <= 64 KiB inline
+  string payload_ref = 9;             // cowrie multihash when spilled
+  string caller = 10;                 // worker_id or "user:<name>"
+  google.protobuf.Timestamp sent_at = 11;
+}
+
+// Error is the one error vocabulary (BLUEPRINT §4.2), on the wire and in Go.
+message Error {
+  string code = 1;
+  string message = 2;
+  string hint = 3;
+  string field = 4;
+  string request_id = 5;
+  bool retryable = 6;
+  uint32 retry_after_ms = 7;
+  string docs = 8;
+}
