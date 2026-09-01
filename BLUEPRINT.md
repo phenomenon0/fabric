@@ -209,7 +209,7 @@ type ObjectRef struct {
 type StreamPolicy struct {
 	Reliability  Reliability  // Reliable | BestEffort
 	Backpressure Backpressure // Block | DropOldest | KeepLatest
-	Priority     Priority     // Control | Data | Bulk
+	Priority     Priority     // Control | Data | Bulk — the Go type is named StreamPriority, see amendments
 	Buffer       int
 }
 
@@ -248,6 +248,8 @@ var (
 	ErrNotFound          = &Error{Code: "NOT_FOUND"}                          // task unknown to this coordinator
 )
 ```
+
+The sentinels are templates: `Code` is the branch key and `Retryable` is that code's *default*, which a site with better information overrides. §5.3's REAP emits `WORKER_LOST` on the branch where `attempt >= max_attempts`, where nothing is left to retry, so it builds `{code: WORKER_LOST, retryable: 0}` explicitly rather than sending `ErrWorkerLost`, whose default is retryable because the ordinary lease expiry *is* a retry. A client that trusted the sentinel there would resubmit work the coordinator has already given up on.
 
 `errors.Is` works on `Code`. Remote failure is visible (Invariant VIII): a `Do` that times out says `TIMEOUT`, a `Do` with no provider says `NO_WORKER`, never a bare `context deadline exceeded`.
 
@@ -600,7 +602,7 @@ If this ever delegates to Kueue, a task maps onto its Workload as a field mappin
 Residency and locality are the right score for GPUs and the wrong one for a metered API. An OpenAI or fal capability is always "resident", has no locality, and costs money per call. Three additions make such capabilities first-class without a second scheduler:
 
 1. **Advertised cost.** `Capability.Cost{PerCall, PerUnit, Unit}` in micro-USD (§4.1, §6). Local hardware advertises zero; electricity is not modelled.
-2. **Budget is admission.** `queues.budget_micro` per `budget_window_ms` (NULL = unbounded). At `Submit` the coordinator stores `est_cost_micro = Cost.Estimate(EstimatedUnits)`; admission adds it to the queue's `spent_micro` for the current window and refuses to admit when the sum would exceed the budget. The task stays `pending` with `BUDGET_EXCEEDED{retry_after: window reset}`, visibly (Invariant VIII). `Complete.cost_micro` carries the actual; the counter is corrected from actual on completion. Budget lives on the queue because the queue is already the unit of policy; `MaxCost` is the caller's own ceiling and is checked at `Submit`.
+2. **Budget is admission.** `queues.budget_micro` per `budget_window_ms` (NULL = unbounded). At `Submit` the coordinator stores `est_cost_micro = Cost.Estimate(EstimatedUnits)`; admission adds it to the queue's `spent_micro` for the current window and refuses to admit when the sum would exceed the budget. The task stays `pending` with `BUDGET_EXCEEDED{retry_after: window reset}`, visibly (Invariant VIII). `Complete.cost_micro` carries the actual; the counter is corrected from actual on completion. The field has explicit presence (§10), so an adapter that reports nothing leaves `spent_micro` at the estimate rather than being read as free. Budget lives on the queue because the queue is already the unit of policy; `MaxCost` is the caller's own ceiling and is checked at `Submit`.
 3. **Cost in the score.** `s -= 25 * est_cost / max(est_cost over candidates)`. A free local model beats a paid API when both fit; the paid API wins when the local model is not resident and the caller's `Deadline` is tighter than the swap cost.
 
 **Rate limits are not a resource.** A metered API's concurrency limit is a custom resource (`api.openai.inflight: 50`) and is reserved like any other. Its requests-per-minute limit is the adapter's to enforce by making the handler wait; a token bucket in the scheduler would be a second scheduler. Latency is an attribute, not a score term: adapters advertise `latency_ms_p50` and callers that care constrain on it.
@@ -706,18 +708,22 @@ message Envelope {
 }
 
 message Assign    { string task_id = 1; uint64 epoch = 2; google.protobuf.Timestamp lease_until = 3; Envelope task = 4; Resources reserve = 5; uint64 coord_epoch = 6; }
-message AssignAck { string task_id = 1; uint64 epoch = 2; bool accepted = 3; string reason = 4; Resources free = 5; }
+message AssignAck { string task_id = 1; uint64 epoch = 2; bool accepted = 3; string reason = 4; Resources free = 5; Error error = 6; }
 message Cancel    { string task_id = 1; uint64 epoch = 2; string reason = 3; uint64 coord_epoch = 4; }
 message Start     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
 message Renew     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
-message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6; }
+message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6 [features.field_presence = EXPLICIT]; }
 message Error     { string code = 1; string message = 2; string hint = 3; string field = 4; string request_id = 5; bool retryable = 6; uint32 retry_after_ms = 7; string docs = 8; }
 message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; string note = 4; }
 ```
 
-`Cancel` is the second coordinator-originated message, so it carries `coord_epoch` for the same reason `Assign` does (§13.1 item 2). `Start` is the fenced `leased → running` write of §5.3 — distinct from `AssignAck`, which is the reservation and happens before LEASE assigns the epoch. Both are in v0 from day one so phases 6 and 8 are config changes, not wire changes.
+`Cancel` is the second coordinator-originated message, so it carries `coord_epoch` for the same reason `Assign` does (§13.1 item 2). `Start` is the fenced `leased → running` write of §5.3 — distinct from `AssignAck`, which is the reservation and happens before LEASE assigns the epoch. Adding a message later would *not* be a wire break (`buf breaking` with `use: FILE` catches renumber and delete, not addition); both are written here because §5.3 and §14 already name them and phase 1 sends `Start`, so the whole fenced family gets its `epoch` / `coord_epoch` fields decided once instead of one message at a time.
 
-**Generated Go API level.** Every `.proto` sets `option features.(pb.go).api_level = API_OPEN`. Edition 2024 defaults to Opaque, but §4 and §15.1 construct every message as a struct literal (`&llm.Request{Model: ...}`); the option is a file option and therefore part of the frozen descriptor, so this is decided in phase 0 rather than paid for later as a wide diff. **`buf lint` exceptions** (`proto/buf.yaml`): `PACKAGE_VERSION_SUFFIX` (the package is `fabric.v0`) and `ENUM_VALUE_PREFIX` (§10's `Kind` value names are `COMMAND`, not `KIND_COMMAND`, and `protojson` emits value names, so the prefix would be a wire-visible difference).
+`AssignAck.error` is the refusal's branch key: a worker that rejects a reservation because the `coord_epoch` is stale (Invariant XV), because its own ledger says no, or because the fingerprint does not match must set `error.code` to `STALE_COORDINATOR` / `ADMISSION_REJECTED` / `SCHEMA_MISMATCH`. `reason` is human text. Invariant VIII holds on the reservation path too, so §13.1's failover detection reads a code, never a string match.
+
+**Field presence.** Every file sets `option features.field_presence = IMPLICIT`, which keeps §10's messages proto3-shaped and is part of the frozen descriptor. The consequence is that a scalar cannot distinguish unset from zero, so any field where "unreported" and "zero" differ must opt back in per field: `Complete.cost_micro` does, because §8.5 corrects the queue's `spent_micro` from the actual and an adapter that never reports cost would otherwise bill zero — a metered capability silently free and `BUDGET_EXCEEDED` never firing. Unset means unreported; the correction skips the field rather than subtracting the estimate and adding nothing.
+
+**Generated Go API level.** Every `.proto` sets `option features.(pb.go).api_level = API_OPEN`. Edition 2024 defaults to Opaque, but §4 and §15.1 construct every message as a struct literal (`&llm.Request{Model: ...}`); the option is a file option and therefore part of the frozen descriptor (but not of the fingerprint — see below), so this is decided in phase 0 rather than paid for later as a wide diff. **`buf lint` exceptions** (`proto/buf.yaml`): `PACKAGE_VERSION_SUFFIX` (the package is `fabric.v0`) and `ENUM_VALUE_PREFIX` (§10's `Kind` value names are `COMMAND`, not `KIND_COMMAND`, and `protojson` emits value names, so the prefix would be a wire-visible difference).
 
 **Breaking-change baseline.** `proto/frozen.binpb` — a `buf build` image checked in, not a git ref: work happens on `main`, where a git baseline is the working tree's own parent and an intentional break could never be committed green. `make freeze` re-records it, in the same commit as the break. `proto_test.go` runs `buf lint`, `buf breaking` and a `buf generate` drift diff, so `go test` alone fails on a stale `.pb.go` or an unintended break.
 
@@ -734,6 +740,8 @@ fp := blake3.Sum256(b)   // github.com/zeebo/blake3 — has NEON, lukechampine's
 ```
 
 Stable across builds, changes on any edit to the `.proto` file. Advert carries it per capability; placement compares (§8). Mismatch is a filtered-out worker plus a `SCHEMA_MISMATCH` event, not a silent misroute.
+
+Two things are outside the hash because they are not the wire. **`google/protobuf/*` descriptors enter by path only, not by bytes**: they ship with `google.golang.org/protobuf` (`descriptor.proto` grew between v1.36.11 and v1.36.12 with no `.proto` edit here), and hashing them would make `request_fp` a function of the protobuf-go patch release — omen and depths-mac on different patches would mutually mismatch on a byte-identical wire, placement would drop every worker, and the coordinator would emit `SCHEMA_MISMATCH` for a break that never happened. The path stays in the hash, so adding or dropping a well-known import is still visible. **`features.(pb.go).api_level` is cleared before hashing**: it selects the generated Go struct API and has no wire meaning, so a peer that regenerated with `API_HYBRID` — or any non-Go implementation — must still be routable. `features.field_presence` and every other wire-affecting feature stay in. This is what §17 row 0's "identical across two clean builds" has to mean: a clean build may resolve a different patch of a dependency.
 
 **Tracing** [B]: `propagation.NewCompositeTextMapPropagator(TraceContext{}, Baggage{})` injects into `env.Trace` on send and extracts on receive; every handler runs under `tracer.Start(ctx, "fabric."+kind, WithSpanKind(Server))`. `go.opentelemetry.io/otel v1.46.0`, pin 1.47.0 when final. Task events carry `trace_json` so `Await` on another process still joins the trace.
 
@@ -947,3 +955,33 @@ Estimated size: core (fabric, bus/nats, store, sched, worker, object, cell) ≈ 
 
 - **noderender epoch field** — the one change on the iOS side; needs the armv7s toolchain recipe in memory (`noderender-build-toolchain.md`).
 - **Fleet reach** — the pads are on the Pi island today; phase 6's adapter host is the Pi, and the Pi's route to omen is the USB gadget, not Wi-Fi. Verify before phase 6, not now.
+
+---
+
+## 21. Amendments (dated)
+
+Phase 0's deliverable is a freeze, so every edit this document received after `91bb745` (the pre-implementation blueprint) is recorded here with what it replaced. A reviewer checking conformance can therefore tell a decision the freeze forced from a spec quietly moved to match the code. Nothing below changes the model in §0–§20.
+
+### 2026-09-01 — phase 0 round 1 (`2517878`; edited inside the implementation commit, not disclosed in that phase's report)
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §10 message list | `Assign`, `AssignAck`, `Renew`, `Complete`, `Error`, `Progress` | plus `Cancel` and `Start` | §5.3 already names a fenced START statement and §14 a cancel path; the whole fenced family gets its `epoch` / `coord_epoch` decided once. Corrected in round 2: adding a message later would not have been a wire break, so this is a choice, not a necessity. |
+| §10 | — | "Generated Go API level" paragraph: every file sets `features.(pb.go).api_level = API_OPEN`, and the two `buf lint` exceptions (`PACKAGE_VERSION_SUFFIX`, `ENUM_VALUE_PREFIX`) | Edition 2024 defaults to Opaque structs, which §4/§15.1's struct literals are not; it is a file option, so it is part of the frozen descriptor and had to be decided in phase 0. |
+| §10 | `buf breaking` against `main` | plus the `proto/frozen.binpb` paragraph | Work happens on `main`, where a git baseline is the working tree's own parent, so an intentional break could never be committed green. |
+| §10 fingerprint snippet | one file | plus the import-closure comment | A `FileDescriptorProto` names its imports by path only, so hashing one file leaves a change to an imported type (`Assign` embeds `Envelope`) invisible to placement's `request_fp` check. |
+| §18 | `types.go … Error`; `proto/fabric/v0/` without `frozen.binpb` | `errors.go`, `proto_test.go`, `Makefile`, `internal/fp/`, `frozen.binpb` rows | `errors.go` is split from `types.go` because it imports the generated proto; the rest are the phase's actual deliverables. |
+| §4.1 (not written down at the time) | `StreamPolicy.Priority Priority` | Go type named `StreamPriority` | §4 already uses `Priority` for the `TaskOption` constructor; two exported identifiers cannot share a name. The field is still `Priority`. |
+
+### 2026-09-01 — phase 0 round 2
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §4.2 | thirteen sentinels, each with a fixed `Retryable` | the sentinels are templates whose `Retryable` is the code's *default* | §5.3's REAP writes `WORKER_LOST` with `retryable 0` on the exhausted-attempts branch. Two sections disagreed about the same code across a phase boundary; the reaper constructs its own error there. |
+| §10 `AssignAck` | `reason` only | `Error error = 6` | Invariants XV and VIII met on the reservation path: a `STALE_COORDINATOR` refusal must be a code, not a string the coordinator greps. Pure field addition. |
+| §10 `Complete` | `int64 cost_micro = 6` | `[features.field_presence = EXPLICIT]` | Under the file's IMPLICIT default, "free" and "unreported" are the same wire, so §8.5's correction would bill a metered adapter zero and `BUDGET_EXCEEDED` would never fire. |
+| §10 | field presence never mentioned | "Field presence" paragraph | All three files set `features.field_presence = IMPLICIT`; it is a file feature, inside the frozen descriptor and inside every fingerprint, and it has consequences §8.5 must not assume away. |
+| §10 fingerprint | whole transitive closure, byte for byte | `google/protobuf/*` by path only; `features.(pb.go).api_level` cleared | Verified: with the round-1 code and no `.proto` edit at all, `google.golang.org/protobuf@v1.36.11` rotates all three fingerprints; with the guard they are byte-identical on both. Otherwise a dependency patch reads as an intentional schema break and two nodes mutually mismatch on an identical wire. |
+| §8.5 | "corrected from actual on completion" | plus: an unset `cost_micro` leaves the estimate standing | Same reason as above, stated where the accounting lives. |
+
+Re-recorded in the same commits: the three frozen fingerprint constants in `internal/fp/fp_test.go`, and `proto/frozen.binpb` (the presence change on `cost_micro` is what `buf breaking` reports; the wire bytes are unchanged).
