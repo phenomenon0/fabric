@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
 // The whole point of §4.2 is that callers branch on the code, never on the
@@ -107,12 +109,12 @@ func TestSentinelCodesAreTheSpecVocabulary(t *testing.T) {
 	declared := declaredSentinelCodes(t)
 	for _, code := range declared {
 		if want[code] == nil {
-			t.Errorf("errors.go declares a sentinel with code %s that §4.2 does not list "+
+			t.Errorf("the package declares a sentinel with code %s that §4.2 does not list "+
 				"(add it to §4.2 and to this table, or delete it)", code)
 		}
 	}
 	if len(declared) != len(want) {
-		t.Errorf("errors.go declares %d sentinels, §4.2 lists %d", len(declared), len(want))
+		t.Errorf("the package declares %d sentinels, §4.2 lists %d", len(declared), len(want))
 	}
 	seen := map[string]bool{}
 	for _, code := range declared {
@@ -124,44 +126,47 @@ func TestSentinelCodesAreTheSpecVocabulary(t *testing.T) {
 }
 
 // declaredSentinelCodes reads the Code of every package-level `= &Error{...}`
-// in errors.go. Reflection cannot enumerate package variables, and a hand-kept
-// slice would be the same tautology as counting the table above.
+// across every non-test file in the package (packageFiles, types_test.go).
+// Reflection cannot enumerate package variables, and a hand-kept slice would be
+// the same tautology as counting the table above. Scanning the package rather
+// than errors.go alone is load-bearing: verified that a fourteenth sentinel
+// declared in a second file, or written positionally so it carries no `Code:`
+// key, passed the single-file version of this guard clean.
 func declaredSentinelCodes(t *testing.T) []string {
 	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), "errors.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse errors.go: %v", err)
-	}
 	var codes []string
-	for _, d := range f.Decls {
-		gd, ok := d.(*ast.GenDecl)
-		if !ok || gd.Tok != token.VAR {
-			continue
-		}
-		for _, spec := range gd.Specs {
-			for _, v := range spec.(*ast.ValueSpec).Values {
-				unary, ok := v.(*ast.UnaryExpr)
-				if !ok || unary.Op != token.AND {
-					continue
-				}
-				lit, ok := unary.X.(*ast.CompositeLit)
-				if !ok {
-					continue
-				}
-				if id, ok := lit.Type.(*ast.Ident); !ok || id.Name != "Error" {
-					continue
-				}
-				for _, el := range lit.Elts {
-					kv, ok := el.(*ast.KeyValueExpr)
+	for _, f := range packageFiles(t) {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, v := range vs.Values {
+					unary, ok := v.(*ast.UnaryExpr)
+					if !ok || unary.Op != token.AND {
+						continue
+					}
+					lit, ok := unary.X.(*ast.CompositeLit)
 					if !ok {
 						continue
 					}
-					if k, ok := kv.Key.(*ast.Ident); !ok || k.Name != "Code" {
+					if id, ok := lit.Type.(*ast.Ident); !ok || id.Name != "Error" {
 						continue
 					}
-					code, err := strconv.Unquote(kv.Value.(*ast.BasicLit).Value)
-					if err != nil {
-						t.Fatalf("sentinel Code is not a string literal: %v", err)
+					name := "?"
+					if i < len(vs.Names) {
+						name = vs.Names[i].Name
+					}
+					code, ok := sentinelCode(t, lit)
+					if !ok {
+						// A positional literal (or one with no Code at all) is
+						// invisible to a key-based reader, so the count check
+						// above would pass with an extra sentinel present.
+						t.Errorf("%s is a package-level &Error with no explicit Code: field; "+
+							"write it as &Error{Code: \"...\"} so the vocabulary guard can see it", name)
+						continue
 					}
 					codes = append(codes, code)
 				}
@@ -169,9 +174,69 @@ func declaredSentinelCodes(t *testing.T) []string {
 		}
 	}
 	if len(codes) == 0 {
-		t.Fatal("found no sentinels in errors.go; the guard is reading the wrong file")
+		t.Fatal("found no sentinels in the package; the guard is reading the wrong directory")
 	}
 	return codes
+}
+
+// sentinelCode extracts the Code string literal from an &Error{...} literal.
+func sentinelCode(t *testing.T, lit *ast.CompositeLit) (string, bool) {
+	t.Helper()
+	for _, el := range lit.Elts {
+		kv, ok := el.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if k, ok := kv.Key.(*ast.Ident); !ok || k.Name != "Code" {
+			continue
+		}
+		bl, ok := kv.Value.(*ast.BasicLit)
+		if !ok || bl.Kind != token.STRING {
+			t.Fatalf("sentinel Code is not a string literal: %v", kv.Value)
+		}
+		code, err := strconv.Unquote(bl.Value)
+		if err != nil {
+			t.Fatalf("sentinel Code %s: %v", bl.Value, err)
+		}
+		return code, true
+	}
+	return "", false
+}
+
+// A wire Error with no code is the inverse of Invariant VIII: non-nil, so every
+// caller treats it as a failure, but matching none of the thirteen sentinels,
+// defaulting Retryable to false — which makes §5.3's FAIL finalize a task that
+// should have retried — and, with no message either, formatting as the empty
+// string. Both paths §10 names can produce one: Complete{outcome: error{}} has
+// a non-nil GetError(), and AssignAck.error is written by a refusing worker.
+// The decode boundary is the one place this can be stopped, so it substitutes
+// SCHEMA_MISMATCH: a peer that cannot name its own failure is not speaking this
+// protocol.
+func TestCodelessWireErrorGetsACode(t *testing.T) {
+	err := ErrorFromProto(&fabricv0.Error{Message: "boom"})
+	e, ok := err.(*Error)
+	if !ok {
+		t.Fatalf("ErrorFromProto returned %T", err)
+	}
+	if e.Code == "" {
+		t.Fatal("a codeless wire error survived decoding with no code; errors.Is matches no sentinel " +
+			"and §5.3's FAIL would finalize a task on a default it was never told")
+	}
+	if !errors.Is(e, ErrSchemaMismatch) {
+		t.Errorf("codeless error decoded as %s, want SCHEMA_MISMATCH", e.Code)
+	}
+	if e.Message != "boom" || !strings.Contains(e.Hint, "no code") {
+		t.Errorf("the substitution must keep the peer's message and say what it did: %+v", e)
+	}
+	// The empty envelope is the worst case: no code and no message at all.
+	if got := ErrorFromProto(&fabricv0.Error{}).Error(); got == "" {
+		t.Fatal("an empty wire error formatted as the empty string: a failure that logs nothing")
+	}
+	// In-process constructions cannot be intercepted at a decode boundary, so
+	// Error() itself must stay loud rather than print a bare "".
+	if got := (&Error{}).Error(); got == "" {
+		t.Fatal("&Error{}.Error() is empty; a codeless error must announce itself")
+	}
 }
 
 // The round trip below is self-inverse and therefore blind to a symmetric

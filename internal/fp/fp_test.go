@@ -3,6 +3,8 @@ package fp_test
 import (
 	"bytes"
 	"encoding/hex"
+	"runtime/debug"
+	"slices"
 	"testing"
 
 	"github.com/phenomenon0/fabric/internal/fp"
@@ -29,9 +31,26 @@ var frozen = []struct {
 	msg  proto.Message
 	want string
 }{
-	{&fabricv0.Envelope{}, "afe9b9d79a0831913977b70d2e0997857236a1f5511cfc9196cb31e6d5b3160f"},
-	{&fabricv0.Assign{}, "7b1e1f5b2b6832fc3b89798dfe9250693c25c7a86ea670b5f2e0465f4fe10a6b"},
-	{&fabricv0.Advert{}, "28df123a2437bc8b612ee51d789a26fa7cb74f18a6916b46ca337745d0047971"},
+	{&fabricv0.Envelope{}, "5c29e65a0e98a60944471a6b51a38293b9206e43c50c7a879f174ff16fee198c"},
+	{&fabricv0.Assign{}, "b5a3a8d5e969e86f7fe74814b9a1d38f3eab280cea59004ee5ec99c5e6c5fc7e"},
+	{&fabricv0.Advert{}, "896c886eaf0a7253a2d4a7a9b2710c5893ca533c38ba39216798eb960de41d20"},
+}
+
+// protobufVersion reports the resolved google.golang.org/protobuf, which is
+// part of this hash's trust base (see fp.go): a rotation with no .proto edit is
+// a dependency bump, not a wire break, and the failure above must not send the
+// reader looking for a schema change that never happened.
+func protobufVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "google.golang.org/protobuf (version unknown)"
+	}
+	for _, d := range info.Deps {
+		if d.Path == "google.golang.org/protobuf" {
+			return d.Path + " " + d.Version
+		}
+	}
+	return "google.golang.org/protobuf (not in build info)"
 }
 
 func TestFingerprintsAreFrozen(t *testing.T) {
@@ -41,7 +60,10 @@ func TestFingerprintsAreFrozen(t *testing.T) {
 		if got != f.want {
 			t.Errorf("%s fingerprint drifted\n got %s\nwant %s\n"+
 				"If the .proto genuinely changed, this is the intentional schema break of "+
-				"Invariant IX: update the constant in the same commit.", name, got, f.want)
+				"Invariant IX: update the constant in the same commit. If no .proto "+
+				"changed, suspect the canonical form before the wire: this hash is "+
+				"produced by %s's Deterministic marshaler, which upstream stabilises "+
+				"within a release, not across releases.", name, got, f.want, protobufVersion())
 		}
 	}
 }
@@ -138,6 +160,29 @@ func TestFingerprintIgnoresGoAPILevelButNotWireFeatures(t *testing.T) {
 	explicit.Options.Features.FieldPresence = descriptorpb.FeatureSet_EXPLICIT.Enum()
 	if got := fp.Fingerprint(relink(t, "fabric/v0/envelope.proto", explicit)); bytes.Equal(got, want) {
 		t.Fatal("flipping field_presence left the fingerprint alone; that one does change the wire")
+	}
+}
+
+// A peer that does not import go_features.proto at all must fingerprint the
+// same. This is the inverse of the api_level test above and the half that
+// matters for the claim both make: the option is cleared, but the *import* that
+// carries it is a path string inside the importing file's own bytes, so leaving
+// it in the hash would keep the Go codegen choice inside the wire identity by
+// the other door. A non-Go implementation of fabric.v0 — or a Go peer
+// regenerated without the option — writes exactly this descriptor, and §8 must
+// route to it rather than filter it out with SCHEMA_MISMATCH for a wire that is
+// byte-identical.
+func TestFingerprintIgnoresTheGoFeaturesImport(t *testing.T) {
+	noGo := protodesc.ToFileDescriptorProto((&fabricv0.Envelope{}).ProtoReflect().Descriptor().ParentFile())
+	proto.ClearExtension(noGo.Options.Features, gofeaturespb.E_Go)
+	before := len(noGo.Dependency)
+	noGo.Dependency = slices.DeleteFunc(noGo.Dependency, func(p string) bool { return p == "google/protobuf/go_features.proto" })
+	if len(noGo.Dependency) != before-1 {
+		t.Fatal("envelope.proto no longer imports go_features.proto; this test is asserting nothing")
+	}
+	if got := fp.Fingerprint(relink(t, "fabric/v0/envelope.proto", noGo)); !bytes.Equal(got, fp.FingerprintOf(&fabricv0.Envelope{})) {
+		t.Fatal("dropping the go_features.proto import moved the fingerprint; a non-Go peer " +
+			"speaking a byte-identical wire would be filtered out of placement")
 	}
 }
 

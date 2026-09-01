@@ -28,6 +28,14 @@ func (e *Error) Error() string {
 	if e == nil {
 		return ""
 	}
+	// A codeless *Error is Invariant VIII inverted: non-nil, so every caller
+	// treats it as a failure, but matching no sentinel and — with no message —
+	// formatting as the empty string, which is a log line that says nothing.
+	// ErrorFromProto refuses to mint one; this catches the in-process
+	// constructions it cannot see.
+	if e.Code == "" {
+		return "fabric: error with no code: " + e.Message
+	}
 	if e.Message == "" {
 		return e.Code
 	}
@@ -106,14 +114,32 @@ func (e *Error) Proto() *fabricv0.Error {
 // be non-nil behind the interface and would record every success as a failure
 // carrying no code, which is §4.2's one promise. Callers that need the struct
 // use errors.As or a type assertion.
+//
+// A set-but-codeless wire error is the same failure one step in: Code is the
+// branch key §4.2 is built on, so an *Error with an empty one matches none of
+// the thirteen sentinels, defaults Retryable to false, and makes §5.3's FAIL
+// finalize a task that should have retried. Both paths §10 names reach here —
+// Complete{outcome: error{}} and a refusing worker's AssignAck.error — so the
+// decode boundary substitutes a code rather than passing one through. It is
+// SCHEMA_MISMATCH, not a new fourteenth code: a peer that cannot name its own
+// failure is not speaking this protocol, and that is exactly what placement
+// already does about a peer whose fingerprint disagrees.
 func ErrorFromProto(p *fabricv0.Error) error {
 	if p == nil {
 		return nil
 	}
+	code, hint := p.GetCode(), p.GetHint()
+	if code == "" {
+		code = ErrSchemaMismatch.Code
+		hint = "peer sent an error with no code"
+		if h := p.GetHint(); h != "" {
+			hint += "; peer hint: " + h
+		}
+	}
 	return &Error{
-		Code:       p.GetCode(),
+		Code:       code,
 		Message:    p.GetMessage(),
-		Hint:       p.GetHint(),
+		Hint:       hint,
 		Field:      p.GetField(),
 		RequestID:  p.GetRequestId(),
 		Retryable:  p.GetRetryable(),

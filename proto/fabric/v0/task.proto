@@ -72,6 +72,14 @@ message Complete {
   // Under the file's IMPLICIT default a metered adapter that forgot the field
   // would bill zero and BUDGET_EXCEEDED would never fire.
   int64 cost_micro = 6 [features.field_presence = EXPLICIT];
+  // The completion path is fenced on {task_id, lease_epoch, worker_id}, not on
+  // the epoch alone: lease_epoch is a small integer that is 1 for every task on
+  // its first attempt, so a worker that mixes up two task ids — or a foreign
+  // worker that guesses one — would otherwise commit another worker's task with
+  // a fence that reads clean. Start and Renew already carry it; §5.3's COMMIT,
+  // FAIL and PROGRESS predicates read it too, which is also what Invariant XIV's
+  // principal binding (§9.4) needs on this path.
+  string worker_id = 7;
 }
 
 message Progress {
@@ -79,4 +87,5 @@ message Progress {
   uint64 epoch = 2;
   float fraction = 3;
   string note = 4;
+  string worker_id = 5;  // fenced on {task_id, epoch, worker_id} like Complete
 }

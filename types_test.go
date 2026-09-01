@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
+	"os"
 	"strings"
 	"testing"
 )
@@ -72,12 +73,21 @@ func TestResourcesFrac(t *testing.T) {
 	if got := (Resources{VRAMBytes: 250}).Frac(total, VRAMBytes); got != 0.25 {
 		t.Errorf("Frac = %v, want 0.25", got)
 	}
-	// Scoring must not divide by zero on a node that advertises no GPU.
-	if got := (Resources{VRAMBytes: 250}).Frac(Resources{}, VRAMBytes); got != 0 {
-		t.Errorf("Frac of an unadvertised total = %v, want 0", got)
+	// Scoring must not divide by zero on a node that advertises no GPU — and
+	// must not punish it either. §8's term is `-10 * (1 - free.Frac(total,
+	// vram_bytes))`, so a CPU-only node (Hetzner, the Pi) reading 0 here would
+	// take the full VRAM-pressure penalty and lose a CPU-only task to the GPU
+	// box on a term that means nothing for either. No declared capacity is no
+	// pressure: 1.
+	cpuOnly := Resources{CPUMilli: 8000, RAMBytes: 8 << 30}
+	if got := cpuOnly.Frac(cpuOnly, VRAMBytes); got != 1 {
+		t.Errorf("Frac on a node with no vram_bytes = %v, want 1 (no capacity, no pressure)", got)
 	}
-	if got := total.Frac(total, "nope"); got != 0 {
-		t.Errorf("Frac of an unknown key = %v, want 0", got)
+	if pressure := 1 - cpuOnly.Frac(cpuOnly, VRAMBytes); pressure != 0 {
+		t.Errorf("§8 VRAM pressure on a CPU-only node = %v, want 0", pressure)
+	}
+	if got := total.Frac(total, "nope"); got != 1 {
+		t.Errorf("Frac of an unknown key = %v, want 1", got)
 	}
 }
 
@@ -141,44 +151,77 @@ func TestStateAndEventVocabulariesMatchTheSpec(t *testing.T) {
 	}
 
 	for kind, idents := range listed {
-		for _, ident := range declaredConsts(t, "types.go", kind) {
+		for _, ident := range declaredConsts(t, kind) {
 			if !idents[ident] {
-				t.Errorf("types.go declares %s, which no §5.1/§5.2 vocabulary entry covers "+
+				t.Errorf("the package declares %s, which no §5.1/§5.2 vocabulary entry covers "+
 					"(add it to the spec and to this table, or delete it)", ident)
 			}
 		}
 	}
 }
 
-// declaredConsts returns the names of the package-level string constants in
-// file whose identifier starts with prefix. Reflection cannot enumerate
-// constants, and a count of the test's own table would only count the table.
-func declaredConsts(t *testing.T, file, prefix string) []string {
+// packageFiles parses every non-test .go file in this package. The guards below
+// and in errors_test.go read the package's own source because reflection cannot
+// enumerate constants or package-level variables, and a table that counts
+// itself proves nothing. They read the whole package rather than one named
+// file because a ninth state or a fourteenth sentinel declared in a *new* file
+// is exactly the addition these guards exist to notice; verified: with a single
+// hardcoded filename, a `const StateArchived` in a second file passed clean.
+//
+// ponytail: two walkers over this one parse is the ceiling. When phase 1 adds a
+// third vocabulary (§7's queue names), extend one of them — do not write a
+// third walker.
+func packageFiles(t *testing.T) []*ast.File {
 	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	entries, err := os.ReadDir(".")
 	if err != nil {
-		t.Fatalf("parse %s: %v", file, err)
+		t.Fatalf("read package dir: %v", err)
 	}
-	var names []string
-	for _, d := range f.Decls {
-		gd, ok := d.(*ast.GenDecl)
-		if !ok || gd.Tok != token.CONST {
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		for _, spec := range gd.Specs {
-			vs := spec.(*ast.ValueSpec)
-			for i, n := range vs.Names {
-				if !strings.HasPrefix(n.Name, prefix) || i >= len(vs.Values) {
-					continue
-				}
-				if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-					names = append(names, n.Name)
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		t.Fatal("no non-test .go files found; the vocabulary guards are reading the wrong directory")
+	}
+	return files
+}
+
+// declaredConsts returns the names of the package-level string constants whose
+// identifier starts with prefix, across the whole package.
+func declaredConsts(t *testing.T, prefix string) []string {
+	t.Helper()
+	var names []string
+	for _, f := range packageFiles(t) {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, n := range vs.Names {
+					if !strings.HasPrefix(n.Name, prefix) || i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						names = append(names, n.Name)
+					}
 				}
 			}
 		}
 	}
 	if len(names) == 0 {
-		t.Fatalf("no %s* constants found in %s; the guard is reading the wrong file", prefix, file)
+		t.Fatalf("no %s* constants found; the guard is reading the wrong package", prefix)
 	}
 	return names
 }

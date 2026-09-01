@@ -236,22 +236,25 @@ type Error struct {
 }
 func (e *Error) Error() string
 var (
-	ErrLeaseLost         = &Error{Code: "LEASE_LOST", Retryable: false}
-	ErrAdmissionRejected = &Error{Code: "ADMISSION_REJECTED", Retryable: true}
-	ErrNoWorker          = &Error{Code: "NO_WORKER", Retryable: true}
-	ErrWorkerLost        = &Error{Code: "WORKER_LOST", Retryable: true}
-	ErrTimeout           = &Error{Code: "TIMEOUT", Retryable: true}
-	ErrBlocked           = &Error{Code: "BLOCKED"} // awaiting approval or human review
-	ErrBudgetExceeded    = &Error{Code: "BUDGET_EXCEEDED", Retryable: true}  // §8.5; RetryAfter = window reset
-	ErrUnauthorized      = &Error{Code: "UNAUTHORIZED"}                       // §9.4; principal ≠ claimed worker_id
-	ErrStaleCoordinator  = &Error{Code: "STALE_COORDINATOR"}                  // §13.1; worker has seen a higher coord_epoch
-	ErrNotFound          = &Error{Code: "NOT_FOUND"}                          // task unknown to this coordinator
+	ErrLeaseLost                = &Error{Code: "LEASE_LOST", Retryable: false}
+	ErrAdmissionRejected        = &Error{Code: "ADMISSION_REJECTED", Retryable: true}
+	ErrNoWorker                 = &Error{Code: "NO_WORKER", Retryable: true}
+	ErrWorkerLost               = &Error{Code: "WORKER_LOST", Retryable: true}
+	ErrTimeout                  = &Error{Code: "TIMEOUT", Retryable: true}
+	ErrCancelled                = &Error{Code: "CANCELLED"}
+	ErrBlocked                  = &Error{Code: "BLOCKED"}                    // awaiting approval or human review
+	ErrSchemaMismatch           = &Error{Code: "SCHEMA_MISMATCH"}            // §10; also what a codeless wire error decodes as
+	ErrInterruptedNonIdempotent = &Error{Code: "INTERRUPTED_NON_IDEMPOTENT"} // §5.3 REAP's blocked branch
+	ErrBudgetExceeded           = &Error{Code: "BUDGET_EXCEEDED", Retryable: true} // §8.5; RetryAfter = window reset
+	ErrUnauthorized             = &Error{Code: "UNAUTHORIZED"}      // §9.4; principal ≠ claimed worker_id
+	ErrStaleCoordinator         = &Error{Code: "STALE_COORDINATOR"} // §13.1; worker has seen a higher coord_epoch
+	ErrNotFound                 = &Error{Code: "NOT_FOUND"}         // task unknown to this coordinator
 )
 ```
 
 The sentinels are templates: `Code` is the branch key and `Retryable` is that code's *default*, which a site with better information overrides. §5.3's REAP emits `WORKER_LOST` on the branch where `attempt >= max_attempts`, where nothing is left to retry, so it builds `{code: WORKER_LOST, retryable: 0}` explicitly rather than sending `ErrWorkerLost`, whose default is retryable because the ordinary lease expiry *is* a retry. A client that trusted the sentinel there would resubmit work the coordinator has already given up on.
 
-`errors.Is` works on `Code`. Remote failure is visible (Invariant VIII): a `Do` that times out says `TIMEOUT`, a `Do` with no provider says `NO_WORKER`, never a bare `context deadline exceeded`.
+`errors.Is` works on `Code`. Remote failure is visible (Invariant VIII): a `Do` that times out says `TIMEOUT`, a `Do` with no provider says `NO_WORKER`, never a bare `context deadline exceeded`. **A wire error with an empty `code` is not one of these thirteen and must not be passed through as an error that matches nothing**: the decode boundary (`ErrorFromProto`) substitutes `SCHEMA_MISMATCH` and says so in `Hint`, because a peer that cannot name its own failure is not speaking this protocol — and a codeless `*Error` would default `Retryable` to false and make §5.3's FAIL finalize a task that should have retried.
 
 ---
 
@@ -369,7 +372,7 @@ Durability class **A** (journal, fail-closed) for `tasks`/`task_events`; class *
 
 ### 5.3 The seven statements that are the protocol
 
-All run on the coordinator, each inside its own `BEGIN IMMEDIATE`, and `now` is always a parameter (River does this; tests become deterministic and the process clock is the DB clock). `RowsAffected() == 1` is the only success signal, exactly as `TryAcquireLease` does today (`runlog_sqlite.go:735-753`) [A]. **Every write a worker triggers carries its epoch — START, RENEW, PROGRESS, COMMIT, FAIL — not just COMMIT.** Temporal checks the task token on heartbeat too; a worker whose heartbeat is rejected cancels its context immediately instead of finishing work nobody will accept [B, research/02].
+All run on the coordinator, each inside its own `BEGIN IMMEDIATE`, and `now` is always a parameter (River does this; tests become deterministic and the process clock is the DB clock). `RowsAffected() == 1` is the only success signal, exactly as `TryAcquireLease` does today (`runlog_sqlite.go:735-753`) [A]. **Every write a worker triggers carries its epoch *and its worker_id* — START, RENEW, PROGRESS, COMMIT, FAIL — not just COMMIT.** The epoch alone is a small monotonic integer that is 1 for every task on its first attempt, so COMMIT, FAIL and PROGRESS read `AND lease_owner=:worker` too; `RowsAffected() != 1` still means LEASE_LOST. Temporal checks the task token on heartbeat too; a worker whose heartbeat is rejected cancels its context immediately instead of finishing work nobody will accept [B, research/02].
 
 ```sql
 -- ADMIT (pending → eligible). Run per queue by the admission loop, §7.
@@ -385,17 +388,18 @@ RETURNING lease_epoch;                       -- the epoch goes in the Assign mes
 
 -- START (leased → running, fenced). Worker sends it when the handler actually begins.
 UPDATE tasks SET state='running', updated_at=:now
-WHERE task_id=:id AND lease_epoch=:epoch AND state='leased';
+WHERE task_id=:id AND lease_epoch=:epoch AND lease_owner=:worker AND state='leased';
 
--- RENEW (heartbeat). Worker sends {task_id, epoch}. 0 rows ⇒ worker cancels the attempt's context now.
+-- RENEW (heartbeat). Worker sends {task_id, epoch, worker_id}. 0 rows ⇒ worker cancels the attempt's context now.
+-- PROGRESS writes its task_events row under the same predicate.
 UPDATE tasks SET lease_until=:until, updated_at=:now
-WHERE task_id=:id AND lease_epoch=:epoch AND state IN ('leased','running');
+WHERE task_id=:id AND lease_epoch=:epoch AND lease_owner=:worker AND state IN ('leased','running');
 
 -- COMMIT (fenced). 0 rows ⇒ reply LEASE_LOST; the result is discarded.
 UPDATE tasks
 SET state='succeeded', finalized_at=:now, result=:result, result_ref=:ref,
     lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=:now
-WHERE task_id=:id AND lease_epoch=:epoch AND state IN ('leased','running');
+WHERE task_id=:id AND lease_epoch=:epoch AND lease_owner=:worker AND state IN ('leased','running');
 
 -- FAIL (fenced). :retry is computed by the worker from Error.Retryable; backoff_ms = attempt⁴·1000 ± 10 % in Go.
 UPDATE tasks
@@ -403,7 +407,7 @@ SET state        = CASE WHEN :retry AND attempt < max_attempts THEN 'pending' EL
     not_before   = CASE WHEN :retry AND attempt < max_attempts THEN :now + :backoff_ms END,
     finalized_at = CASE WHEN :retry AND attempt < max_attempts THEN NULL ELSE :now END,
     error_json=:err, lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=:now
-WHERE task_id=:id AND lease_epoch=:epoch AND state IN ('leased','running');
+WHERE task_id=:id AND lease_epoch=:epoch AND lease_owner=:worker AND state IN ('leased','running');
 
 -- REAP (every 5 s). Epoch is NOT reset, so a late COMMIT from the dead owner still fails the fence.
 -- Requeues through `pending` with backoff (no jitter here; it is set-based SQL).
@@ -463,7 +467,7 @@ message Capability {
   string risk = 5;
   string side_effect = 6;
   uint32 timeout_ms = 7;
-  bytes request_fp = 8;          // blake3(FileDescriptorProto) of the request type's file
+  bytes request_fp = 8;          // blake3-256 over the request type's transitive import closure (§10, internal/fp)
   bytes reply_fp = 9;
   Cost cost = 10;                // §8.5; absent = free
 }
@@ -712,12 +716,14 @@ message AssignAck { string task_id = 1; uint64 epoch = 2; bool accepted = 3; str
 message Cancel    { string task_id = 1; uint64 epoch = 2; string reason = 3; uint64 coord_epoch = 4; }
 message Start     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
 message Renew     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
-message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6 [features.field_presence = EXPLICIT]; }
+message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6 [features.field_presence = EXPLICIT]; string worker_id = 7; }
 message Error     { string code = 1; string message = 2; string hint = 3; string field = 4; string request_id = 5; bool retryable = 6; uint32 retry_after_ms = 7; string docs = 8; }
-message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; string note = 4; }
+message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; string note = 4; string worker_id = 5; }
 ```
 
 `Cancel` is the second coordinator-originated message, so it carries `coord_epoch` for the same reason `Assign` does (§13.1 item 2). `Start` is the fenced `leased → running` write of §5.3 — distinct from `AssignAck`, which is the reservation and happens before LEASE assigns the epoch. Adding a message later would *not* be a wire break (`buf breaking` with `use: FILE` catches renumber and delete, not addition); both are written here because §5.3 and §14 already name them and phase 1 sends `Start`, so the whole fenced family gets its `epoch` / `coord_epoch` fields decided once instead of one message at a time.
+
+**Every worker-originated message carries `worker_id`.** `Start` and `Renew` always did; `Complete` and `Progress` were added in phase 0 round 3 so the family is symmetric and §5.3's fenced writes can bind the principal as well as the epoch. `lease_epoch` alone is a weak fence in practice — it starts at 0 and increments once per attempt, so on a fleet where nothing has retried, every live task is at epoch 1 and a worker that mixes up two task ids (or a foreign worker that guesses one) commits or fails another worker's task with a predicate that reads clean. Invariant XIV's principal binding (§9.4) has nowhere to attach on the completion path without it, and adding it after v0 is frozen is the wire change §10 exists to avoid.
 
 `AssignAck.error` is the refusal's branch key: a worker that rejects a reservation because the `coord_epoch` is stale (Invariant XV), because its own ledger says no, or because the fingerprint does not match must set `error.code` to `STALE_COORDINATOR` / `ADMISSION_REJECTED` / `SCHEMA_MISMATCH`. `reason` is human text. Invariant VIII holds on the reservation path too, so §13.1's failover detection reads a code, never a string match.
 
@@ -727,21 +733,29 @@ message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; st
 
 **Breaking-change baseline.** `proto/frozen.binpb` — a `buf build` image checked in, not a git ref: work happens on `main`, where a git baseline is the working tree's own parent and an intentional break could never be committed green. `make freeze` re-records it, in the same commit as the break. `proto_test.go` runs `buf lint`, `buf breaking` and a `buf generate` drift diff, so `go test` alone fails on a stale `.pb.go` or an unintended break.
 
-**Fingerprint** [B, research/04 §5]:
+**Fingerprint** [B, research/04 §5]. The normative definition is `internal/fp/fp.go`; this is that algorithm written out, because a second implementation — a non-Go peer is explicitly in scope below — has to reproduce the same 32 bytes or §8 filters it out for a break that never happened:
 
-```go
-// over the transitive import closure, sorted by path, length-prefixed:
-// a FileDescriptorProto names its imports by path only, so hashing one file
-// alone leaves a wire-incompatible change to an imported type (Assign embeds
-// Envelope) invisible to placement's request_fp check.
-fdp := protodesc.ToFileDescriptorProto(m.ProtoReflect().Descriptor().ParentFile())
-b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(fdp)
-fp := blake3.Sum256(b)   // github.com/zeebo/blake3 — has NEON, lukechampine's does not
+```
+1. Collect the transitive import closure of the file the message is declared in.
+   (A FileDescriptorProto names its imports by path only, so hashing one file alone
+   leaves a wire-incompatible change to an imported type — Assign embeds Envelope —
+   invisible to placement's request_fp check.)
+2. Drop "google/protobuf/go_features.proto" from the closure entirely, and remove
+   that path from every importing file's `dependency` list; clear the (pb.go)
+   extension from FileOptions.features. Both carry the same Go-codegen choice.
+3. Replace every other "google/protobuf/*" file with a FileDescriptorProto carrying
+   only `name` = its path. No package, no syntax, no edition, no messages.
+4. Sort the closure by path (byte order).
+5. For each file in that order: b = deterministic-marshal(FileDescriptorProto);
+   emit uint64 little-endian len(b), then b.
+6. fp = blake3-256(the concatenation).      # github.com/zeebo/blake3 — has NEON
 ```
 
-Stable across builds, changes on any edit to the `.proto` file. Advert carries it per capability; placement compares (§8). Mismatch is a filtered-out worker plus a `SCHEMA_MISMATCH` event, not a silent misroute.
+Deterministic marshalling here is field-number order: `FileDescriptorProto` has no map fields, so the one construct whose ordering the protobuf spec leaves open does not occur, and step 5 is reproducible in any language. (In Go it is `proto.MarshalOptions{Deterministic: true}`, which upstream stabilises within a release and not across them — the frozen constants in `internal/fp/fp_test.go` are the guard, and their failure text names the resolved protobuf-go version so a rotation with no `.proto` edit is diagnosed as a dependency bump rather than a wire break.)
 
-Two things are outside the hash because they are not the wire. **`google/protobuf/*` descriptors enter by path only, not by bytes**: they ship with `google.golang.org/protobuf` (`descriptor.proto` grew between v1.36.11 and v1.36.12 with no `.proto` edit here), and hashing them would make `request_fp` a function of the protobuf-go patch release — omen and depths-mac on different patches would mutually mismatch on a byte-identical wire, placement would drop every worker, and the coordinator would emit `SCHEMA_MISMATCH` for a break that never happened. The path stays in the hash, so adding or dropping a well-known import is still visible. **`features.(pb.go).api_level` is cleared before hashing**: it selects the generated Go struct API and has no wire meaning, so a peer that regenerated with `API_HYBRID` — or any non-Go implementation — must still be routable. `features.field_presence` and every other wire-affecting feature stay in. This is what §17 row 0's "identical across two clean builds" has to mean: a clean build may resolve a different patch of a dependency.
+Stable across builds, changes on any edit to any `.proto` in the closure. Advert carries it per capability; placement compares (§8). Mismatch is a filtered-out worker plus a `SCHEMA_MISMATCH` event, not a silent misroute.
+
+Two things are outside the hash because they are not the wire. **`google/protobuf/*` descriptors enter by path only, not by bytes**: they ship with `google.golang.org/protobuf` (`descriptor.proto` grew between v1.36.11 and v1.36.12 with no `.proto` edit here), and hashing them would make `request_fp` a function of the protobuf-go patch release — omen and depths-mac on different patches would mutually mismatch on a byte-identical wire, placement would drop every worker, and the coordinator would emit `SCHEMA_MISMATCH` for a break that never happened. The path stays in the hash, so adding or dropping a well-known import is still visible. **`features.(pb.go).api_level` is cleared before hashing, and `google/protobuf/go_features.proto` leaves the closure with it** (step 2 above — the import is a path string inside the importing file's own bytes, so excluding only the option would leave the same Go-codegen choice inside the wire identity by the other door): api_level selects the generated Go struct API and has no wire meaning, so a peer that regenerated with `API_HYBRID` — or any non-Go implementation, which does not import that file at all — must still be routable. `features.field_presence` and every other wire-affecting feature stay in. This is what §17 row 0's "identical across two clean builds" has to mean: a clean build may resolve a different patch of a dependency.
 
 **Tracing** [B]: `propagation.NewCompositeTextMapPropagator(TraceContext{}, Baggage{})` injects into `env.Trace` on send and extracts on receive; every handler runs under `tracer.Start(ctx, "fabric."+kind, WithSpanKind(Server))`. `go.opentelemetry.io/otel v1.46.0`, pin 1.47.0 when final. Task events carry `trace_json` so `Await` on another process still joins the trace.
 
@@ -923,7 +937,8 @@ github.com/phenomenon0/fabric
   errors.go            Error and the §4.2 code sentinels (split from types.go: it imports the generated proto)
   proto_test.go        buf lint + buf breaking + generated-code drift (§17 row 0)
   Makefile             check / proto / freeze
-  proto/fabric/v0/     envelope.proto worker.proto task.proto  (edition 2024) + buf.yaml + buf.gen.yaml + frozen.binpb
+  proto/               buf.yaml buf.gen.yaml frozen.binpb  (the buf module root)
+  proto/fabric/v0/     envelope.proto worker.proto task.proto  (edition 2024)
   internal/fp/         schema fingerprints (§10)
   bus/                 Bus interface; bus/nats (embedded + dial); bus/inproc
   store/               sqlite: schema.sql, migrate.go, tasks.go (the seven statements), events.go
@@ -977,7 +992,7 @@ Phase 0's deliverable is a freeze, so every edit this document received after `9
 
 | § | Was | Now | Why |
 |---|---|---|---|
-| §4.2 | thirteen sentinels, each with a fixed `Retryable` | the sentinels are templates whose `Retryable` is the code's *default* | §5.3's REAP writes `WORKER_LOST` with `retryable 0` on the exhausted-attempts branch. Two sections disagreed about the same code across a phase boundary; the reaper constructs its own error there. |
+| §4.2 | ten sentinels in the `var` block, thirteen codes in the `Code` comment, each with a fixed `Retryable` | the sentinels are templates whose `Retryable` is the code's *default* | §5.3's REAP writes `WORKER_LOST` with `retryable 0` on the exhausted-attempts branch. Two sections disagreed about the same code across a phase boundary; the reaper constructs its own error there. |
 | §10 `AssignAck` | `reason` only | `Error error = 6` | Invariants XV and VIII met on the reservation path: a `STALE_COORDINATOR` refusal must be a code, not a string the coordinator greps. Pure field addition. |
 | §10 `Complete` | `int64 cost_micro = 6` | `[features.field_presence = EXPLICIT]` | Under the file's IMPLICIT default, "free" and "unreported" are the same wire, so §8.5's correction would bill a metered adapter zero and `BUDGET_EXCEEDED` would never fire. |
 | §10 | field presence never mentioned | "Field presence" paragraph | All three files set `features.field_presence = IMPLICIT`; it is a file feature, inside the frozen descriptor and inside every fingerprint, and it has consequences §8.5 must not assume away. |
@@ -985,3 +1000,18 @@ Phase 0's deliverable is a freeze, so every edit this document received after `9
 | §8.5 | "corrected from actual on completion" | plus: an unset `cost_micro` leaves the estimate standing | Same reason as above, stated where the accounting lives. |
 
 Re-recorded in the same commits: the three frozen fingerprint constants in `internal/fp/fp_test.go`, and `proto/frozen.binpb` (the presence change on `cost_micro` is what `buf breaking` reports; the wire bytes are unchanged).
+
+### 2026-09-01 — phase 0 round 3
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §10 fingerprint | a snippet that marshals one `FileDescriptorProto` and hashes it | the six-step algorithm, with `internal/fp/fp.go` named normative and the snippet's encodings written down (sorted paths, vendor stubs carrying only `name`, `uint64le(len(b)) \|\| b`, blake3-256) | §0 puts §10 in the portable column and the api_level exclusion exists so a non-Go peer stays routable; a peer implementing the old snippet computes different bytes, is filtered out by §8 and gets `SCHEMA_MISMATCH` for a break that never happened. |
+| §10 fingerprint | `google/protobuf/*` by path only; api_level cleared | plus: `google/protobuf/go_features.proto` leaves the closure entirely, path included, and is removed from every importing file's `dependency` list | The api_level guard was half-done: the import that carries the option is a path string inside the importing file's own bytes and inside a vendor stub, so the Go-codegen choice was still in the wire identity. **The three frozen fingerprints rotate with this** — recorded in `internal/fp/fp_test.go` in the same commit. |
+| §10 `Complete` / `Progress` | no `worker_id` | `string worker_id = 7` / `= 5` | Pure field addition. `lease_epoch` is 1 for every task on its first attempt, so the epoch alone lets a worker that mixes up two task ids commit another worker's task with a clean fence; Invariant XIV (§9.4) had nowhere to attach on the completion path. |
+| §5.3 START / RENEW / COMMIT / FAIL | `WHERE task_id=:id AND lease_epoch=:epoch …` | `… AND lease_owner=:worker …` (PROGRESS's event row too) | Same reason; `RowsAffected() != 1` still means `LEASE_LOST`. |
+| §4.2 `var` block | ten sentinels | thirteen, matching the `Code` comment | The comment already listed all thirteen codes; the block did not, and a phase-1 implementer reading the block ships a peer that cannot branch on `CANCELLED` or `SCHEMA_MISMATCH`. |
+| §4.2 | silent about a wire error with no `code` | `ErrorFromProto` substitutes `SCHEMA_MISMATCH` | A codeless `*Error` is non-nil, matches no sentinel, formats as the empty string and defaults `Retryable` to false — Invariant VIII inverted at the one boundary that can stop it. |
+| §6 `Capability.request_fp` | "blake3(FileDescriptorProto) of the request type's file" | the closure hash of §10 / `internal/fp` | The comment is the frozen wire's own documentation and described the pre-round-1 algorithm; as written it produces a value that never matches. |
+| §18 | `proto/fabric/v0/ … + buf.yaml + buf.gen.yaml + frozen.binpb` | `proto/` holds the three; `proto/fabric/v0/` holds the `.proto` files | Forced by the freeze: the buf module root must be the import-path root or `PACKAGE_DIRECTORY_MATCH` cannot pass with imports written as `fabric/v0/envelope.proto`. |
+
+Not a spec change, recorded because a reviewer will see it in the diff: `Resources.Frac` answers **1** for an undeclared total, not 0. Its only consumer is §8's `s -= 10 * (1 - free.Frac(total, "vram_bytes"))`, and a node that advertises no `vram_bytes` (Hetzner, the Pi) has no VRAM pressure rather than total VRAM pressure — otherwise a CPU-only capability would prefer the GPU box on a term that means nothing for either.

@@ -30,7 +30,12 @@ message Capability {
   string risk = 5;
   string side_effect = 6;
   uint32 timeout_ms = 7;
-  bytes request_fp = 8;  // blake3(FileDescriptorProto) of the request type's file
+  // blake3-256 over the request type's transitive import closure — the
+  // normative definition is internal/fp/fp.go, described in BLUEPRINT §10.
+  // Not a hash of the one file: it is the sorted, length-prefixed closure,
+  // with google/protobuf/* entering by path only and the Go-codegen
+  // api_level (and its go_features.proto import) excluded.
+  bytes request_fp = 8;
   bytes reply_fp = 9;
   Cost cost = 10;  // absent = free
 }

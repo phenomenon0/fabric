@@ -404,7 +404,15 @@ type Complete struct {
 	// §8.5's correction of the queue's spent_micro must skip, not read as free.
 	// Under the file's IMPLICIT default a metered adapter that forgot the field
 	// would bill zero and BUDGET_EXCEEDED would never fire.
-	CostMicro     *int64 `protobuf:"varint,6,opt,name=cost_micro,json=costMicro" json:"cost_micro,omitempty"`
+	CostMicro *int64 `protobuf:"varint,6,opt,name=cost_micro,json=costMicro" json:"cost_micro,omitempty"`
+	// The completion path is fenced on {task_id, lease_epoch, worker_id}, not on
+	// the epoch alone: lease_epoch is a small integer that is 1 for every task on
+	// its first attempt, so a worker that mixes up two task ids — or a foreign
+	// worker that guesses one — would otherwise commit another worker's task with
+	// a fence that reads clean. Start and Renew already carry it; §5.3's COMMIT,
+	// FAIL and PROGRESS predicates read it too, which is also what Invariant XIV's
+	// principal binding (§9.4) needs on this path.
+	WorkerId      string `protobuf:"bytes,7,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -494,6 +502,13 @@ func (x *Complete) GetCostMicro() int64 {
 	return 0
 }
 
+func (x *Complete) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
 type isComplete_Outcome interface {
 	isComplete_Outcome()
 }
@@ -522,6 +537,7 @@ type Progress struct {
 	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
 	Fraction      float32                `protobuf:"fixed32,3,opt,name=fraction" json:"fraction,omitempty"`
 	Note          string                 `protobuf:"bytes,4,opt,name=note" json:"note,omitempty"`
+	WorkerId      string                 `protobuf:"bytes,5,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"` // fenced on {task_id, epoch, worker_id} like Complete
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -584,6 +600,13 @@ func (x *Progress) GetNote() string {
 	return ""
 }
 
+func (x *Progress) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
 var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
@@ -618,7 +641,7 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x05Renew\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
-	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"\xcf\x01\n" +
+	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"\xec\x01\n" +
 	"\bComplete\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x18\n" +
@@ -627,13 +650,15 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"result_ref\x18\x04 \x01(\tH\x00R\tresultRef\x12(\n" +
 	"\x05error\x18\x05 \x01(\v2\x10.fabric.v0.ErrorH\x00R\x05error\x12$\n" +
 	"\n" +
-	"cost_micro\x18\x06 \x01(\x03B\x05\xaa\x01\x02\b\x01R\tcostMicroB\t\n" +
-	"\aoutcome\"i\n" +
+	"cost_micro\x18\x06 \x01(\x03B\x05\xaa\x01\x02\b\x01R\tcostMicro\x12\x1b\n" +
+	"\tworker_id\x18\a \x01(\tR\bworkerIdB\t\n" +
+	"\aoutcome\"\x86\x01\n" +
 	"\bProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1a\n" +
 	"\bfraction\x18\x03 \x01(\x02R\bfraction\x12\x12\n" +
-	"\x04note\x18\x04 \x01(\tR\x04noteBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+	"\x04note\x18\x04 \x01(\tR\x04note\x12\x1b\n" +
+	"\tworker_id\x18\x05 \x01(\tR\bworkerIdBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
 var (
 	file_fabric_v0_task_proto_rawDescOnce sync.Once

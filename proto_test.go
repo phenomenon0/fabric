@@ -5,9 +5,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
+
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 // Phase 0's deliverable is the frozen wire, and until this file existed the
@@ -22,14 +26,13 @@ import (
 // ponytail: shelling out to buf beats vendoring a proto compiler, and one test
 // beats a CI file this repo has no remote to run. Move the same three commands
 // into a workflow the day there is a remote.
-// BLUEPRINT §10 pins both tools, and both are load-bearing rather than
-// cosmetic: a different buf implements STANDARD lint and breaking-change
-// detection differently, so an older one weakens this gate while still
-// reporting green; and `buf generate` resolves protoc-gen-go from PATH, so a
-// different plugin writes a different .pb.go preamble and the drift test below
-// reports "stale, regenerate" for a file whose .proto never changed — advice
-// that, followed, overwrites the committed code with the wrong generator's
-// output. Version-check first so the failure names the real cause.
+// BLUEPRINT §10 pins buf v1.72.0 and protoc-gen-go v1.36.12. The pin is not
+// enforced by a version check here: the drift test below already fails when a
+// different generator is on PATH, and a hard version gate would turn the day
+// buf 1.73 ships — or a teammate's box running 1.71 — into a red suite for a
+// repo where nothing is wrong, with "downgrade your tools" as the advertised
+// fix. The versions are printed on the failure that can actually be caused by
+// them instead.
 const (
 	bufVersion         = "1.72.0"
 	protocGenGoVersion = "v1.36.12"
@@ -37,36 +40,31 @@ const (
 		" && go install google.golang.org/protobuf/cmd/protoc-gen-go@" + protocGenGoVersion + " (BLUEPRINT §10)"
 )
 
-// toolchain resolves buf once and verifies both pinned versions.
-var toolchain = sync.OnceValues(func() (string, error) {
-	buf, err := exec.LookPath("buf")
-	if err != nil {
-		return "", fmt.Errorf("buf not on PATH: %w", err)
-	}
-	for _, tool := range []struct{ path, want string }{
-		{buf, bufVersion},
-		{"protoc-gen-go", protocGenGoVersion},
-	} {
-		out, err := exec.Command(tool.path, "--version").CombinedOutput()
+// toolVersions reports what buf and protoc-gen-go actually are, for the one
+// failure they can cause: `buf generate` resolves protoc-gen-go from PATH, so a
+// different plugin writes a different .pb.go and the drift test reports "stale,
+// regenerate" for a file whose .proto never changed — advice that, followed,
+// overwrites the committed code with the wrong generator's output.
+func toolVersions() string {
+	var b strings.Builder
+	for _, tool := range []string{"buf", "protoc-gen-go"} {
+		out, err := exec.Command(tool, "--version").CombinedOutput()
 		if err != nil {
-			return "", fmt.Errorf("%s --version: %w", tool.path, err)
+			fmt.Fprintf(&b, "%s: %v; ", tool, err)
+			continue
 		}
-		// buf prints "1.72.0"; protoc-gen-go prints "protoc-gen-go v1.36.12".
-		if fields := strings.Fields(string(out)); len(fields) == 0 || fields[len(fields)-1] != tool.want {
-			return "", fmt.Errorf("%s is %q, but the pinned version is %s",
-				tool.path, strings.TrimSpace(string(out)), tool.want)
-		}
+		fmt.Fprintf(&b, "%s %s; ", tool, strings.TrimSpace(string(out)))
 	}
-	return buf, nil
-})
+	return strings.TrimSuffix(b.String(), "; ")
+}
 
 func bufPath(t *testing.T) string {
 	t.Helper()
-	p, err := toolchain()
+	p, err := exec.LookPath("buf")
 	if err != nil {
 		// Deliberately fatal, not skipped: a skipped schema gate is an
 		// unguarded schema, which is the thing this phase exists to prevent.
-		t.Fatalf("the wire is unguarded: %v\ninstall: %s", err, bufInstall)
+		t.Fatalf("the wire is unguarded: buf not on PATH: %v\ninstall: %s", err, bufInstall)
 	}
 	return p
 }
@@ -96,6 +94,55 @@ func TestProtoLints(t *testing.T) {
 // intentional" means.
 func TestProtoIsNotBreakingAgainstFrozenImage(t *testing.T) {
 	runBuf(t, "breaking", "--against", "frozen.binpb")
+
+	// `buf breaking` compares file by file, so a baseline that is missing a
+	// file narrows the gate instead of failing it: every rule scoped to that
+	// file simply stops running, silently. An empty image is rejected by buf
+	// itself; a partial one is not. The image is a binary blob whose git diff
+	// reads "Bin 95588 -> 96344 bytes", so nothing else would notice either.
+	now := filepath.Join(t.TempDir(), "now.binpb")
+	runBuf(t, "build", "-o", now)
+	if got, want := imageFiles(t, now), imageFiles(t, filepath.Join("proto", "frozen.binpb")); !slices.Equal(got, want) {
+		t.Errorf("frozen.binpb covers a different file set than the sources do:\n now %v\nwant %v\n"+
+			"a file missing from the baseline is a file `buf breaking` stops checking; run `make freeze`", got, want)
+	}
+}
+
+// imageFiles is the sorted file-name set of a buf image (a FileDescriptorSet
+// with extensions, so it decodes as one).
+func imageFiles(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var set descriptorpb.FileDescriptorSet
+	if err := proto.Unmarshal(b, &set); err != nil {
+		t.Fatalf("decode %s: %v", path, err)
+	}
+	names := make([]string, 0, len(set.File))
+	for _, f := range set.File {
+		names = append(names, f.GetName())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// §10 gives Complete.cost_micro explicit presence so that "unreported" and
+// "free" are different wires: §8.5 corrects a queue's spent_micro from the
+// actual and must skip the field when an adapter reports nothing, or a metered
+// capability bills zero and BUDGET_EXCEEDED never fires. That guarantee is only
+// real if the generated Go type keeps the distinction — GetCostMicro() returns
+// 0 for both, so the natural `spent += c.GetCostMicro()` reintroduces the bug
+// with every other gate green. The pointer is the thing phase 1 must read.
+func TestCompleteCostMicroDistinguishesUnreportedFromZero(t *testing.T) {
+	if (&fabricv0.Complete{}).CostMicro != nil {
+		t.Fatal("an unreported cost is not nil; §8.5 cannot tell it from a reported zero")
+	}
+	if (&fabricv0.Complete{CostMicro: proto.Int64(0)}).CostMicro == nil {
+		t.Fatal("a reported cost of zero decoded as unreported; §8.5 must leave the estimate " +
+			"standing only when the adapter said nothing")
+	}
 }
 
 // The generated code must actually be the .proto's output. Without this, an
@@ -125,8 +172,11 @@ func TestGeneratedProtoIsUpToDate(t *testing.T) {
 			t.Fatalf("%s is generated but not checked in: %v", e.Name(), err)
 		}
 		if string(fresh) != string(committed) {
-			t.Errorf("proto/fabric/v0/%s is stale: regenerate with `make proto` "+
-				"(%s) and commit the result in the same commit as the .proto edit", e.Name(), bufInstall)
+			t.Errorf("proto/fabric/v0/%s is stale: regenerate with `make proto` and commit the "+
+				"result in the same commit as the .proto edit.\nThis toolchain is %s; "+
+				"BLUEPRINT §10 pins buf %s and protoc-gen-go %s — if yours differ, that is the "+
+				"likely cause and regenerating would commit the wrong generator's output "+
+				"(%s)", e.Name(), toolVersions(), bufVersion, protocGenGoVersion, bufInstall)
 		}
 		generated[e.Name()] = true
 	}

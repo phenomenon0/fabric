@@ -131,17 +131,22 @@ func (x *Cost) GetUnit() string {
 }
 
 type Capability struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name" json:"name,omitempty"`
-	Attrs         map[string]string      `protobuf:"bytes,2,rep,name=attrs" json:"attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // model, loaded, ctx, quant, server, hwaccel ...
-	Requires      *Resources             `protobuf:"bytes,3,opt,name=requires" json:"requires,omitempty"`
-	Idempotent    bool                   `protobuf:"varint,4,opt,name=idempotent" json:"idempotent,omitempty"`
-	Risk          string                 `protobuf:"bytes,5,opt,name=risk" json:"risk,omitempty"`
-	SideEffect    string                 `protobuf:"bytes,6,opt,name=side_effect,json=sideEffect" json:"side_effect,omitempty"`
-	TimeoutMs     uint32                 `protobuf:"varint,7,opt,name=timeout_ms,json=timeoutMs" json:"timeout_ms,omitempty"`
-	RequestFp     []byte                 `protobuf:"bytes,8,opt,name=request_fp,json=requestFp" json:"request_fp,omitempty"` // blake3(FileDescriptorProto) of the request type's file
-	ReplyFp       []byte                 `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp" json:"reply_fp,omitempty"`
-	Cost          *Cost                  `protobuf:"bytes,10,opt,name=cost" json:"cost,omitempty"` // absent = free
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Name       string                 `protobuf:"bytes,1,opt,name=name" json:"name,omitempty"`
+	Attrs      map[string]string      `protobuf:"bytes,2,rep,name=attrs" json:"attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // model, loaded, ctx, quant, server, hwaccel ...
+	Requires   *Resources             `protobuf:"bytes,3,opt,name=requires" json:"requires,omitempty"`
+	Idempotent bool                   `protobuf:"varint,4,opt,name=idempotent" json:"idempotent,omitempty"`
+	Risk       string                 `protobuf:"bytes,5,opt,name=risk" json:"risk,omitempty"`
+	SideEffect string                 `protobuf:"bytes,6,opt,name=side_effect,json=sideEffect" json:"side_effect,omitempty"`
+	TimeoutMs  uint32                 `protobuf:"varint,7,opt,name=timeout_ms,json=timeoutMs" json:"timeout_ms,omitempty"`
+	// blake3-256 over the request type's transitive import closure — the
+	// normative definition is internal/fp/fp.go, described in BLUEPRINT §10.
+	// Not a hash of the one file: it is the sorted, length-prefixed closure,
+	// with google/protobuf/* entering by path only and the Go-codegen
+	// api_level (and its go_features.proto import) excluded.
+	RequestFp     []byte `protobuf:"bytes,8,opt,name=request_fp,json=requestFp" json:"request_fp,omitempty"`
+	ReplyFp       []byte `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp" json:"reply_fp,omitempty"`
+	Cost          *Cost  `protobuf:"bytes,10,opt,name=cost" json:"cost,omitempty"` // absent = free
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

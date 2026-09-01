@@ -52,11 +52,21 @@ func (r Resources) Sub(o Resources) Resources {
 }
 
 // Frac is r[k] as a fraction of total[k], for scoring in placement (§8).
-// A total of zero is "no capacity", which no request can fill: 0.
+//
+// An undeclared total is 1, not 0. §8's only use is the VRAM-pressure term,
+// `s -= 10 * (1 - w.free().Frac(w.total, vram_bytes))`, and a node that
+// advertises no vram_bytes at all — Hetzner, the Pi — has no VRAM pressure, not
+// total VRAM pressure. Answering 0 there would take the full penalty off the
+// GPU box and put it on the CPU box, so a capability that needs no GPU
+// (browser.fetch, vector.search) would prefer omen over the machine with
+// nothing else to do, on a term that is meaningless for both.
+//
+// ponytail: the whole of nothing is available. If a caller ever needs "fraction
+// *used*" instead, it wants 1-Frac, not a second sense of this function.
 func (r Resources) Frac(total Resources, k string) float64 {
 	t := total[k]
 	if t == 0 {
-		return 0
+		return 1
 	}
 	return float64(r[k]) / float64(t)
 }
