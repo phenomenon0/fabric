@@ -9,7 +9,9 @@ package fabricv0
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	_ "google.golang.org/protobuf/types/gofeaturespb"
 	reflect "reflect"
+	sync "sync"
 	unsafe "unsafe"
 )
 
@@ -24,10 +26,10 @@ const (
 // Well-known keys: cpu_milli, ram_bytes, gpu_milli, vram_bytes, disk_bytes.
 // Anything else is a custom unit ("window.level10000", "radio.ibss").
 type Resources struct {
-	state            protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_Units map[string]int64       `protobuf:"bytes,1,rep,name=units" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Units         map[string]int64       `protobuf:"bytes,1,rep,name=units" json:"units,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Resources) Reset() {
@@ -55,39 +57,26 @@ func (x *Resources) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Resources.ProtoReflect.Descriptor instead.
+func (*Resources) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_worker_proto_rawDescGZIP(), []int{0}
+}
+
 func (x *Resources) GetUnits() map[string]int64 {
 	if x != nil {
-		return x.xxx_hidden_Units
+		return x.Units
 	}
 	return nil
 }
 
-func (x *Resources) SetUnits(v map[string]int64) {
-	x.xxx_hidden_Units = v
-}
-
-type Resources_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	Units map[string]int64
-}
-
-func (b0 Resources_builder) Build() *Resources {
-	m0 := &Resources{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_Units = b.Units
-	return m0
-}
-
 // Cost is what a metered capability charges, in micro-USD (BLUEPRINT §8.5).
 type Cost struct {
-	state                   protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_PerCallMicro int64                  `protobuf:"varint,1,opt,name=per_call_micro,json=perCallMicro"`
-	xxx_hidden_PerUnitMicro int64                  `protobuf:"varint,2,opt,name=per_unit_micro,json=perUnitMicro"`
-	xxx_hidden_Unit         string                 `protobuf:"bytes,3,opt,name=unit"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PerCallMicro  int64                  `protobuf:"varint,1,opt,name=per_call_micro,json=perCallMicro" json:"per_call_micro,omitempty"`
+	PerUnitMicro  int64                  `protobuf:"varint,2,opt,name=per_unit_micro,json=perUnitMicro" json:"per_unit_micro,omitempty"`
+	Unit          string                 `protobuf:"bytes,3,opt,name=unit" json:"unit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Cost) Reset() {
@@ -115,71 +104,46 @@ func (x *Cost) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Cost.ProtoReflect.Descriptor instead.
+func (*Cost) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_worker_proto_rawDescGZIP(), []int{1}
+}
+
 func (x *Cost) GetPerCallMicro() int64 {
 	if x != nil {
-		return x.xxx_hidden_PerCallMicro
+		return x.PerCallMicro
 	}
 	return 0
 }
 
 func (x *Cost) GetPerUnitMicro() int64 {
 	if x != nil {
-		return x.xxx_hidden_PerUnitMicro
+		return x.PerUnitMicro
 	}
 	return 0
 }
 
 func (x *Cost) GetUnit() string {
 	if x != nil {
-		return x.xxx_hidden_Unit
+		return x.Unit
 	}
 	return ""
 }
 
-func (x *Cost) SetPerCallMicro(v int64) {
-	x.xxx_hidden_PerCallMicro = v
-}
-
-func (x *Cost) SetPerUnitMicro(v int64) {
-	x.xxx_hidden_PerUnitMicro = v
-}
-
-func (x *Cost) SetUnit(v string) {
-	x.xxx_hidden_Unit = v
-}
-
-type Cost_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	PerCallMicro int64
-	PerUnitMicro int64
-	Unit         string
-}
-
-func (b0 Cost_builder) Build() *Cost {
-	m0 := &Cost{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_PerCallMicro = b.PerCallMicro
-	x.xxx_hidden_PerUnitMicro = b.PerUnitMicro
-	x.xxx_hidden_Unit = b.Unit
-	return m0
-}
-
 type Capability struct {
-	state                 protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_Name       string                 `protobuf:"bytes,1,opt,name=name"`
-	xxx_hidden_Attrs      map[string]string      `protobuf:"bytes,2,rep,name=attrs" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	xxx_hidden_Requires   *Resources             `protobuf:"bytes,3,opt,name=requires"`
-	xxx_hidden_Idempotent bool                   `protobuf:"varint,4,opt,name=idempotent"`
-	xxx_hidden_Risk       string                 `protobuf:"bytes,5,opt,name=risk"`
-	xxx_hidden_SideEffect string                 `protobuf:"bytes,6,opt,name=side_effect,json=sideEffect"`
-	xxx_hidden_TimeoutMs  uint32                 `protobuf:"varint,7,opt,name=timeout_ms,json=timeoutMs"`
-	xxx_hidden_RequestFp  []byte                 `protobuf:"bytes,8,opt,name=request_fp,json=requestFp"`
-	xxx_hidden_ReplyFp    []byte                 `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp"`
-	xxx_hidden_Cost       *Cost                  `protobuf:"bytes,10,opt,name=cost"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name" json:"name,omitempty"`
+	Attrs         map[string]string      `protobuf:"bytes,2,rep,name=attrs" json:"attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // model, loaded, ctx, quant, server, hwaccel ...
+	Requires      *Resources             `protobuf:"bytes,3,opt,name=requires" json:"requires,omitempty"`
+	Idempotent    bool                   `protobuf:"varint,4,opt,name=idempotent" json:"idempotent,omitempty"`
+	Risk          string                 `protobuf:"bytes,5,opt,name=risk" json:"risk,omitempty"`
+	SideEffect    string                 `protobuf:"bytes,6,opt,name=side_effect,json=sideEffect" json:"side_effect,omitempty"`
+	TimeoutMs     uint32                 `protobuf:"varint,7,opt,name=timeout_ms,json=timeoutMs" json:"timeout_ms,omitempty"`
+	RequestFp     []byte                 `protobuf:"bytes,8,opt,name=request_fp,json=requestFp" json:"request_fp,omitempty"` // blake3(FileDescriptorProto) of the request type's file
+	ReplyFp       []byte                 `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp" json:"reply_fp,omitempty"`
+	Cost          *Cost                  `protobuf:"bytes,10,opt,name=cost" json:"cost,omitempty"` // absent = free
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Capability) Reset() {
@@ -207,189 +171,94 @@ func (x *Capability) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Capability.ProtoReflect.Descriptor instead.
+func (*Capability) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_worker_proto_rawDescGZIP(), []int{2}
+}
+
 func (x *Capability) GetName() string {
 	if x != nil {
-		return x.xxx_hidden_Name
+		return x.Name
 	}
 	return ""
 }
 
 func (x *Capability) GetAttrs() map[string]string {
 	if x != nil {
-		return x.xxx_hidden_Attrs
+		return x.Attrs
 	}
 	return nil
 }
 
 func (x *Capability) GetRequires() *Resources {
 	if x != nil {
-		return x.xxx_hidden_Requires
+		return x.Requires
 	}
 	return nil
 }
 
 func (x *Capability) GetIdempotent() bool {
 	if x != nil {
-		return x.xxx_hidden_Idempotent
+		return x.Idempotent
 	}
 	return false
 }
 
 func (x *Capability) GetRisk() string {
 	if x != nil {
-		return x.xxx_hidden_Risk
+		return x.Risk
 	}
 	return ""
 }
 
 func (x *Capability) GetSideEffect() string {
 	if x != nil {
-		return x.xxx_hidden_SideEffect
+		return x.SideEffect
 	}
 	return ""
 }
 
 func (x *Capability) GetTimeoutMs() uint32 {
 	if x != nil {
-		return x.xxx_hidden_TimeoutMs
+		return x.TimeoutMs
 	}
 	return 0
 }
 
 func (x *Capability) GetRequestFp() []byte {
 	if x != nil {
-		return x.xxx_hidden_RequestFp
+		return x.RequestFp
 	}
 	return nil
 }
 
 func (x *Capability) GetReplyFp() []byte {
 	if x != nil {
-		return x.xxx_hidden_ReplyFp
+		return x.ReplyFp
 	}
 	return nil
 }
 
 func (x *Capability) GetCost() *Cost {
 	if x != nil {
-		return x.xxx_hidden_Cost
+		return x.Cost
 	}
 	return nil
 }
 
-func (x *Capability) SetName(v string) {
-	x.xxx_hidden_Name = v
-}
-
-func (x *Capability) SetAttrs(v map[string]string) {
-	x.xxx_hidden_Attrs = v
-}
-
-func (x *Capability) SetRequires(v *Resources) {
-	x.xxx_hidden_Requires = v
-}
-
-func (x *Capability) SetIdempotent(v bool) {
-	x.xxx_hidden_Idempotent = v
-}
-
-func (x *Capability) SetRisk(v string) {
-	x.xxx_hidden_Risk = v
-}
-
-func (x *Capability) SetSideEffect(v string) {
-	x.xxx_hidden_SideEffect = v
-}
-
-func (x *Capability) SetTimeoutMs(v uint32) {
-	x.xxx_hidden_TimeoutMs = v
-}
-
-func (x *Capability) SetRequestFp(v []byte) {
-	if v == nil {
-		v = []byte{}
-	}
-	x.xxx_hidden_RequestFp = v
-}
-
-func (x *Capability) SetReplyFp(v []byte) {
-	if v == nil {
-		v = []byte{}
-	}
-	x.xxx_hidden_ReplyFp = v
-}
-
-func (x *Capability) SetCost(v *Cost) {
-	x.xxx_hidden_Cost = v
-}
-
-func (x *Capability) HasRequires() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Requires != nil
-}
-
-func (x *Capability) HasCost() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Cost != nil
-}
-
-func (x *Capability) ClearRequires() {
-	x.xxx_hidden_Requires = nil
-}
-
-func (x *Capability) ClearCost() {
-	x.xxx_hidden_Cost = nil
-}
-
-type Capability_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	Name       string
-	Attrs      map[string]string
-	Requires   *Resources
-	Idempotent bool
-	Risk       string
-	SideEffect string
-	TimeoutMs  uint32
-	RequestFp  []byte
-	ReplyFp    []byte
-	Cost       *Cost
-}
-
-func (b0 Capability_builder) Build() *Capability {
-	m0 := &Capability{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_Name = b.Name
-	x.xxx_hidden_Attrs = b.Attrs
-	x.xxx_hidden_Requires = b.Requires
-	x.xxx_hidden_Idempotent = b.Idempotent
-	x.xxx_hidden_Risk = b.Risk
-	x.xxx_hidden_SideEffect = b.SideEffect
-	x.xxx_hidden_TimeoutMs = b.TimeoutMs
-	x.xxx_hidden_RequestFp = b.RequestFp
-	x.xxx_hidden_ReplyFp = b.ReplyFp
-	x.xxx_hidden_Cost = b.Cost
-	return m0
-}
-
 type Advert struct {
-	state                     protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_WorkerId       string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId"`
-	xxx_hidden_Node           string                 `protobuf:"bytes,2,opt,name=node"`
-	xxx_hidden_BootId         string                 `protobuf:"bytes,3,opt,name=boot_id,json=bootId"`
-	xxx_hidden_Build          string                 `protobuf:"bytes,4,opt,name=build"`
-	xxx_hidden_Total          *Resources             `protobuf:"bytes,5,opt,name=total"`
-	xxx_hidden_Free           *Resources             `protobuf:"bytes,6,opt,name=free"`
-	xxx_hidden_Caps           *[]*Capability         `protobuf:"bytes,7,rep,name=caps"`
-	xxx_hidden_MaxConcurrency uint32                 `protobuf:"varint,8,opt,name=max_concurrency,json=maxConcurrency"`
-	xxx_hidden_Draining       bool                   `protobuf:"varint,9,opt,name=draining"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	WorkerId       string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"` // "<node>/<boot_id>"
+	Node           string                 `protobuf:"bytes,2,opt,name=node" json:"node,omitempty"`
+	BootId         string                 `protobuf:"bytes,3,opt,name=boot_id,json=bootId" json:"boot_id,omitempty"` // new per process start; invalidates every reservation
+	Build          string                 `protobuf:"bytes,4,opt,name=build" json:"build,omitempty"`                 // git describe of the worker binary
+	Total          *Resources             `protobuf:"bytes,5,opt,name=total" json:"total,omitempty"`
+	Free           *Resources             `protobuf:"bytes,6,opt,name=free" json:"free,omitempty"` // refreshed on heartbeat; hint, not reservation ledger
+	Caps           []*Capability          `protobuf:"bytes,7,rep,name=caps" json:"caps,omitempty"`
+	MaxConcurrency uint32                 `protobuf:"varint,8,opt,name=max_concurrency,json=maxConcurrency" json:"max_concurrency,omitempty"`
+	Draining       bool                   `protobuf:"varint,9,opt,name=draining" json:"draining,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Advert) Reset() {
@@ -417,164 +286,79 @@ func (x *Advert) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Advert.ProtoReflect.Descriptor instead.
+func (*Advert) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_worker_proto_rawDescGZIP(), []int{3}
+}
+
 func (x *Advert) GetWorkerId() string {
 	if x != nil {
-		return x.xxx_hidden_WorkerId
+		return x.WorkerId
 	}
 	return ""
 }
 
 func (x *Advert) GetNode() string {
 	if x != nil {
-		return x.xxx_hidden_Node
+		return x.Node
 	}
 	return ""
 }
 
 func (x *Advert) GetBootId() string {
 	if x != nil {
-		return x.xxx_hidden_BootId
+		return x.BootId
 	}
 	return ""
 }
 
-func (x *Advert) GetBuild_() string {
+func (x *Advert) GetBuild() string {
 	if x != nil {
-		return x.xxx_hidden_Build
+		return x.Build
 	}
 	return ""
 }
 
 func (x *Advert) GetTotal() *Resources {
 	if x != nil {
-		return x.xxx_hidden_Total
+		return x.Total
 	}
 	return nil
 }
 
 func (x *Advert) GetFree() *Resources {
 	if x != nil {
-		return x.xxx_hidden_Free
+		return x.Free
 	}
 	return nil
 }
 
 func (x *Advert) GetCaps() []*Capability {
 	if x != nil {
-		if x.xxx_hidden_Caps != nil {
-			return *x.xxx_hidden_Caps
-		}
+		return x.Caps
 	}
 	return nil
 }
 
 func (x *Advert) GetMaxConcurrency() uint32 {
 	if x != nil {
-		return x.xxx_hidden_MaxConcurrency
+		return x.MaxConcurrency
 	}
 	return 0
 }
 
 func (x *Advert) GetDraining() bool {
 	if x != nil {
-		return x.xxx_hidden_Draining
+		return x.Draining
 	}
 	return false
-}
-
-func (x *Advert) SetWorkerId(v string) {
-	x.xxx_hidden_WorkerId = v
-}
-
-func (x *Advert) SetNode(v string) {
-	x.xxx_hidden_Node = v
-}
-
-func (x *Advert) SetBootId(v string) {
-	x.xxx_hidden_BootId = v
-}
-
-func (x *Advert) SetBuild_(v string) {
-	x.xxx_hidden_Build = v
-}
-
-func (x *Advert) SetTotal(v *Resources) {
-	x.xxx_hidden_Total = v
-}
-
-func (x *Advert) SetFree(v *Resources) {
-	x.xxx_hidden_Free = v
-}
-
-func (x *Advert) SetCaps(v []*Capability) {
-	x.xxx_hidden_Caps = &v
-}
-
-func (x *Advert) SetMaxConcurrency(v uint32) {
-	x.xxx_hidden_MaxConcurrency = v
-}
-
-func (x *Advert) SetDraining(v bool) {
-	x.xxx_hidden_Draining = v
-}
-
-func (x *Advert) HasTotal() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Total != nil
-}
-
-func (x *Advert) HasFree() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Free != nil
-}
-
-func (x *Advert) ClearTotal() {
-	x.xxx_hidden_Total = nil
-}
-
-func (x *Advert) ClearFree() {
-	x.xxx_hidden_Free = nil
-}
-
-type Advert_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	WorkerId       string
-	Node           string
-	BootId         string
-	Build_         string
-	Total          *Resources
-	Free           *Resources
-	Caps           []*Capability
-	MaxConcurrency uint32
-	Draining       bool
-}
-
-func (b0 Advert_builder) Build() *Advert {
-	m0 := &Advert{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_WorkerId = b.WorkerId
-	x.xxx_hidden_Node = b.Node
-	x.xxx_hidden_BootId = b.BootId
-	x.xxx_hidden_Build = b.Build_
-	x.xxx_hidden_Total = b.Total
-	x.xxx_hidden_Free = b.Free
-	x.xxx_hidden_Caps = &b.Caps
-	x.xxx_hidden_MaxConcurrency = b.MaxConcurrency
-	x.xxx_hidden_Draining = b.Draining
-	return m0
 }
 
 var File_fabric_v0_worker_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16fabric/v0/worker.proto\x12\tfabric.v0\"|\n" +
+	"\x16fabric/v0/worker.proto\x12\tfabric.v0\x1a!google/protobuf/go_features.proto\"|\n" +
 	"\tResources\x125\n" +
 	"\x05units\x18\x01 \x03(\v2\x1f.fabric.v0.Resources.UnitsEntryR\x05units\x1a8\n" +
 	"\n" +
@@ -616,7 +400,19 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\x04free\x18\x06 \x01(\v2\x14.fabric.v0.ResourcesR\x04free\x12)\n" +
 	"\x04caps\x18\a \x03(\v2\x15.fabric.v0.CapabilityR\x04caps\x12'\n" +
 	"\x0fmax_concurrency\x18\b \x01(\rR\x0emaxConcurrency\x12\x1a\n" +
-	"\bdraining\x18\t \x01(\bR\bdrainingB=Z6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\x02\b\x02b\beditionsp\xe9\a"
+	"\bdraining\x18\t \x01(\bR\bdrainingBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+
+var (
+	file_fabric_v0_worker_proto_rawDescOnce sync.Once
+	file_fabric_v0_worker_proto_rawDescData []byte
+)
+
+func file_fabric_v0_worker_proto_rawDescGZIP() []byte {
+	file_fabric_v0_worker_proto_rawDescOnce.Do(func() {
+		file_fabric_v0_worker_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_fabric_v0_worker_proto_rawDesc), len(file_fabric_v0_worker_proto_rawDesc)))
+	})
+	return file_fabric_v0_worker_proto_rawDescData
+}
 
 var file_fabric_v0_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_fabric_v0_worker_proto_goTypes = []any{

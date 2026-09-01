@@ -707,15 +707,27 @@ message Envelope {
 
 message Assign    { string task_id = 1; uint64 epoch = 2; google.protobuf.Timestamp lease_until = 3; Envelope task = 4; Resources reserve = 5; uint64 coord_epoch = 6; }
 message AssignAck { string task_id = 1; uint64 epoch = 2; bool accepted = 3; string reason = 4; Resources free = 5; }
+message Cancel    { string task_id = 1; uint64 epoch = 2; string reason = 3; uint64 coord_epoch = 4; }
+message Start     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
 message Renew     { string task_id = 1; uint64 epoch = 2; string worker_id = 3; }
 message Complete  { string task_id = 1; uint64 epoch = 2; oneof outcome { bytes result = 3; string result_ref = 4; Error error = 5; } int64 cost_micro = 6; }
 message Error     { string code = 1; string message = 2; string hint = 3; string field = 4; string request_id = 5; bool retryable = 6; uint32 retry_after_ms = 7; string docs = 8; }
 message Progress  { string task_id = 1; uint64 epoch = 2; float fraction = 3; string note = 4; }
 ```
 
+`Cancel` is the second coordinator-originated message, so it carries `coord_epoch` for the same reason `Assign` does (§13.1 item 2). `Start` is the fenced `leased → running` write of §5.3 — distinct from `AssignAck`, which is the reservation and happens before LEASE assigns the epoch. Both are in v0 from day one so phases 6 and 8 are config changes, not wire changes.
+
+**Generated Go API level.** Every `.proto` sets `option features.(pb.go).api_level = API_OPEN`. Edition 2024 defaults to Opaque, but §4 and §15.1 construct every message as a struct literal (`&llm.Request{Model: ...}`); the option is a file option and therefore part of the frozen descriptor, so this is decided in phase 0 rather than paid for later as a wide diff. **`buf lint` exceptions** (`proto/buf.yaml`): `PACKAGE_VERSION_SUFFIX` (the package is `fabric.v0`) and `ENUM_VALUE_PREFIX` (§10's `Kind` value names are `COMMAND`, not `KIND_COMMAND`, and `protojson` emits value names, so the prefix would be a wire-visible difference).
+
+**Breaking-change baseline.** `proto/frozen.binpb` — a `buf build` image checked in, not a git ref: work happens on `main`, where a git baseline is the working tree's own parent and an intentional break could never be committed green. `make freeze` re-records it, in the same commit as the break. `proto_test.go` runs `buf lint`, `buf breaking` and a `buf generate` drift diff, so `go test` alone fails on a stale `.pb.go` or an unintended break.
+
 **Fingerprint** [B, research/04 §5]:
 
 ```go
+// over the transitive import closure, sorted by path, length-prefixed:
+// a FileDescriptorProto names its imports by path only, so hashing one file
+// alone leaves a wire-incompatible change to an imported type (Assign embeds
+// Envelope) invisible to placement's request_fp check.
 fdp := protodesc.ToFileDescriptorProto(m.ProtoReflect().Descriptor().ParentFile())
 b, _ := proto.MarshalOptions{Deterministic: true}.Marshal(fdp)
 fp := blake3.Sum256(b)   // github.com/zeebo/blake3 — has NEON, lukechampine's does not
@@ -899,8 +911,12 @@ Phase 1 is the phase that matters. If its red-team test cannot be made to fail (
 ```
 github.com/phenomenon0/fabric
   fabric.go            Open/Provide/Do/Submit/Await/Watch/Publish/Subscribe/Query/Stream/Spawn/Put/Get
-  types.go             Capability, Resources, Lease, ObjectRef, StreamPolicy, Error
-  proto/fabric/v0/     envelope.proto worker.proto task.proto  (edition 2024) + buf.yaml + buf.gen.yaml
+  types.go             Capability, Resources, Lease, ObjectRef, StreamPolicy, the eight states and twelve event types
+  errors.go            Error and the §4.2 code sentinels (split from types.go: it imports the generated proto)
+  proto_test.go        buf lint + buf breaking + generated-code drift (§17 row 0)
+  Makefile             check / proto / freeze
+  proto/fabric/v0/     envelope.proto worker.proto task.proto  (edition 2024) + buf.yaml + buf.gen.yaml + frozen.binpb
+  internal/fp/         schema fingerprints (§10)
   bus/                 Bus interface; bus/nats (embedded + dial); bus/inproc
   store/               sqlite: schema.sql, migrate.go, tasks.go (the seven statements), events.go
   sched/               admit.go (queues), place.go (filter/score/reserve), reap.go

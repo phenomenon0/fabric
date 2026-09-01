@@ -2,8 +2,11 @@ edition = "2024";
 
 package fabric.v0;
 
+import "google/protobuf/go_features.proto";
+
 option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
 option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
 
 // Resources is one int64 map, never floats (BLUEPRINT §4.1).
 // Well-known keys: cpu_milli, ram_bytes, gpu_milli, vram_bytes, disk_bytes.

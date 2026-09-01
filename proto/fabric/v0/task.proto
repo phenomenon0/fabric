@@ -4,10 +4,12 @@ package fabric.v0;
 
 import "fabric/v0/envelope.proto";
 import "fabric/v0/worker.proto";
+import "google/protobuf/go_features.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
 option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
 
 message Assign {
   string task_id = 1;
@@ -24,6 +26,26 @@ message AssignAck {
   bool accepted = 3;  // the ACK is the reservation (Invariant II)
   string reason = 4;
   Resources free = 5;
+}
+
+// Cancel is coordinator-originated, so it carries coord_epoch for the same
+// reason Assign does (§13.1 item 2: the fence lifted one level). A worker
+// refuses a lower coord_epoch with STALE_COORDINATOR and an epoch that is not
+// the attempt it is running with LEASE_LOST.
+message Cancel {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string reason = 3;
+  uint64 coord_epoch = 4;
+}
+
+// Start is the fenced leased -> running transition (§5.3). It is distinct from
+// AssignAck: the ACK is the reservation and happens before LEASE assigns the
+// epoch; Start is sent when the handler actually begins.
+message Start {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
 }
 
 message Renew {

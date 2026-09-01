@@ -2,21 +2,26 @@ edition = "2024";
 
 package fabric.v0;
 
+import "google/protobuf/go_features.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
 option features.field_presence = IMPLICIT;
+// Open structs, not the edition-2024 Opaque default: BLUEPRINT §15.1 and §4
+// construct every message as a struct literal (`&llm.Request{Model: ...}`).
+option features.(pb.go).api_level = API_OPEN;
 
-// Kind is the five semantics of BLUEPRINT §3. Value names carry the enum
-// prefix so `buf lint` (ENUM_VALUE_PREFIX) and edition 2024's
-// enforce_naming_style both pass; the wire numbers are BLUEPRINT §10's.
+// Kind is the five semantics of BLUEPRINT §3. The value names are §10's
+// verbatim (COMMAND, not KIND_COMMAND) because protojson emits enum *value
+// names* and §10 mandates protojson debug output — the prefix would be a
+// wire-visible difference. buf's ENUM_VALUE_PREFIX is excepted in buf.yaml.
 enum Kind {
   KIND_UNSPECIFIED = 0;
-  KIND_COMMAND = 1;
-  KIND_EVENT = 2;
-  KIND_QUERY = 3;
-  KIND_TASK = 4;
-  KIND_STREAM = 5;
+  COMMAND = 1;
+  EVENT = 2;
+  QUERY = 3;
+  TASK = 4;
+  STREAM = 5;
 }
 
 message Envelope {

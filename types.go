@@ -166,6 +166,37 @@ type Capability struct {
 	Redact     func(proto.Message) proto.Message // for logs
 }
 
+// The eight task states (BLUEPRINT §5.1) and the twelve task_event types
+// (§5.2). Both vocabularies are protocol, not implementation detail: the
+// states are the CHECK constraint in the tasks table and the event types are
+// what Watch consumers branch on, so store/, sched/ and worker/ must all spell
+// them identically or a typo produces an event nothing ever matches.
+const (
+	StatePending   = "pending"
+	StateEligible  = "eligible"
+	StateLeased    = "leased"
+	StateRunning   = "running"
+	StateBlocked   = "blocked"
+	StateSucceeded = "succeeded"
+	StateFailed    = "failed"
+	StateCancelled = "cancelled"
+)
+
+const (
+	EventSubmitted    = "SUBMITTED"
+	EventAdmitted     = "ADMITTED"
+	EventAssigned     = "ASSIGNED"
+	EventStarted      = "STARTED"
+	EventProgress     = "PROGRESS"
+	EventRenewed      = "RENEWED"
+	EventCompleted    = "COMPLETED"
+	EventFailed       = "FAILED"
+	EventBlocked      = "BLOCKED"
+	EventResumed      = "RESUMED"
+	EventCancelled    = "CANCELLED"
+	EventLeaseExpired = "LEASE_EXPIRED"
+)
+
 // TaskEvent is one row of a task's journal, replayed by Watch.
 type TaskEvent struct {
 	TaskID  TaskID

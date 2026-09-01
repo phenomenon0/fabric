@@ -9,8 +9,10 @@ package fabricv0
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	_ "google.golang.org/protobuf/types/gofeaturespb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
+	sync "sync"
 	unsafe "unsafe"
 )
 
@@ -22,15 +24,15 @@ const (
 )
 
 type Assign struct {
-	state                 protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TaskId     string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId"`
-	xxx_hidden_Epoch      uint64                 `protobuf:"varint,2,opt,name=epoch"`
-	xxx_hidden_LeaseUntil *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=lease_until,json=leaseUntil"`
-	xxx_hidden_Task       *Envelope              `protobuf:"bytes,4,opt,name=task"`
-	xxx_hidden_Reserve    *Resources             `protobuf:"bytes,5,opt,name=reserve"`
-	xxx_hidden_CoordEpoch uint64                 `protobuf:"varint,6,opt,name=coord_epoch,json=coordEpoch"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	LeaseUntil    *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=lease_until,json=leaseUntil" json:"lease_until,omitempty"`
+	Task          *Envelope              `protobuf:"bytes,4,opt,name=task" json:"task,omitempty"`
+	Reserve       *Resources             `protobuf:"bytes,5,opt,name=reserve" json:"reserve,omitempty"`
+	CoordEpoch    uint64                 `protobuf:"varint,6,opt,name=coord_epoch,json=coordEpoch" json:"coord_epoch,omitempty"` // Invariant XV: coordinator authority is epoch-fenced
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Assign) Reset() {
@@ -58,138 +60,62 @@ func (x *Assign) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Assign.ProtoReflect.Descriptor instead.
+func (*Assign) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{0}
+}
+
 func (x *Assign) GetTaskId() string {
 	if x != nil {
-		return x.xxx_hidden_TaskId
+		return x.TaskId
 	}
 	return ""
 }
 
 func (x *Assign) GetEpoch() uint64 {
 	if x != nil {
-		return x.xxx_hidden_Epoch
+		return x.Epoch
 	}
 	return 0
 }
 
 func (x *Assign) GetLeaseUntil() *timestamppb.Timestamp {
 	if x != nil {
-		return x.xxx_hidden_LeaseUntil
+		return x.LeaseUntil
 	}
 	return nil
 }
 
 func (x *Assign) GetTask() *Envelope {
 	if x != nil {
-		return x.xxx_hidden_Task
+		return x.Task
 	}
 	return nil
 }
 
 func (x *Assign) GetReserve() *Resources {
 	if x != nil {
-		return x.xxx_hidden_Reserve
+		return x.Reserve
 	}
 	return nil
 }
 
 func (x *Assign) GetCoordEpoch() uint64 {
 	if x != nil {
-		return x.xxx_hidden_CoordEpoch
+		return x.CoordEpoch
 	}
 	return 0
 }
 
-func (x *Assign) SetTaskId(v string) {
-	x.xxx_hidden_TaskId = v
-}
-
-func (x *Assign) SetEpoch(v uint64) {
-	x.xxx_hidden_Epoch = v
-}
-
-func (x *Assign) SetLeaseUntil(v *timestamppb.Timestamp) {
-	x.xxx_hidden_LeaseUntil = v
-}
-
-func (x *Assign) SetTask(v *Envelope) {
-	x.xxx_hidden_Task = v
-}
-
-func (x *Assign) SetReserve(v *Resources) {
-	x.xxx_hidden_Reserve = v
-}
-
-func (x *Assign) SetCoordEpoch(v uint64) {
-	x.xxx_hidden_CoordEpoch = v
-}
-
-func (x *Assign) HasLeaseUntil() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_LeaseUntil != nil
-}
-
-func (x *Assign) HasTask() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Task != nil
-}
-
-func (x *Assign) HasReserve() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Reserve != nil
-}
-
-func (x *Assign) ClearLeaseUntil() {
-	x.xxx_hidden_LeaseUntil = nil
-}
-
-func (x *Assign) ClearTask() {
-	x.xxx_hidden_Task = nil
-}
-
-func (x *Assign) ClearReserve() {
-	x.xxx_hidden_Reserve = nil
-}
-
-type Assign_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	TaskId     string
-	Epoch      uint64
-	LeaseUntil *timestamppb.Timestamp
-	Task       *Envelope
-	Reserve    *Resources
-	CoordEpoch uint64
-}
-
-func (b0 Assign_builder) Build() *Assign {
-	m0 := &Assign{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_TaskId = b.TaskId
-	x.xxx_hidden_Epoch = b.Epoch
-	x.xxx_hidden_LeaseUntil = b.LeaseUntil
-	x.xxx_hidden_Task = b.Task
-	x.xxx_hidden_Reserve = b.Reserve
-	x.xxx_hidden_CoordEpoch = b.CoordEpoch
-	return m0
-}
-
 type AssignAck struct {
-	state               protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TaskId   string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId"`
-	xxx_hidden_Epoch    uint64                 `protobuf:"varint,2,opt,name=epoch"`
-	xxx_hidden_Accepted bool                   `protobuf:"varint,3,opt,name=accepted"`
-	xxx_hidden_Reason   string                 `protobuf:"bytes,4,opt,name=reason"`
-	xxx_hidden_Free     *Resources             `protobuf:"bytes,5,opt,name=free"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	Accepted      bool                   `protobuf:"varint,3,opt,name=accepted" json:"accepted,omitempty"` // the ACK is the reservation (Invariant II)
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason" json:"reason,omitempty"`
+	Free          *Resources             `protobuf:"bytes,5,opt,name=free" json:"free,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AssignAck) Reset() {
@@ -217,106 +143,193 @@ func (x *AssignAck) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use AssignAck.ProtoReflect.Descriptor instead.
+func (*AssignAck) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{1}
+}
+
 func (x *AssignAck) GetTaskId() string {
 	if x != nil {
-		return x.xxx_hidden_TaskId
+		return x.TaskId
 	}
 	return ""
 }
 
 func (x *AssignAck) GetEpoch() uint64 {
 	if x != nil {
-		return x.xxx_hidden_Epoch
+		return x.Epoch
 	}
 	return 0
 }
 
 func (x *AssignAck) GetAccepted() bool {
 	if x != nil {
-		return x.xxx_hidden_Accepted
+		return x.Accepted
 	}
 	return false
 }
 
 func (x *AssignAck) GetReason() string {
 	if x != nil {
-		return x.xxx_hidden_Reason
+		return x.Reason
 	}
 	return ""
 }
 
 func (x *AssignAck) GetFree() *Resources {
 	if x != nil {
-		return x.xxx_hidden_Free
+		return x.Free
 	}
 	return nil
 }
 
-func (x *AssignAck) SetTaskId(v string) {
-	x.xxx_hidden_TaskId = v
+// Cancel is coordinator-originated, so it carries coord_epoch for the same
+// reason Assign does (§13.1 item 2: the fence lifted one level). A worker
+// refuses a lower coord_epoch with STALE_COORDINATOR and an epoch that is not
+// the attempt it is running with LEASE_LOST.
+type Cancel struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason" json:"reason,omitempty"`
+	CoordEpoch    uint64                 `protobuf:"varint,4,opt,name=coord_epoch,json=coordEpoch" json:"coord_epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
-func (x *AssignAck) SetEpoch(v uint64) {
-	x.xxx_hidden_Epoch = v
+func (x *Cancel) Reset() {
+	*x = Cancel{}
+	mi := &file_fabric_v0_task_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
 }
 
-func (x *AssignAck) SetAccepted(v bool) {
-	x.xxx_hidden_Accepted = v
+func (x *Cancel) String() string {
+	return protoimpl.X.MessageStringOf(x)
 }
 
-func (x *AssignAck) SetReason(v string) {
-	x.xxx_hidden_Reason = v
-}
+func (*Cancel) ProtoMessage() {}
 
-func (x *AssignAck) SetFree(v *Resources) {
-	x.xxx_hidden_Free = v
-}
-
-func (x *AssignAck) HasFree() bool {
-	if x == nil {
-		return false
+func (x *Cancel) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
 	}
-	return x.xxx_hidden_Free != nil
+	return mi.MessageOf(x)
 }
 
-func (x *AssignAck) ClearFree() {
-	x.xxx_hidden_Free = nil
+// Deprecated: Use Cancel.ProtoReflect.Descriptor instead.
+func (*Cancel) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{2}
 }
 
-type AssignAck_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	TaskId   string
-	Epoch    uint64
-	Accepted bool
-	Reason   string
-	Free     *Resources
+func (x *Cancel) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
 }
 
-func (b0 AssignAck_builder) Build() *AssignAck {
-	m0 := &AssignAck{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_TaskId = b.TaskId
-	x.xxx_hidden_Epoch = b.Epoch
-	x.xxx_hidden_Accepted = b.Accepted
-	x.xxx_hidden_Reason = b.Reason
-	x.xxx_hidden_Free = b.Free
-	return m0
+func (x *Cancel) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *Cancel) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *Cancel) GetCoordEpoch() uint64 {
+	if x != nil {
+		return x.CoordEpoch
+	}
+	return 0
+}
+
+// Start is the fenced leased -> running transition (§5.3). It is distinct from
+// AssignAck: the ACK is the reservation and happens before LEASE assigns the
+// epoch; Start is sent when the handler actually begins.
+type Start struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	WorkerId      string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Start) Reset() {
+	*x = Start{}
+	mi := &file_fabric_v0_task_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Start) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Start) ProtoMessage() {}
+
+func (x *Start) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Start.ProtoReflect.Descriptor instead.
+func (*Start) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *Start) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *Start) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *Start) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
 }
 
 type Renew struct {
-	state               protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TaskId   string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId"`
-	xxx_hidden_Epoch    uint64                 `protobuf:"varint,2,opt,name=epoch"`
-	xxx_hidden_WorkerId string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	WorkerId      string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Renew) Reset() {
 	*x = Renew{}
-	mi := &file_fabric_v0_task_proto_msgTypes[2]
+	mi := &file_fabric_v0_task_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -328,7 +341,7 @@ func (x *Renew) String() string {
 func (*Renew) ProtoMessage() {}
 
 func (x *Renew) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_v0_task_proto_msgTypes[2]
+	mi := &file_fabric_v0_task_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -339,70 +352,50 @@ func (x *Renew) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Renew.ProtoReflect.Descriptor instead.
+func (*Renew) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{4}
+}
+
 func (x *Renew) GetTaskId() string {
 	if x != nil {
-		return x.xxx_hidden_TaskId
+		return x.TaskId
 	}
 	return ""
 }
 
 func (x *Renew) GetEpoch() uint64 {
 	if x != nil {
-		return x.xxx_hidden_Epoch
+		return x.Epoch
 	}
 	return 0
 }
 
 func (x *Renew) GetWorkerId() string {
 	if x != nil {
-		return x.xxx_hidden_WorkerId
+		return x.WorkerId
 	}
 	return ""
 }
 
-func (x *Renew) SetTaskId(v string) {
-	x.xxx_hidden_TaskId = v
-}
-
-func (x *Renew) SetEpoch(v uint64) {
-	x.xxx_hidden_Epoch = v
-}
-
-func (x *Renew) SetWorkerId(v string) {
-	x.xxx_hidden_WorkerId = v
-}
-
-type Renew_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	TaskId   string
-	Epoch    uint64
-	WorkerId string
-}
-
-func (b0 Renew_builder) Build() *Renew {
-	m0 := &Renew{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_TaskId = b.TaskId
-	x.xxx_hidden_Epoch = b.Epoch
-	x.xxx_hidden_WorkerId = b.WorkerId
-	return m0
-}
-
 type Complete struct {
-	state                protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TaskId    string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId"`
-	xxx_hidden_Epoch     uint64                 `protobuf:"varint,2,opt,name=epoch"`
-	xxx_hidden_Outcome   isComplete_Outcome     `protobuf_oneof:"outcome"`
-	xxx_hidden_CostMicro int64                  `protobuf:"varint,6,opt,name=cost_micro,json=costMicro"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	TaskId string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch  uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	// Types that are valid to be assigned to Outcome:
+	//
+	//	*Complete_Result
+	//	*Complete_ResultRef
+	//	*Complete_Error
+	Outcome       isComplete_Outcome `protobuf_oneof:"outcome"`
+	CostMicro     int64              `protobuf:"varint,6,opt,name=cost_micro,json=costMicro" json:"cost_micro,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Complete) Reset() {
 	*x = Complete{}
-	mi := &file_fabric_v0_task_proto_msgTypes[3]
+	mi := &file_fabric_v0_task_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -414,7 +407,7 @@ func (x *Complete) String() string {
 func (*Complete) ProtoMessage() {}
 
 func (x *Complete) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_v0_task_proto_msgTypes[3]
+	mi := &file_fabric_v0_task_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -425,23 +418,35 @@ func (x *Complete) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Complete.ProtoReflect.Descriptor instead.
+func (*Complete) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{5}
+}
+
 func (x *Complete) GetTaskId() string {
 	if x != nil {
-		return x.xxx_hidden_TaskId
+		return x.TaskId
 	}
 	return ""
 }
 
 func (x *Complete) GetEpoch() uint64 {
 	if x != nil {
-		return x.xxx_hidden_Epoch
+		return x.Epoch
 	}
 	return 0
 }
 
+func (x *Complete) GetOutcome() isComplete_Outcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return nil
+}
+
 func (x *Complete) GetResult() []byte {
 	if x != nil {
-		if x, ok := x.xxx_hidden_Outcome.(*complete_Result); ok {
+		if x, ok := x.Outcome.(*Complete_Result); ok {
 			return x.Result
 		}
 	}
@@ -450,7 +455,7 @@ func (x *Complete) GetResult() []byte {
 
 func (x *Complete) GetResultRef() string {
 	if x != nil {
-		if x, ok := x.xxx_hidden_Outcome.(*complete_ResultRef); ok {
+		if x, ok := x.Outcome.(*Complete_ResultRef); ok {
 			return x.ResultRef
 		}
 	}
@@ -459,7 +464,7 @@ func (x *Complete) GetResultRef() string {
 
 func (x *Complete) GetError() *Error {
 	if x != nil {
-		if x, ok := x.xxx_hidden_Outcome.(*complete_Error); ok {
+		if x, ok := x.Outcome.(*Complete_Error); ok {
 			return x.Error
 		}
 	}
@@ -468,193 +473,46 @@ func (x *Complete) GetError() *Error {
 
 func (x *Complete) GetCostMicro() int64 {
 	if x != nil {
-		return x.xxx_hidden_CostMicro
+		return x.CostMicro
 	}
 	return 0
-}
-
-func (x *Complete) SetTaskId(v string) {
-	x.xxx_hidden_TaskId = v
-}
-
-func (x *Complete) SetEpoch(v uint64) {
-	x.xxx_hidden_Epoch = v
-}
-
-func (x *Complete) SetResult(v []byte) {
-	if v == nil {
-		v = []byte{}
-	}
-	x.xxx_hidden_Outcome = &complete_Result{v}
-}
-
-func (x *Complete) SetResultRef(v string) {
-	x.xxx_hidden_Outcome = &complete_ResultRef{v}
-}
-
-func (x *Complete) SetError(v *Error) {
-	if v == nil {
-		x.xxx_hidden_Outcome = nil
-		return
-	}
-	x.xxx_hidden_Outcome = &complete_Error{v}
-}
-
-func (x *Complete) SetCostMicro(v int64) {
-	x.xxx_hidden_CostMicro = v
-}
-
-func (x *Complete) HasOutcome() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_Outcome != nil
-}
-
-func (x *Complete) HasResult() bool {
-	if x == nil {
-		return false
-	}
-	_, ok := x.xxx_hidden_Outcome.(*complete_Result)
-	return ok
-}
-
-func (x *Complete) HasResultRef() bool {
-	if x == nil {
-		return false
-	}
-	_, ok := x.xxx_hidden_Outcome.(*complete_ResultRef)
-	return ok
-}
-
-func (x *Complete) HasError() bool {
-	if x == nil {
-		return false
-	}
-	_, ok := x.xxx_hidden_Outcome.(*complete_Error)
-	return ok
-}
-
-func (x *Complete) ClearOutcome() {
-	x.xxx_hidden_Outcome = nil
-}
-
-func (x *Complete) ClearResult() {
-	if _, ok := x.xxx_hidden_Outcome.(*complete_Result); ok {
-		x.xxx_hidden_Outcome = nil
-	}
-}
-
-func (x *Complete) ClearResultRef() {
-	if _, ok := x.xxx_hidden_Outcome.(*complete_ResultRef); ok {
-		x.xxx_hidden_Outcome = nil
-	}
-}
-
-func (x *Complete) ClearError() {
-	if _, ok := x.xxx_hidden_Outcome.(*complete_Error); ok {
-		x.xxx_hidden_Outcome = nil
-	}
-}
-
-const Complete_Outcome_not_set_case case_Complete_Outcome = 0
-const Complete_Result_case case_Complete_Outcome = 3
-const Complete_ResultRef_case case_Complete_Outcome = 4
-const Complete_Error_case case_Complete_Outcome = 5
-
-func (x *Complete) WhichOutcome() case_Complete_Outcome {
-	if x == nil {
-		return Complete_Outcome_not_set_case
-	}
-	switch x.xxx_hidden_Outcome.(type) {
-	case *complete_Result:
-		return Complete_Result_case
-	case *complete_ResultRef:
-		return Complete_ResultRef_case
-	case *complete_Error:
-		return Complete_Error_case
-	default:
-		return Complete_Outcome_not_set_case
-	}
-}
-
-type Complete_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	TaskId string
-	Epoch  uint64
-	// Fields of oneof xxx_hidden_Outcome:
-	Result    []byte
-	ResultRef *string
-	Error     *Error
-	// -- end of xxx_hidden_Outcome
-	CostMicro int64
-}
-
-func (b0 Complete_builder) Build() *Complete {
-	m0 := &Complete{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_TaskId = b.TaskId
-	x.xxx_hidden_Epoch = b.Epoch
-	if b.Result != nil {
-		x.xxx_hidden_Outcome = &complete_Result{b.Result}
-	}
-	if b.ResultRef != nil {
-		x.xxx_hidden_Outcome = &complete_ResultRef{*b.ResultRef}
-	}
-	if b.Error != nil {
-		x.xxx_hidden_Outcome = &complete_Error{b.Error}
-	}
-	x.xxx_hidden_CostMicro = b.CostMicro
-	return m0
-}
-
-type case_Complete_Outcome protoreflect.FieldNumber
-
-func (x case_Complete_Outcome) String() string {
-	md := file_fabric_v0_task_proto_msgTypes[3].Descriptor()
-	if x == 0 {
-		return "not set"
-	}
-	return protoimpl.X.MessageFieldStringOf(md, protoreflect.FieldNumber(x))
 }
 
 type isComplete_Outcome interface {
 	isComplete_Outcome()
 }
 
-type complete_Result struct {
+type Complete_Result struct {
 	Result []byte `protobuf:"bytes,3,opt,name=result,oneof"` // <= 64 KiB inline (Invariant III)
 }
 
-type complete_ResultRef struct {
+type Complete_ResultRef struct {
 	ResultRef string `protobuf:"bytes,4,opt,name=result_ref,json=resultRef,oneof"` // cowrie multihash when spilled
 }
 
-type complete_Error struct {
+type Complete_Error struct {
 	Error *Error `protobuf:"bytes,5,opt,name=error,oneof"`
 }
 
-func (*complete_Result) isComplete_Outcome() {}
+func (*Complete_Result) isComplete_Outcome() {}
 
-func (*complete_ResultRef) isComplete_Outcome() {}
+func (*Complete_ResultRef) isComplete_Outcome() {}
 
-func (*complete_Error) isComplete_Outcome() {}
+func (*Complete_Error) isComplete_Outcome() {}
 
 type Progress struct {
-	state               protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_TaskId   string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId"`
-	xxx_hidden_Epoch    uint64                 `protobuf:"varint,2,opt,name=epoch"`
-	xxx_hidden_Fraction float32                `protobuf:"fixed32,3,opt,name=fraction"`
-	xxx_hidden_Note     string                 `protobuf:"bytes,4,opt,name=note"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	Fraction      float32                `protobuf:"fixed32,3,opt,name=fraction" json:"fraction,omitempty"`
+	Note          string                 `protobuf:"bytes,4,opt,name=note" json:"note,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Progress) Reset() {
 	*x = Progress{}
-	mi := &file_fabric_v0_task_proto_msgTypes[4]
+	mi := &file_fabric_v0_task_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -666,7 +524,7 @@ func (x *Progress) String() string {
 func (*Progress) ProtoMessage() {}
 
 func (x *Progress) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_v0_task_proto_msgTypes[4]
+	mi := &file_fabric_v0_task_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -677,75 +535,44 @@ func (x *Progress) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Progress.ProtoReflect.Descriptor instead.
+func (*Progress) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{6}
+}
+
 func (x *Progress) GetTaskId() string {
 	if x != nil {
-		return x.xxx_hidden_TaskId
+		return x.TaskId
 	}
 	return ""
 }
 
 func (x *Progress) GetEpoch() uint64 {
 	if x != nil {
-		return x.xxx_hidden_Epoch
+		return x.Epoch
 	}
 	return 0
 }
 
 func (x *Progress) GetFraction() float32 {
 	if x != nil {
-		return x.xxx_hidden_Fraction
+		return x.Fraction
 	}
 	return 0
 }
 
 func (x *Progress) GetNote() string {
 	if x != nil {
-		return x.xxx_hidden_Note
+		return x.Note
 	}
 	return ""
-}
-
-func (x *Progress) SetTaskId(v string) {
-	x.xxx_hidden_TaskId = v
-}
-
-func (x *Progress) SetEpoch(v uint64) {
-	x.xxx_hidden_Epoch = v
-}
-
-func (x *Progress) SetFraction(v float32) {
-	x.xxx_hidden_Fraction = v
-}
-
-func (x *Progress) SetNote(v string) {
-	x.xxx_hidden_Note = v
-}
-
-type Progress_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	TaskId   string
-	Epoch    uint64
-	Fraction float32
-	Note     string
-}
-
-func (b0 Progress_builder) Build() *Progress {
-	m0 := &Progress{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_TaskId = b.TaskId
-	x.xxx_hidden_Epoch = b.Epoch
-	x.xxx_hidden_Fraction = b.Fraction
-	x.xxx_hidden_Note = b.Note
-	return m0
 }
 
 var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
 	"\n" +
-	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xee\x01\n" +
+	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xee\x01\n" +
 	"\x06Assign\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12;\n" +
@@ -760,7 +587,17 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1a\n" +
 	"\baccepted\x18\x03 \x01(\bR\baccepted\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12(\n" +
-	"\x04free\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\x04free\"S\n" +
+	"\x04free\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\x04free\"p\n" +
+	"\x06Cancel\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1f\n" +
+	"\vcoord_epoch\x18\x04 \x01(\x04R\n" +
+	"coordEpoch\"S\n" +
+	"\x05Start\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
+	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"S\n" +
 	"\x05Renew\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
@@ -779,31 +616,45 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1a\n" +
 	"\bfraction\x18\x03 \x01(\x02R\bfraction\x12\x12\n" +
-	"\x04note\x18\x04 \x01(\tR\x04noteB=Z6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\x02\b\x02b\beditionsp\xe9\a"
+	"\x04note\x18\x04 \x01(\tR\x04noteBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
-var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var (
+	file_fabric_v0_task_proto_rawDescOnce sync.Once
+	file_fabric_v0_task_proto_rawDescData []byte
+)
+
+func file_fabric_v0_task_proto_rawDescGZIP() []byte {
+	file_fabric_v0_task_proto_rawDescOnce.Do(func() {
+		file_fabric_v0_task_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_fabric_v0_task_proto_rawDesc), len(file_fabric_v0_task_proto_rawDesc)))
+	})
+	return file_fabric_v0_task_proto_rawDescData
+}
+
+var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_fabric_v0_task_proto_goTypes = []any{
 	(*Assign)(nil),                // 0: fabric.v0.Assign
 	(*AssignAck)(nil),             // 1: fabric.v0.AssignAck
-	(*Renew)(nil),                 // 2: fabric.v0.Renew
-	(*Complete)(nil),              // 3: fabric.v0.Complete
-	(*Progress)(nil),              // 4: fabric.v0.Progress
-	(*timestamppb.Timestamp)(nil), // 5: google.protobuf.Timestamp
-	(*Envelope)(nil),              // 6: fabric.v0.Envelope
-	(*Resources)(nil),             // 7: fabric.v0.Resources
-	(*Error)(nil),                 // 8: fabric.v0.Error
+	(*Cancel)(nil),                // 2: fabric.v0.Cancel
+	(*Start)(nil),                 // 3: fabric.v0.Start
+	(*Renew)(nil),                 // 4: fabric.v0.Renew
+	(*Complete)(nil),              // 5: fabric.v0.Complete
+	(*Progress)(nil),              // 6: fabric.v0.Progress
+	(*timestamppb.Timestamp)(nil), // 7: google.protobuf.Timestamp
+	(*Envelope)(nil),              // 8: fabric.v0.Envelope
+	(*Resources)(nil),             // 9: fabric.v0.Resources
+	(*Error)(nil),                 // 10: fabric.v0.Error
 }
 var file_fabric_v0_task_proto_depIdxs = []int32{
-	5, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
-	6, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
-	7, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
-	7, // 3: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
-	8, // 4: fabric.v0.Complete.error:type_name -> fabric.v0.Error
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	7,  // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
+	8,  // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
+	9,  // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
+	9,  // 3: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
+	10, // 4: fabric.v0.Complete.error:type_name -> fabric.v0.Error
+	5,  // [5:5] is the sub-list for method output_type
+	5,  // [5:5] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_fabric_v0_task_proto_init() }
@@ -813,10 +664,10 @@ func file_fabric_v0_task_proto_init() {
 	}
 	file_fabric_v0_envelope_proto_init()
 	file_fabric_v0_worker_proto_init()
-	file_fabric_v0_task_proto_msgTypes[3].OneofWrappers = []any{
-		(*complete_Result)(nil),
-		(*complete_ResultRef)(nil),
-		(*complete_Error)(nil),
+	file_fabric_v0_task_proto_msgTypes[5].OneofWrappers = []any{
+		(*Complete_Result)(nil),
+		(*Complete_ResultRef)(nil),
+		(*Complete_Error)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -824,7 +675,7 @@ func file_fabric_v0_task_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_v0_task_proto_rawDesc), len(file_fabric_v0_task_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

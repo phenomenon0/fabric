@@ -9,8 +9,10 @@ package fabricv0
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	_ "google.golang.org/protobuf/types/gofeaturespb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
+	sync "sync"
 	unsafe "unsafe"
 )
 
@@ -21,37 +23,38 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Kind is the five semantics of BLUEPRINT §3. Value names carry the enum
-// prefix so `buf lint` (ENUM_VALUE_PREFIX) and edition 2024's
-// enforce_naming_style both pass; the wire numbers are BLUEPRINT §10's.
+// Kind is the five semantics of BLUEPRINT §3. The value names are §10's
+// verbatim (COMMAND, not KIND_COMMAND) because protojson emits enum *value
+// names* and §10 mandates protojson debug output — the prefix would be a
+// wire-visible difference. buf's ENUM_VALUE_PREFIX is excepted in buf.yaml.
 type Kind int32
 
 const (
 	Kind_KIND_UNSPECIFIED Kind = 0
-	Kind_KIND_COMMAND     Kind = 1
-	Kind_KIND_EVENT       Kind = 2
-	Kind_KIND_QUERY       Kind = 3
-	Kind_KIND_TASK        Kind = 4
-	Kind_KIND_STREAM      Kind = 5
+	Kind_COMMAND          Kind = 1
+	Kind_EVENT            Kind = 2
+	Kind_QUERY            Kind = 3
+	Kind_TASK             Kind = 4
+	Kind_STREAM           Kind = 5
 )
 
 // Enum value maps for Kind.
 var (
 	Kind_name = map[int32]string{
 		0: "KIND_UNSPECIFIED",
-		1: "KIND_COMMAND",
-		2: "KIND_EVENT",
-		3: "KIND_QUERY",
-		4: "KIND_TASK",
-		5: "KIND_STREAM",
+		1: "COMMAND",
+		2: "EVENT",
+		3: "QUERY",
+		4: "TASK",
+		5: "STREAM",
 	}
 	Kind_value = map[string]int32{
 		"KIND_UNSPECIFIED": 0,
-		"KIND_COMMAND":     1,
-		"KIND_EVENT":       2,
-		"KIND_QUERY":       3,
-		"KIND_TASK":        4,
-		"KIND_STREAM":      5,
+		"COMMAND":          1,
+		"EVENT":            2,
+		"QUERY":            3,
+		"TASK":             4,
+		"STREAM":           5,
 	}
 )
 
@@ -77,21 +80,26 @@ func (x Kind) Number() protoreflect.EnumNumber {
 	return protoreflect.EnumNumber(x)
 }
 
+// Deprecated: Use Kind.Descriptor instead.
+func (Kind) EnumDescriptor() ([]byte, []int) {
+	return file_fabric_v0_envelope_proto_rawDescGZIP(), []int{0}
+}
+
 type Envelope struct {
-	state                 protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_Id         string                 `protobuf:"bytes,1,opt,name=id"`
-	xxx_hidden_Kind       Kind                   `protobuf:"varint,2,opt,name=kind,enum=fabric.v0.Kind"`
-	xxx_hidden_Capability string                 `protobuf:"bytes,3,opt,name=capability"`
-	xxx_hidden_Scope      string                 `protobuf:"bytes,4,opt,name=scope"`
-	xxx_hidden_SchemaFp   []byte                 `protobuf:"bytes,5,opt,name=schema_fp,json=schemaFp"`
-	xxx_hidden_TypeName   string                 `protobuf:"bytes,6,opt,name=type_name,json=typeName"`
-	xxx_hidden_Trace      map[string]string      `protobuf:"bytes,7,rep,name=trace" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	xxx_hidden_Payload    []byte                 `protobuf:"bytes,8,opt,name=payload"`
-	xxx_hidden_PayloadRef string                 `protobuf:"bytes,9,opt,name=payload_ref,json=payloadRef"`
-	xxx_hidden_Caller     string                 `protobuf:"bytes,10,opt,name=caller"`
-	xxx_hidden_SentAt     *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=sent_at,json=sentAt"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id" json:"id,omitempty"` // ULID
+	Kind          Kind                   `protobuf:"varint,2,opt,name=kind,enum=fabric.v0.Kind" json:"kind,omitempty"`
+	Capability    string                 `protobuf:"bytes,3,opt,name=capability" json:"capability,omitempty"` // or topic / stream / cell name
+	Scope         string                 `protobuf:"bytes,4,opt,name=scope" json:"scope,omitempty"`
+	SchemaFp      []byte                 `protobuf:"bytes,5,opt,name=schema_fp,json=schemaFp" json:"schema_fp,omitempty"`                                                     // blake3-256(FileDescriptorProto, deterministic)
+	TypeName      string                 `protobuf:"bytes,6,opt,name=type_name,json=typeName" json:"type_name,omitempty"`                                                     // proto full name, for debugging / protojson
+	Trace         map[string]string      `protobuf:"bytes,7,rep,name=trace" json:"trace,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // OTel MapCarrier — no adapter needed
+	Payload       []byte                 `protobuf:"bytes,8,opt,name=payload" json:"payload,omitempty"`                                                                       // <= 64 KiB inline
+	PayloadRef    string                 `protobuf:"bytes,9,opt,name=payload_ref,json=payloadRef" json:"payload_ref,omitempty"`                                               // cowrie multihash when spilled
+	Caller        string                 `protobuf:"bytes,10,opt,name=caller" json:"caller,omitempty"`                                                                        // worker_id or "user:<name>"
+	SentAt        *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=sent_at,json=sentAt" json:"sent_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Envelope) Reset() {
@@ -119,191 +127,101 @@ func (x *Envelope) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Envelope.ProtoReflect.Descriptor instead.
+func (*Envelope) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_envelope_proto_rawDescGZIP(), []int{0}
+}
+
 func (x *Envelope) GetId() string {
 	if x != nil {
-		return x.xxx_hidden_Id
+		return x.Id
 	}
 	return ""
 }
 
 func (x *Envelope) GetKind() Kind {
 	if x != nil {
-		return x.xxx_hidden_Kind
+		return x.Kind
 	}
 	return Kind_KIND_UNSPECIFIED
 }
 
 func (x *Envelope) GetCapability() string {
 	if x != nil {
-		return x.xxx_hidden_Capability
+		return x.Capability
 	}
 	return ""
 }
 
 func (x *Envelope) GetScope() string {
 	if x != nil {
-		return x.xxx_hidden_Scope
+		return x.Scope
 	}
 	return ""
 }
 
 func (x *Envelope) GetSchemaFp() []byte {
 	if x != nil {
-		return x.xxx_hidden_SchemaFp
+		return x.SchemaFp
 	}
 	return nil
 }
 
 func (x *Envelope) GetTypeName() string {
 	if x != nil {
-		return x.xxx_hidden_TypeName
+		return x.TypeName
 	}
 	return ""
 }
 
 func (x *Envelope) GetTrace() map[string]string {
 	if x != nil {
-		return x.xxx_hidden_Trace
+		return x.Trace
 	}
 	return nil
 }
 
 func (x *Envelope) GetPayload() []byte {
 	if x != nil {
-		return x.xxx_hidden_Payload
+		return x.Payload
 	}
 	return nil
 }
 
 func (x *Envelope) GetPayloadRef() string {
 	if x != nil {
-		return x.xxx_hidden_PayloadRef
+		return x.PayloadRef
 	}
 	return ""
 }
 
 func (x *Envelope) GetCaller() string {
 	if x != nil {
-		return x.xxx_hidden_Caller
+		return x.Caller
 	}
 	return ""
 }
 
 func (x *Envelope) GetSentAt() *timestamppb.Timestamp {
 	if x != nil {
-		return x.xxx_hidden_SentAt
+		return x.SentAt
 	}
 	return nil
 }
 
-func (x *Envelope) SetId(v string) {
-	x.xxx_hidden_Id = v
-}
-
-func (x *Envelope) SetKind(v Kind) {
-	x.xxx_hidden_Kind = v
-}
-
-func (x *Envelope) SetCapability(v string) {
-	x.xxx_hidden_Capability = v
-}
-
-func (x *Envelope) SetScope(v string) {
-	x.xxx_hidden_Scope = v
-}
-
-func (x *Envelope) SetSchemaFp(v []byte) {
-	if v == nil {
-		v = []byte{}
-	}
-	x.xxx_hidden_SchemaFp = v
-}
-
-func (x *Envelope) SetTypeName(v string) {
-	x.xxx_hidden_TypeName = v
-}
-
-func (x *Envelope) SetTrace(v map[string]string) {
-	x.xxx_hidden_Trace = v
-}
-
-func (x *Envelope) SetPayload(v []byte) {
-	if v == nil {
-		v = []byte{}
-	}
-	x.xxx_hidden_Payload = v
-}
-
-func (x *Envelope) SetPayloadRef(v string) {
-	x.xxx_hidden_PayloadRef = v
-}
-
-func (x *Envelope) SetCaller(v string) {
-	x.xxx_hidden_Caller = v
-}
-
-func (x *Envelope) SetSentAt(v *timestamppb.Timestamp) {
-	x.xxx_hidden_SentAt = v
-}
-
-func (x *Envelope) HasSentAt() bool {
-	if x == nil {
-		return false
-	}
-	return x.xxx_hidden_SentAt != nil
-}
-
-func (x *Envelope) ClearSentAt() {
-	x.xxx_hidden_SentAt = nil
-}
-
-type Envelope_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	Id         string
-	Kind       Kind
-	Capability string
-	Scope      string
-	SchemaFp   []byte
-	TypeName   string
-	Trace      map[string]string
-	Payload    []byte
-	PayloadRef string
-	Caller     string
-	SentAt     *timestamppb.Timestamp
-}
-
-func (b0 Envelope_builder) Build() *Envelope {
-	m0 := &Envelope{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_Id = b.Id
-	x.xxx_hidden_Kind = b.Kind
-	x.xxx_hidden_Capability = b.Capability
-	x.xxx_hidden_Scope = b.Scope
-	x.xxx_hidden_SchemaFp = b.SchemaFp
-	x.xxx_hidden_TypeName = b.TypeName
-	x.xxx_hidden_Trace = b.Trace
-	x.xxx_hidden_Payload = b.Payload
-	x.xxx_hidden_PayloadRef = b.PayloadRef
-	x.xxx_hidden_Caller = b.Caller
-	x.xxx_hidden_SentAt = b.SentAt
-	return m0
-}
-
 // Error is the one error vocabulary (BLUEPRINT §4.2), on the wire and in Go.
 type Error struct {
-	state                   protoimpl.MessageState `protogen:"opaque.v1"`
-	xxx_hidden_Code         string                 `protobuf:"bytes,1,opt,name=code"`
-	xxx_hidden_Message      string                 `protobuf:"bytes,2,opt,name=message"`
-	xxx_hidden_Hint         string                 `protobuf:"bytes,3,opt,name=hint"`
-	xxx_hidden_Field        string                 `protobuf:"bytes,4,opt,name=field"`
-	xxx_hidden_RequestId    string                 `protobuf:"bytes,5,opt,name=request_id,json=requestId"`
-	xxx_hidden_Retryable    bool                   `protobuf:"varint,6,opt,name=retryable"`
-	xxx_hidden_RetryAfterMs uint32                 `protobuf:"varint,7,opt,name=retry_after_ms,json=retryAfterMs"`
-	xxx_hidden_Docs         string                 `protobuf:"bytes,8,opt,name=docs"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Code          string                 `protobuf:"bytes,1,opt,name=code" json:"code,omitempty"`
+	Message       string                 `protobuf:"bytes,2,opt,name=message" json:"message,omitempty"`
+	Hint          string                 `protobuf:"bytes,3,opt,name=hint" json:"hint,omitempty"`
+	Field         string                 `protobuf:"bytes,4,opt,name=field" json:"field,omitempty"`
+	RequestId     string                 `protobuf:"bytes,5,opt,name=request_id,json=requestId" json:"request_id,omitempty"`
+	Retryable     bool                   `protobuf:"varint,6,opt,name=retryable" json:"retryable,omitempty"`
+	RetryAfterMs  uint32                 `protobuf:"varint,7,opt,name=retry_after_ms,json=retryAfterMs" json:"retry_after_ms,omitempty"`
+	Docs          string                 `protobuf:"bytes,8,opt,name=docs" json:"docs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Error) Reset() {
@@ -331,127 +249,72 @@ func (x *Error) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
+// Deprecated: Use Error.ProtoReflect.Descriptor instead.
+func (*Error) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_envelope_proto_rawDescGZIP(), []int{1}
+}
+
 func (x *Error) GetCode() string {
 	if x != nil {
-		return x.xxx_hidden_Code
+		return x.Code
 	}
 	return ""
 }
 
 func (x *Error) GetMessage() string {
 	if x != nil {
-		return x.xxx_hidden_Message
+		return x.Message
 	}
 	return ""
 }
 
 func (x *Error) GetHint() string {
 	if x != nil {
-		return x.xxx_hidden_Hint
+		return x.Hint
 	}
 	return ""
 }
 
 func (x *Error) GetField() string {
 	if x != nil {
-		return x.xxx_hidden_Field
+		return x.Field
 	}
 	return ""
 }
 
 func (x *Error) GetRequestId() string {
 	if x != nil {
-		return x.xxx_hidden_RequestId
+		return x.RequestId
 	}
 	return ""
 }
 
 func (x *Error) GetRetryable() bool {
 	if x != nil {
-		return x.xxx_hidden_Retryable
+		return x.Retryable
 	}
 	return false
 }
 
 func (x *Error) GetRetryAfterMs() uint32 {
 	if x != nil {
-		return x.xxx_hidden_RetryAfterMs
+		return x.RetryAfterMs
 	}
 	return 0
 }
 
 func (x *Error) GetDocs() string {
 	if x != nil {
-		return x.xxx_hidden_Docs
+		return x.Docs
 	}
 	return ""
-}
-
-func (x *Error) SetCode(v string) {
-	x.xxx_hidden_Code = v
-}
-
-func (x *Error) SetMessage(v string) {
-	x.xxx_hidden_Message = v
-}
-
-func (x *Error) SetHint(v string) {
-	x.xxx_hidden_Hint = v
-}
-
-func (x *Error) SetField(v string) {
-	x.xxx_hidden_Field = v
-}
-
-func (x *Error) SetRequestId(v string) {
-	x.xxx_hidden_RequestId = v
-}
-
-func (x *Error) SetRetryable(v bool) {
-	x.xxx_hidden_Retryable = v
-}
-
-func (x *Error) SetRetryAfterMs(v uint32) {
-	x.xxx_hidden_RetryAfterMs = v
-}
-
-func (x *Error) SetDocs(v string) {
-	x.xxx_hidden_Docs = v
-}
-
-type Error_builder struct {
-	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
-
-	Code         string
-	Message      string
-	Hint         string
-	Field        string
-	RequestId    string
-	Retryable    bool
-	RetryAfterMs uint32
-	Docs         string
-}
-
-func (b0 Error_builder) Build() *Error {
-	m0 := &Error{}
-	b, x := &b0, m0
-	_, _ = b, x
-	x.xxx_hidden_Code = b.Code
-	x.xxx_hidden_Message = b.Message
-	x.xxx_hidden_Hint = b.Hint
-	x.xxx_hidden_Field = b.Field
-	x.xxx_hidden_RequestId = b.RequestId
-	x.xxx_hidden_Retryable = b.Retryable
-	x.xxx_hidden_RetryAfterMs = b.RetryAfterMs
-	x.xxx_hidden_Docs = b.Docs
-	return m0
 }
 
 var File_fabric_v0_envelope_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_envelope_proto_rawDesc = "" +
 	"\n" +
-	"\x18fabric/v0/envelope.proto\x12\tfabric.v0\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa7\x03\n" +
+	"\x18fabric/v0/envelope.proto\x12\tfabric.v0\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa7\x03\n" +
 	"\bEnvelope\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12#\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x0f.fabric.v0.KindR\x04kind\x12\x1e\n" +
@@ -481,16 +344,27 @@ const file_fabric_v0_envelope_proto_rawDesc = "" +
 	"request_id\x18\x05 \x01(\tR\trequestId\x12\x1c\n" +
 	"\tretryable\x18\x06 \x01(\bR\tretryable\x12$\n" +
 	"\x0eretry_after_ms\x18\a \x01(\rR\fretryAfterMs\x12\x12\n" +
-	"\x04docs\x18\b \x01(\tR\x04docs*n\n" +
+	"\x04docs\x18\b \x01(\tR\x04docs*U\n" +
 	"\x04Kind\x12\x14\n" +
-	"\x10KIND_UNSPECIFIED\x10\x00\x12\x10\n" +
-	"\fKIND_COMMAND\x10\x01\x12\x0e\n" +
+	"\x10KIND_UNSPECIFIED\x10\x00\x12\v\n" +
+	"\aCOMMAND\x10\x01\x12\t\n" +
+	"\x05EVENT\x10\x02\x12\t\n" +
+	"\x05QUERY\x10\x03\x12\b\n" +
+	"\x04TASK\x10\x04\x12\n" +
 	"\n" +
-	"KIND_EVENT\x10\x02\x12\x0e\n" +
-	"\n" +
-	"KIND_QUERY\x10\x03\x12\r\n" +
-	"\tKIND_TASK\x10\x04\x12\x0f\n" +
-	"\vKIND_STREAM\x10\x05B=Z6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\x02\b\x02b\beditionsp\xe9\a"
+	"\x06STREAM\x10\x05BBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+
+var (
+	file_fabric_v0_envelope_proto_rawDescOnce sync.Once
+	file_fabric_v0_envelope_proto_rawDescData []byte
+)
+
+func file_fabric_v0_envelope_proto_rawDescGZIP() []byte {
+	file_fabric_v0_envelope_proto_rawDescOnce.Do(func() {
+		file_fabric_v0_envelope_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_fabric_v0_envelope_proto_rawDesc), len(file_fabric_v0_envelope_proto_rawDesc)))
+	})
+	return file_fabric_v0_envelope_proto_rawDescData
+}
 
 var file_fabric_v0_envelope_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_fabric_v0_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 3)

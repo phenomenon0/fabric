@@ -1,6 +1,7 @@
 package fabric
 
 import (
+	"math"
 	"time"
 
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
@@ -21,7 +22,14 @@ type Error struct {
 	Docs       string
 }
 
+// Error is nil-receiver safe. ErrorFromProto returns a typed nil for a nil
+// input, and the obvious caller shape — `return ErrorFromProto(c.GetError())`
+// from a function returning `error` — puts that typed nil behind a non-nil
+// interface. A success path must not panic there.
 func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
 	if e.Message == "" {
 		return e.Code
 	}
@@ -32,6 +40,9 @@ func (e *Error) Error() string {
 // LEASE_LOST however it was worded, wherever it was raised, and whatever
 // Hint/RequestID a particular occurrence carried.
 func (e *Error) Is(target error) bool {
+	if e == nil {
+		return false
+	}
 	t, ok := target.(*Error)
 	return ok && t.Code == e.Code
 }
@@ -53,24 +64,37 @@ var (
 )
 
 // Proto converts to the wire form. RetryAfter is truncated to milliseconds,
-// which is the wire's resolution (§10 Error.retry_after_ms).
+// which is the wire's resolution (§10 Error.retry_after_ms), and clamped:
+// §8.5 computes BUDGET_EXCEEDED's RetryAfter as time until the window reset,
+// which is negative whenever the window already rolled over, and an unclamped
+// uint32 conversion turns "retry now" into ~49.7 days of backoff.
 func (e *Error) Proto() *fabricv0.Error {
 	if e == nil {
 		return nil
 	}
-	return fabricv0.Error_builder{
+	ms := e.RetryAfter.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	if ms > math.MaxUint32 {
+		ms = math.MaxUint32
+	}
+	return &fabricv0.Error{
 		Code:         e.Code,
 		Message:      e.Message,
 		Hint:         e.Hint,
 		Field:        e.Field,
 		RequestId:    e.RequestID,
 		Retryable:    e.Retryable,
-		RetryAfterMs: uint32(e.RetryAfter / time.Millisecond),
+		RetryAfterMs: uint32(ms),
 		Docs:         e.Docs,
-	}.Build()
+	}
 }
 
-// ErrorFromProto is the inverse of Proto.
+// ErrorFromProto is the inverse of Proto. It returns *Error, not error, so
+// that Proto/ErrorFromProto stay inverses; callers assigning the result to an
+// `error` must check `p != nil` themselves, and the methods above are
+// nil-receiver safe so that a slip is a no-op rather than a panic.
 func ErrorFromProto(p *fabricv0.Error) *Error {
 	if p == nil {
 		return nil
