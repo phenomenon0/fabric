@@ -86,6 +86,11 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 	}
 }
 
+// errSuperseded ends a placement pass in which a worker refused this
+// coordinator as stale. It is not a §4.2 code because it never leaves the
+// process: it is the pass telling cycle() to stop, not an answer to a caller.
+var errSuperseded = errors.New("fabric/sched: a worker refused this coordinator as superseded")
+
 type candidate struct {
 	w     *store.Worker
 	cp    *fabricv0.Capability
@@ -182,10 +187,27 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			// The refusal carries a code (§10's AssignAck.error), so this is
 			// the branch that says whether the worker's ledger was full, this
 			// coordinator has been superseded, or the two disagree about the
-			// capability. Logged rather than branched on: every code means the
+			// capability. A full ledger and a fingerprint mismatch mean the
 			// same thing here — try the next candidate.
 			c.log.Info("fabric/sched: assign refused", "task", t.ID, "worker", cd.w.ID,
 				"code", ack.GetError().GetCode(), "reason", ack.GetReason())
+			// The code, not the package sentinel: the root package imports
+			// sched, so §4.2's vocabulary reaches here as a string, the same
+			// way wireError writes it.
+			if ack.GetError().GetCode() == "STALE_COORDINATOR" {
+				// STALE_COORDINATOR does not. It is a worker asserting, from
+				// the coord_epoch it read out of FABRIC_CELLS, that this
+				// instance has been superseded (Invariant XV) — the strongest
+				// signal placement can receive, and every other candidate will
+				// refuse identically. Walking them costs the rest of the 2.5 s
+				// budget to learn nothing.
+				//
+				// ponytail: the pass stops and cycle() logs it; nothing here
+				// ends the process. Only the leadership lease can say whether
+				// this coordinator is really deposed, and its renew loop
+				// (§13.1) asks the KV that question on its own tick.
+				return false, errSuperseded
+			}
 			continue
 		}
 

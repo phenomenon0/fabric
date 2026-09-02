@@ -58,6 +58,30 @@ var adapters = map[string]func() adapter{
 	},
 }
 
+// pick resolves the -adapters list. A name that is not in the registry is
+// fatal, and so is a list that resolves to nothing: a worker with no
+// capabilities comes up, heartbeats, and is never placed on, so the operator
+// who fat-fingered the flag sees a healthy process serving nothing rather than
+// an error. §6's advert is the contract, and an empty one is not a worker.
+func pick(names string) ([]adapter, error) {
+	var out []adapter
+	for _, name := range strings.Split(names, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		newAdapter, ok := adapters[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown adapter %q", name)
+		}
+		out = append(out, newAdapter())
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no adapters in %q; this worker would advertise nothing and never be placed on", names)
+	}
+	return out, nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fabric-worker:", err)
@@ -107,16 +131,11 @@ func run() error {
 		Now:      time.Now,
 		Log:      log,
 	})
-	for _, name := range strings.Split(*names, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		newAdapter, ok := adapters[name]
-		if !ok {
-			return fmt.Errorf("unknown adapter %q", name)
-		}
-		a := newAdapter()
+	chosen, err := pick(*names)
+	if err != nil {
+		return err
+	}
+	for _, a := range chosen {
 		if err := w.Register(a.cap, a.h); err != nil {
 			return err
 		}

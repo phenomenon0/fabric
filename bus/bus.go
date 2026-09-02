@@ -75,6 +75,15 @@ func SubjProgress(cell string) string       { return "fabric." + cell + ".task.p
 // nothing about it is per worker id, and nothing about it is durable.
 func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd." + capability }
 
+// WorkerTTL is §9.2's FABRIC_WORKERS TTL and §6's "a worker that stops
+// heartbeating disappears from placement in <=15 s". It lives here, beside the
+// key helpers, because three places need it and they must not disagree: the
+// bucket's MaxAge (bus/nats), the ttl a worker Announces with, and the
+// last_heartbeat_at window placement filters on (sched.WorkerDeadAfter). It was
+// written out as a literal in the worker and named twice elsewhere, which is
+// two ways for "dead" to mean two different things.
+const WorkerTTL = 15 * time.Second
+
 // KeyWorkers is the FABRIC_WORKERS KV prefix: workers Announce their advert
 // under it with a TTL and the coordinator Watches it (§9.2).
 func KeyWorkers(cell string) string        { return "fabric." + cell + ".worker." }

@@ -13,6 +13,8 @@ import (
 	"github.com/phenomenon0/fabric/bus/inproc"
 	"github.com/phenomenon0/fabric/cell"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/sched"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 // TestExpiredHolderStopsServing is the two-holder case §9.2 makes possible by
@@ -276,5 +278,158 @@ func TestDeposedCellReportsItself(t *testing.T) {
 	}
 	if !errors.Is(a.Err(), fabric.ErrLeaseLost) {
 		t.Fatalf("Err = %v, want ErrLeaseLost so the host knows it was deposed rather than shut down", a.Err())
+	}
+}
+
+// TestOnlyALostLeaseEndsAHolder is §16's timing margin as a predicate.
+// RenewEvery is a third of LeaseTTL precisely so two round trips can fail while
+// the lease is still held; a holder that tears down on the first failed renewal
+// makes that margin unreachable, and one that tears down on none of them is the
+// split brain the epoch exists to prevent. Both renewLoop here and fabricd's
+// leadership loop ask this one question.
+func TestOnlyALostLeaseEndsAHolder(t *testing.T) {
+	held := t0.Add(20 * time.Second)  // still ours
+	stale := t0.Add(-1 * time.Second) // ran out while we were failing to renew
+
+	for _, c := range []struct {
+		name  string
+		err   error
+		until time.Time
+		want  bool
+	}{
+		{"a bus hiccup inside the lease", errors.New("nats: timeout"), held, false},
+		{"a bus hiccup past the lease", errors.New("nats: timeout"), stale, true},
+		{"a takeover, lease not yet expired", fabric.ErrLeaseLost, held, true},
+		{"a wrapped takeover", &fabric.Error{Code: "LEASE_LOST"}, held, true},
+	} {
+		if got := cell.Fatal(c.err, c.until, t0); got != c.want {
+			t.Errorf("%s: Fatal = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// unreadableKV is lossyKV plus the failure that arrives with it: the reconnect
+// that dropped the Update's ack is the same reconnect that fails the read-back
+// Renew does to decide whether the conflict was a takeover.
+type unreadableKV struct {
+	*lossyKV
+	blind atomic.Bool
+}
+
+func (k *unreadableKV) Get(ctx context.Context, key string) (bus.Entry, error) {
+	if k.blind.Load() {
+		return bus.Entry{}, errors.New("nats: no responders available for request")
+	}
+	return k.lossyKV.Get(ctx, key)
+}
+
+// TestRenewKeepsTheLeaseWhenTheReadBackFails: "I could not read the key" is not
+// "somebody took the key". Answering LEASE_LOST from the failed Get would spend
+// the whole of §16's margin on the first bad round trip — fabricd exits on that
+// code — and it would do it in exactly the case the read-back was added for,
+// because a bus that just dropped an ack is the one most likely to fail the
+// next request too. The lease must survive it and still heal afterwards.
+func TestRenewKeepsTheLeaseWhenTheReadBackFails(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	kv := &unreadableKV{lossyKV: &lossyKV{KV: b}}
+	key := bus.KeyCell("home", "fleet")
+
+	l, err := cell.Claim(t.Context(), kv, key, "A", cell.LeaseTTL, clk.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv.mu.Lock()
+	kv.drop = 1
+	kv.mu.Unlock()
+	kv.blind.Store(true)
+
+	clk.Advance(cell.RenewEvery)
+	err = l.Renew(t.Context())
+	if err == nil {
+		t.Fatal("renew through a failed read-back reported success")
+	}
+	if errors.Is(err, fabric.ErrLeaseLost) {
+		t.Fatalf("renew = %v; an unreadable key is not a takeover", err)
+	}
+	if cell.Fatal(err, l.Until(), clk.Now()) {
+		t.Fatalf("Fatal(%v) with %v left on the lease; the margin is what makes two failed round trips survivable",
+			err, l.Until().Sub(clk.Now()))
+	}
+
+	// The bus comes back: the stale revision heals and the holder is still on
+	// its own epoch, having never given the key up.
+	kv.blind.Store(false)
+	if err := l.Renew(t.Context()); err != nil {
+		t.Fatalf("renew after the bus came back = %v, want nil", err)
+	}
+	if l.Epoch() != 1 {
+		t.Fatalf("epoch moved to %d; nobody took this lease", l.Epoch())
+	}
+}
+
+// sickKV fails writes outright — a timeout, not a conflict — for a while.
+type sickKV struct {
+	bus.KV
+	fail atomic.Int32
+}
+
+func (k *sickKV) Update(ctx context.Context, key string, val []byte, rev uint64) (uint64, error) {
+	if k.fail.Add(-1) >= 0 {
+		return 0, errors.New("nats: timeout")
+	}
+	k.fail.Store(0)
+	return k.KV.Update(ctx, key, val, rev)
+}
+
+// TestRenewLoopRidesOutABusHiccup is the same margin one level up: the loop, not
+// the predicate. A cell that tore itself down on a failed renewal would cancel
+// every in-flight handler and drop the mailbox over a hiccup it still holds the
+// lease through — the outage §16 chose 10 s against 30 s to avoid.
+func TestRenewLoopRidesOutABusHiccup(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	kv := &sickKV{KV: b}
+	kv.fail.Store(3)
+	c, err := cell.Spawn(t.Context(), cell.Config{
+		Bus: b, KV: kv, Cell: "home", Name: "fleet", Owner: "A",
+		Interval: time.Millisecond, Now: clk.Now, Log: quiet(),
+	}, func(context.Context, *fabricv0.Envelope) ([]byte, error) { return []byte("ok"), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	deadline := time.After(5 * time.Second)
+	for kv.fail.Load() > 0 {
+		select {
+		case <-c.Done():
+			t.Fatalf("the cell gave up on a hiccup: %v", c.Err())
+		case <-deadline:
+			t.Fatal("the renew loop never got through its failures")
+		default:
+		}
+	}
+	if _, err := cell.NewClient(b, "home", "user:test").
+		Ask(t.Context(), "fleet", &fabricv0.Progress{}, time.Second); err != nil {
+		t.Fatalf("ask after the hiccup = %v; the cell stopped serving over a failure it still held the lease through", err)
+	}
+}
+
+// TestCellAndTaskLeasesAgree keeps §16's four numbers in step. cell states them
+// itself rather than aliasing sched/worker — aliasing made every Cell host link
+// sched -> store -> modernc.org/sqlite — so this is the assert that would
+// otherwise be the alias: a cell lease and a task lease answer the same
+// question, and a fleet controller whose lease outlives a task lease (or renews
+// slower) is a holder judged live by one half of the system and dead by the
+// other. The import cost lands in the test binary, where nothing ships it.
+func TestCellAndTaskLeasesAgree(t *testing.T) {
+	if cell.LeaseTTL != sched.LeaseTTL {
+		t.Errorf("cell.LeaseTTL = %v, sched.LeaseTTL = %v", cell.LeaseTTL, sched.LeaseTTL)
+	}
+	if cell.RenewEvery != worker.RenewEvery {
+		t.Errorf("cell.RenewEvery = %v, worker.RenewEvery = %v", cell.RenewEvery, worker.RenewEvery)
+	}
+	if cell.RenewEvery*3 != cell.LeaseTTL {
+		t.Errorf("renewing every %v against a %v lease: §16 renews at a third of the TTL so two round trips can fail",
+			cell.RenewEvery, cell.LeaseTTL)
 	}
 }

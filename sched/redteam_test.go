@@ -750,3 +750,45 @@ func TestOneRenewCoversEveryLeaseInOneTransaction(t *testing.T) {
 		}
 	}
 }
+
+// TestAFailedRenewIsNotAcknowledged is the coordinator lying by silence rather
+// than by omission. RenewAck carries only `lost`, so an empty ack means "all
+// your leases are good for another TTL" — there is no shape in it for "I could
+// not write anything". A coordinator whose ledger write failed and that replied
+// anyway would push every worker's local deadline forward on the strength of a
+// transaction that never happened, and the worker would keep running past a
+// lease_until the reaper is measuring against the row it could not update: two
+// workers on one task, which is Invariant I. Saying nothing lands in the
+// worker's transport-failure branch, which is written for exactly this — hold
+// what you have, abort at the grant you were given.
+func TestAFailedRenewIsNotAcknowledged(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, true, true)
+	a.heartbeat()
+	f.submit("stuck", true, 3)
+	f.cycle()
+	a.waitRan("stuck")
+
+	// The ledger is gone: every renew transaction from here on fails.
+	if err := f.st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// Inside the lease. Nothing is aborted — the coordinator may still believe
+	// this worker holds the row — but nothing is extended either.
+	f.clk.Advance(worker.RenewEvery) // t0+10
+	a.w.RenewAll(f.ctx, f.clk.Now())
+	if err := a.taskCtx("stuck").Err(); err != nil {
+		t.Fatalf("handler cancelled while its granted lease was still valid: %v", err)
+	}
+
+	// Past the lease_until the Assign granted (t0+30) and short of where a
+	// bogus ack at t0+10 would have moved it (t0+40). The handler has to stop:
+	// the reaper has already requeued this task.
+	f.clk.Advance(25 * time.Second) // t0+35
+	a.w.RenewAll(f.ctx, f.clk.Now())
+	if err := a.taskCtx("stuck").Err(); err == nil {
+		t.Error("the handler is still running past its granted lease_until: an unwritten renew " +
+			"was acknowledged as a renewal, and the reaper has placed this task on another worker")
+	}
+}

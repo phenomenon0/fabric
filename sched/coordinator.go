@@ -28,9 +28,11 @@ import (
 // worker renews at a third of the lease so two renewals can be lost before the
 // reaper acts.
 const (
-	LeaseTTL        = 30 * time.Second
-	CycleEvery      = 5 * time.Second
-	WorkerDeadAfter = 15 * time.Second
+	LeaseTTL   = 30 * time.Second
+	CycleEvery = 5 * time.Second
+	// WorkerDeadAfter is the advert TTL judged on last_heartbeat_at rather than
+	// on the bucket, which is why it is the same constant and not a second 15 s.
+	WorkerDeadAfter = bus.WorkerTTL
 	assignTimeout   = 2 * time.Second
 
 	// placeBudget bounds one placement pass in wall-clock time. The whole
@@ -394,15 +396,21 @@ func (c *Coordinator) onStart(data []byte) error {
 // worker holds, one BEGIN IMMEDIATE, one RenewAck naming the leases whose
 // fenced UPDATE hit 0 rows.
 //
-// A store failure is answered with an empty ack and logged, not turned into a
-// list of lost leases: the worker must not abort live handlers because the
-// coordinator's disk hiccuped. The leases then simply stop being extended, and
-// the reaper — which reads the table, not this message — is the backstop.
+// A failure answers nothing at all, which is the one thing RenewAck cannot say.
+// Its only field is `lost`, so an empty ack means "every lease you named was
+// extended" — and the worker acts on it, pushing each attempt's local deadline
+// forward by a full TTL. store.Renew runs the whole batch in one BEGIN
+// IMMEDIATE and returns on the first error, so on that path not one row's
+// lease_until moved: the reaper expires the leases and re-places the tasks
+// while the worker's own expiry guard, the last one no fenced UPDATE can undo
+// (Invariant XII), has been switched off by this reply. Silence lands in the
+// worker's transport-failure branch instead, which is the semantics it already
+// documents: nothing is aborted and nothing is extended, so the granted
+// lease_until still expires on schedule. The reaper is the backstop either way.
 func (c *Coordinator) onRenew(m bus.Msg) {
 	var msg fabricv0.Renew
 	if err := proto.Unmarshal(m.Data, &msg); err != nil {
 		c.log.Error("fabric/sched: renew decode", "err", err)
-		c.replyAck(m, nil)
 		return
 	}
 	var lost []string
@@ -418,7 +426,7 @@ func (c *Coordinator) onRenew(m bus.Msg) {
 	})
 	if err != nil {
 		c.log.Error("fabric/sched: renew", "worker", msg.GetWorkerId(), "err", err)
-		lost = nil
+		return
 	}
 	c.replyAck(m, lost)
 }

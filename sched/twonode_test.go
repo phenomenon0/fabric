@@ -574,11 +574,23 @@ func TestPlacementCannotStarveWorkerCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Beating CallTimeout is not the bar: a renewal that comes back at 4.9 s has
+	// starved the worker just as surely and left nothing for the second round
+	// trip §16's margin is made of. placeBudget is half of CallTimeout for that
+	// reason, so a renewal that waited three quarters of it means the ceiling
+	// has drifted — the test would still pass, and the fabric would be one slow
+	// queue away from reaping leases on healthy work.
+	const starved = worker.CallTimeout * 3 / 4
 	for i := range 3 {
 		start := time.Now()
 		if _, err := n1.b.Request(f.ctx, bus.SubjRenew("home"), msg, worker.CallTimeout); err != nil {
 			t.Fatalf("renew %d took longer than the worker's CallTimeout (%v): %v; the cycle "+
 				"goroutine is stuck in placement", i, time.Since(start), err)
+		}
+		if d := time.Since(start); d > starved {
+			t.Fatalf("renew %d waited %v behind placement, more than %v of the worker's %v "+
+				"call timeout; the budget that keeps the cycle goroutine available has drifted",
+				i, d, starved, worker.CallTimeout)
 		}
 	}
 }

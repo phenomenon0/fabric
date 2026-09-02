@@ -552,26 +552,30 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 	if f.st == nil {
 		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
 	}
-	t, err := f.st.Get(string(id))
+	// Who to tell comes out of the cancelling transaction, not out of a read
+	// taken before it: placement runs on its own goroutine, so a task that this
+	// caller saw eligible can be leased between the two, and a Cancel decided
+	// from the earlier read tells nobody — or tells the worker an epoch one
+	// below the one it was granted, which worker.abort ignores. Either way the
+	// handler runs to completion against an operator who was told the task was
+	// cancelled (§5.1: best-effort at the worker, authoritative in the store).
+	owner, epoch, err := f.st.Cancel(f.cfg.Now(), string(id), reason)
 	if err != nil {
 		return f.translate(err)
 	}
-	if err := f.st.Cancel(f.cfg.Now(), string(id), reason); err != nil {
-		return f.translate(err)
-	}
-	if t.LeaseOwner != "" {
+	if owner != "" {
 		// coord_epoch is not optional on a coordinator-originated message
 		// (Invariant XV): the worker refuses a lower one, so an unstamped
 		// cancel from a fabric whose coordinator has a non-zero epoch would be
 		// dropped as stale and the handler would run on.
 		b, err := proto.Marshal(&fabricv0.Cancel{
-			TaskId: string(id), Epoch: t.LeaseEpoch, Reason: reason,
+			TaskId: string(id), Epoch: epoch, Reason: reason,
 			CoordEpoch: f.coord.Epoch(),
 		})
 		if err != nil {
 			return err
 		}
-		return f.bus.Publish(ctx, bus.SubjCancel(f.cfg.Cell, t.LeaseOwner), b)
+		return f.bus.Publish(ctx, bus.SubjCancel(f.cfg.Cell, owner), b)
 	}
 	return nil
 }

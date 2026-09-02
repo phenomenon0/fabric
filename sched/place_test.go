@@ -455,7 +455,7 @@ func TestTheLeaseRunsFromTheGrantNotTheTopOfTheCycle(t *testing.T) {
 	f := newFx(t)
 	a := f.addWorker("A", oneCPU, nil, true, true)
 	// A better-scoring candidate (residency, §8) that spends 3 s refusing.
-	f.refuses("SLOW", map[string]string{"loaded": "true"}, 3*time.Second)
+	f.refuses("SLOW", map[string]string{"loaded": "true"}, 3*time.Second, "ADMISSION_REJECTED")
 
 	start := f.clk.Now()
 	id := f.submit("job", true, 3)
@@ -475,9 +475,9 @@ func TestTheLeaseRunsFromTheGrantNotTheTopOfTheCycle(t *testing.T) {
 }
 
 // refuses registers a worker that is a valid candidate in the store but answers
-// every Assign with a refusal, after burning d of the test's clock. It is the
-// slow, over-subscribed peer §8's candidate walk exists for.
-func (f *fx) refuses(id string, attrs map[string]string, d time.Duration) {
+// every Assign with the refusal code, after burning d of the test's clock. It
+// is the slow, over-subscribed peer §8's candidate walk exists for.
+func (f *fx) refuses(id string, attrs map[string]string, d time.Duration, code string) {
 	f.t.Helper()
 	ad := &fabricv0.Advert{
 		WorkerId: id, Node: id, BootId: "boot", MaxConcurrency: 4,
@@ -499,7 +499,7 @@ func (f *fx) refuses(id string, attrs map[string]string, d time.Duration) {
 		f.clk.Advance(d)
 		b, err := proto.Marshal(&fabricv0.AssignAck{
 			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), Accepted: false,
-			Error: &fabricv0.Error{Code: "ADMISSION_REJECTED", Retryable: true},
+			Error: &fabricv0.Error{Code: code, Retryable: true},
 		})
 		if err != nil {
 			f.t.Errorf("ack: %v", err)
@@ -572,7 +572,7 @@ func TestAQueueQuotaHoldsTheNextTaskAndSaysSo(t *testing.T) {
 
 	// And the quota is about what is in flight, not a lifetime allowance: the
 	// second task goes through once the first is out of the way.
-	if err := f.st.Cancel(f.clk.Now(), first, "operator changed their mind"); err != nil {
+	if _, _, err := f.st.Cancel(f.clk.Now(), first, "operator changed their mind"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	f.clk.Advance(5 * time.Second)
@@ -670,4 +670,38 @@ func (f *fx) racesStart(id string, out chan<- error) {
 		f.t.Fatalf("subscribe %s: %v", id, err)
 	}
 	f.t.Cleanup(func() { sub.Unsubscribe() })
+}
+
+// TestASupersededCoordinatorStopsPlacing is the one refusal that is not "try
+// the next candidate". STALE_COORDINATOR is a worker asserting, from the
+// coord_epoch it read out of FABRIC_CELLS, that this instance has been
+// superseded (Invariant XV) — so every other candidate will refuse identically,
+// and walking them spends the rest of the 2.5 s placement budget on the one
+// goroutine every worker's RENEW is queued behind. Worse, a candidate that has
+// NOT yet heard from the new leader would accept: the deposed coordinator would
+// place work the current one knows nothing about, which is the split brain the
+// epoch exists to prevent, reached through the refusal that warned about it.
+func TestASupersededCoordinatorStopsPlacing(t *testing.T) {
+	f := newFx(t)
+	// The better-scoring candidate has seen a higher coord_epoch. A is behind
+	// it in the walk and has not: it would take the task.
+	f.refuses("STALE", map[string]string{"loaded": "true"}, 0, "STALE_COORDINATOR")
+	a := f.addWorker("A", oneCPU, nil, true, false)
+
+	id := f.submit("job", true, 3)
+	err := f.co.CycleNow(f.ctx)
+	if err == nil {
+		t.Fatal("the pass reported success after being told this coordinator is superseded")
+	}
+	if !strings.Contains(err.Error(), "superseded") {
+		t.Fatalf("cycle = %v, want the pass to end because a worker refused this coordinator", err)
+	}
+	if got := f.get(id); got.State != "eligible" || got.LeaseOwner != "" {
+		t.Errorf("task is %s on %q; a superseded coordinator placed work: the pass walked on "+
+			"to a candidate that had not yet heard from the current leader",
+			got.State, got.LeaseOwner)
+	}
+	if n := a.runsOf("job"); n != 0 {
+		t.Errorf("A ran the task %d times", n)
+	}
 }

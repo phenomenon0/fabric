@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -280,7 +281,9 @@ func (w *Worker) Serve(ctx context.Context) error {
 		}
 	}
 
-	w.watchCoord()
+	if err := w.watchCoord(); err != nil {
+		return err
+	}
 
 	if err := w.Heartbeat(w.ctx, w.now()); err != nil {
 		return err
@@ -334,7 +337,7 @@ func (w *Worker) Heartbeat(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	return w.cfg.Bus.Announce(ctx, bus.KeyWorker(w.cfg.Cell, w.cfg.ID), b, 15*time.Second)
+	return w.cfg.Bus.Announce(ctx, bus.KeyWorker(w.cfg.Cell, w.cfg.ID), b, bus.WorkerTTL)
 }
 
 // RenewAll sends ONE Renew covering every lease this worker holds (§5.3) and
@@ -479,13 +482,17 @@ func (w *Worker) onCancel(m bus.Msg) {
 // The KV half of the transport is optional (§21: a bus that cannot CAS can
 // still carry tasks), so this degrades to the message-derived mark rather than
 // refusing to serve — but such a transport has no FABRIC_CELLS for a
-// coordinator to have been elected in either.
-func (w *Worker) watchCoord() {
+// coordinator to have been elected in either. That is the one Warn-and-continue
+// case. A KV that is there and failing is not: Serve returns the error rather
+// than coming up with a mark of 0, which is a worker that will obey the first
+// Assign any coordinator sends it, superseded or not, with a log line as the
+// only trace.
+func (w *Worker) watchCoord() error {
 	kv, ok := w.cfg.Bus.(bus.KV)
 	if !ok {
 		w.log.Warn("fabric/worker: bus has no KV; coord_epoch is learned from messages only",
 			"invariant", "XV")
-		return
+		return nil
 	}
 	key := bus.KeyCoord(w.cfg.Cell)
 	read := func(val []byte) {
@@ -502,7 +509,7 @@ func (w *Worker) watchCoord() {
 	if e, err := kv.Get(w.ctx, key); err == nil {
 		read(e.Value)
 	} else if !errors.Is(err, bus.ErrKeyNotFound) {
-		w.log.Warn("fabric/worker: reading the coordinator lease", "key", key, "err", err)
+		return fmt.Errorf("fabric/worker: reading the coordinator lease %s: %w", key, err)
 	}
 	s, err := w.cfg.Bus.Watch(bus.KeyCells(w.cfg.Cell), func(k string, val []byte, gone bool) {
 		if k != key || gone {
@@ -511,14 +518,14 @@ func (w *Worker) watchCoord() {
 		read(val)
 	})
 	if err != nil {
-		w.log.Warn("fabric/worker: watching the coordinator lease", "key", key, "err", err)
-		return
+		return fmt.Errorf("fabric/worker: watching the coordinator lease %s: %w", key, err)
 	}
 	// Under w.mu like every other append to subs: Register can be called after
 	// Serve, and it appends from the caller's goroutine.
 	w.mu.Lock()
 	w.subs = append(w.subs, s)
 	w.mu.Unlock()
+	return nil
 }
 
 // observeCoord raises the coordinator high-water mark.

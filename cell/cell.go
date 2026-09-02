@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -31,21 +32,22 @@ import (
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
-	"github.com/phenomenon0/fabric/sched"
-	"github.com/phenomenon0/fabric/worker"
 )
 
-// LeaseTTL and RenewEvery are §16's lease numbers, reused rather than invented:
-// a cell lease and a task lease answer the same question ("is the holder still
-// there?") against the same 15 s worker-liveness rule, and a second pair of
-// numbers would be a second thing to keep in step.
+// LeaseTTL and RenewEvery are §16's lease numbers: a cell lease and a task
+// lease answer the same question ("is the holder still there?"), so they are
+// the same two numbers, renewing at a third of the lease so two round trips
+// can fail without losing it.
 //
-// They are aliases of the task lease's own constants, not copies of the two
-// numbers: written out again, changing §16's lease to 45 s would silently move
-// the task lease and leave the cell lease behind.
+// Written out rather than aliased to sched.LeaseTTL / worker.RenewEvery, which
+// is what they were: that made every Cell host link sched -> store ->
+// modernc.org/sqlite for two durations, so a Pi running §13's fleet controller
+// carried a SQLite engine it never opens and registered its driver at init.
+// TestCellAndTaskLeasesAgree is the compile-time assert that keeps the four
+// numbers in step; it lives in the test binary, where the import costs nothing.
 const (
-	LeaseTTL   = sched.LeaseTTL
-	RenewEvery = worker.RenewEvery
+	LeaseTTL   = 30 * time.Second
+	RenewEvery = 10 * time.Second
 )
 
 // ErrHeld says someone else holds the lease and it has not expired.
@@ -91,6 +93,17 @@ func Claim(ctx context.Context, kv bus.KV, key, owner string, ttl time.Duration,
 		}
 		l.epoch, l.rev, l.until = 1, rev, until
 		return l, nil
+	}
+	if errors.Is(err, bus.ErrKeyDeleted) {
+		// Fail closed, but say how to get out. A tombstoned key had an epoch
+		// that is now unreadable, and creating epoch 1 over it would hand a
+		// fenced worker a number it has already refused (Invariant XV) — so
+		// every fabricd start on this bucket fails from here on, and the only
+		// exit is an operator writing the record back. Naming the command is
+		// the difference between a fail-closed design and a wedge.
+		return nil, fmt.Errorf("fabric/cell: %s: restore it above every epoch a worker has seen "+
+			`(nats kv put FABRIC_CELLS %s '{"owner":"","epoch":<n>,"until":"1970-01-01T00:00:00Z"}'): %w`,
+			key, key, err)
 	}
 	if err != nil {
 		return nil, err
@@ -168,8 +181,18 @@ func (l *Lease) Renew(ctx context.Context) error {
 		return err
 	}
 	e, err := l.kv.Get(ctx, l.key)
-	if err != nil {
-		return l.lost() // the key is gone or unreadable; this holder cannot claim it
+	switch {
+	case errors.Is(err, bus.ErrKeyNotFound), errors.Is(err, bus.ErrKeyDeleted):
+		return l.lost() // the record this lease rests on is gone; there is nothing to hold
+	case err != nil:
+		// "I could not read the key" is not "somebody took the key", and the
+		// two arrive together: the conflict above is most often a lost ack on
+		// a reconnect, and a bus that just dropped an ack is the one most
+		// likely to fail the follow-up Get. Reporting LEASE_LOST here spends
+		// §16's whole timing margin on the first failed round trip — fabricd
+		// exits on the code, and Fatal below is written to spend that margin
+		// instead. Unwrapped and uncoded so it falls through to the retry.
+		return fmt.Errorf("fabric/cell: reading %s after a conflict: %w", l.key, err)
 	}
 	var cur bus.CellRecord
 	if err := json.Unmarshal(e.Value, &cur); err != nil {
@@ -190,6 +213,16 @@ func (l *Lease) Renew(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// Fatal decides whether a failed renewal ends this holder. A takeover does,
+// immediately: somebody else holds the key and every reply this holder sends
+// carries a superseded epoch. A transient failure does not, until the lease it
+// still holds has actually run out — which is the only reason §16 renews at a
+// third of the TTL. Both the renew loop here and fabricd's leadership loop ask
+// this one question, so they answer it the same way (Rule 7).
+func Fatal(err error, until, now time.Time) bool {
+	return errors.Is(err, fabric.ErrLeaseLost) || !now.Before(until)
 }
 
 func (l *Lease) lost() error {
@@ -367,30 +400,51 @@ func (c *Cell) renewLoop(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := c.l.Renew(ctx); err != nil {
-				// A lost lease is terminal for this holder: it stops answering
-				// rather than keep replying with an epoch the callers have
-				// already seen superseded, and it cancels whatever is running
-				// so an in-flight handler stops writing to the thing the new
-				// holder now owns.
-				c.log.Error("fabric/cell: lease lost", "cell", c.cfg.Name, "err", err)
-				c.errMu.Lock()
-				c.err = err
-				c.errMu.Unlock()
-				_ = c.sub.Unsubscribe()
-				c.stop()
-				return
+			err := c.l.Renew(ctx)
+			if err == nil {
+				continue
 			}
+			if !Fatal(err, c.l.Until(), c.cfg.Now()) {
+				// A reconnect or a JetStream timeout is not a takeover, and
+				// tearing the mailbox down on one would cancel every in-flight
+				// handler over a hiccup the margin exists to absorb.
+				c.log.Warn("fabric/cell: renew failed, lease still held",
+					"cell", c.cfg.Name, "err", err, "until", c.l.Until())
+				continue
+			}
+			// A lost lease is terminal for this holder: it stops answering
+			// rather than keep replying with an epoch the callers have already
+			// seen superseded, and it cancels whatever is running so an
+			// in-flight handler stops writing to the thing the new holder now
+			// owns.
+			c.log.Error("fabric/cell: lease lost", "cell", c.cfg.Name, "err", err)
+			c.errMu.Lock()
+			c.err = err
+			c.errMu.Unlock()
+			_ = c.sub.Unsubscribe()
+			c.stop()
+			return
 		}
 	}
 }
 
+// Close stops serving and hands the lease back, so the next holder — including
+// this same host restarted, which is a different owner — does not wait out a
+// full TTL. FABRIC_CELLS has no TTL by design (§21), so without the release an
+// ordinary redeploy of a Cell is a LeaseTTL outage during which every Spawn
+// gets ErrHeld. Skipped when the lease is already gone: Err() non-nil means the
+// renew loop stopped because somebody else holds the key, and writing an
+// expired `until` over their record is not this holder's to do.
 func (c *Cell) Close() error {
 	if c.stop != nil {
 		c.stop()
 		<-c.done
 	}
-	return c.sub.Unsubscribe()
+	err := c.sub.Unsubscribe()
+	if c.Err() == nil {
+		c.release(context.Background())
+	}
+	return err
 }
 
 // serve runs one message and replies with the epoch it ran under.
@@ -451,14 +505,33 @@ func (c *Cell) reply(m bus.Msg, id string, e *fabricv0.Error, out []byte) {
 	m.Reply(b)
 }
 
-// errProto is worker.WireErr, not a second mapping. §4.2 has one vocabulary and
-// this used to hand every uncoded handler error INTERRUPTED_NON_IDEMPOTENT —
-// the code §5.3 reserves for a non-idempotent attempt whose lease expired
-// mid-side-effect, which routes to `blocked` and human review (§14). A cell
-// handler returning fmt.Errorf("bad note") told its caller a side effect may
-// have half-landed, and told it non-retryably. WireErr is the mapping the
-// worker already applies to exactly this question.
-func errProto(err error) *fabricv0.Error { return worker.WireErr(err) }
+// errProto names a handler failure in §4.2's vocabulary (Invariant VIII: a
+// remote failure is never a bare Go error). It is worker.WireErr's rule applied
+// to the same question — an uncoded failure is retryable and keeps its text —
+// written here rather than called, so a Cell host does not link the worker
+// runtime to answer it.
+//
+// WORKER_LOST is the code because it is the one of the thirteen that means
+// "this attempt produced no result and the caller may try again"; the code it
+// replaced, INTERRUPTED_NON_IDEMPOTENT, says a side effect may have half-landed
+// and routes to `blocked` and human review (§14), which is not what
+// fmt.Errorf("bad note") means.
+func errProto(err error) *fabricv0.Error {
+	var coded interface{ Proto() *fabricv0.Error }
+	if errors.As(err, &coded) {
+		return coded.Proto()
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &fabricv0.Error{Code: "CANCELLED", Message: err.Error()}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &fabricv0.Error{Code: "TIMEOUT", Retryable: true, Message: err.Error()}
+	}
+	return &fabricv0.Error{
+		Code: "WORKER_LOST", Retryable: true, Message: err.Error(),
+		Hint: "handler returned an error with no fabric code",
+	}
+}
 
 // ---- client --------------------------------------------------------------
 

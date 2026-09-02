@@ -722,7 +722,7 @@ func TestCancelRefundsOnlyWhatWasChargedAndNeverRan(t *testing.T) {
 	// Charged, admitted, never leased: the whole estimate comes back.
 	waiting := submit(t, s, Submission{EstCostMicro: 100, Idempotent: true})
 	charge(waiting, 100)
-	if err := s.Cancel(t0, waiting, "changed my mind"); err != nil {
+	if _, _, err := s.Cancel(t0, waiting, "changed my mind"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	if got := spent(t, s, "batch"); got != 0 {
@@ -736,7 +736,7 @@ func TestCancelRefundsOnlyWhatWasChargedAndNeverRan(t *testing.T) {
 	if _, err := s.Lease(t0, started, "omen/a", t0.Add(30*time.Second), nil); err != nil {
 		t.Fatalf("lease: %v", err)
 	}
-	if err := s.Cancel(t0, started, "too slow"); err != nil {
+	if _, _, err := s.Cancel(t0, started, "too slow"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	if got := spent(t, s, "batch"); got != 100 {
@@ -746,7 +746,7 @@ func TestCancelRefundsOnlyWhatWasChargedAndNeverRan(t *testing.T) {
 	// Never charged (still pending, admission never reached it): nothing to
 	// give back, and the refund must not invent a credit.
 	pending := submit(t, s, Submission{EstCostMicro: 100, Idempotent: true})
-	if err := s.Cancel(t0, pending, "never mind"); err != nil {
+	if _, _, err := s.Cancel(t0, pending, "never mind"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	if got := spent(t, s, "batch"); got != 100 {
@@ -991,7 +991,7 @@ func TestALeaseCannotLandOnATaskThatWasJustCancelled(t *testing.T) {
 	id := submit(t, s, Submission{Idempotent: true, MaxAttempts: 3})
 	mustAdmit(t, s, id)
 
-	if err := s.Cancel(t0, id, "operator changed their mind"); err != nil {
+	if _, _, err := s.Cancel(t0, id, "operator changed their mind"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	if _, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), map[string]int64{"cpu_milli": 1000}); !errors.Is(err, ErrLeaseLost) {
@@ -1013,5 +1013,46 @@ func TestALeaseCannotLandOnATaskThatWasJustCancelled(t *testing.T) {
 	}
 	if n := countEvents(t, s, id, "ASSIGNED"); n != 0 {
 		t.Errorf("%d ASSIGNED events on a task that was never leased", n)
+	}
+}
+
+// TestCancelReportsTheLeaseItTookAway is why Cancel returns the owner and epoch
+// instead of the caller reading them first. Cancel does not wait for a cycle,
+// so it lands in the gap between a placement pass reading an eligible row and
+// granting it: a caller that looked the task up, saw no owner, and then
+// cancelled would send the Cancel command to nobody, and the worker that won
+// the lease a millisecond later would run a task the caller has already been
+// told is cancelled — and be refused on the fence when it reported the result.
+// The owner has to come out of the same transaction that did the cancelling.
+func TestCancelReportsTheLeaseItTookAway(t *testing.T) {
+	s := open(t)
+
+	// Nothing leased: there is nobody to interrupt, and inventing an owner
+	// would aim a Cancel at a worker subject nobody is subscribed to.
+	free := submit(t, s, Submission{Idempotent: true})
+	mustAdmit(t, s, free)
+	owner, _, err := s.Cancel(t0, free, "changed my mind")
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if owner != "" {
+		t.Errorf("cancelling an unleased task reported owner %q, want none", owner)
+	}
+
+	// Leased: the owner and the epoch it was granted, read before the same
+	// statement clears lease_owner.
+	held := submit(t, s, Submission{Idempotent: true})
+	mustAdmit(t, s, held)
+	epoch, err := s.Lease(t0, held, "omen/a", t0.Add(30*time.Second), nil)
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	owner, got, err := s.Cancel(t0, held, "too slow")
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if owner != "omen/a" || got != epoch {
+		t.Errorf("cancel reported %q at epoch %d, want omen/a at %d: the Cancel command is "+
+			"addressed to that worker and fenced on that epoch", owner, got, epoch)
 	}
 }

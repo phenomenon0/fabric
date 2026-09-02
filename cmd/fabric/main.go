@@ -15,6 +15,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -60,34 +61,35 @@ func run() error {
 	// is no "list" on bus.Bus because nothing inside the fabric wants one — the
 	// coordinator subscribes for good. So this collects the replay for a beat
 	// and prints it, which is what a CLI snapshot of a live keyspace is.
-	found := make(chan *fabricv0.Advert, 64)
+	// A slice under a mutex, not a buffered channel: a channel needs a size,
+	// and any size is a fleet this silently truncates — `fabric workers` on the
+	// 65th node would print 64 of them and say nothing about the rest.
+	var (
+		mu  sync.Mutex
+		ads []*fabricv0.Advert
+	)
 	sub, err := b.Watch(bus.KeyWorkers(*cellN), func(_ string, val []byte, gone bool) {
 		if gone {
 			return
 		}
 		var ad fabricv0.Advert
-		if proto.Unmarshal(val, &ad) == nil {
-			select {
-			case found <- &ad:
-			default:
-			}
+		if proto.Unmarshal(val, &ad) != nil {
+			return
 		}
+		mu.Lock()
+		ads = append(ads, &ad)
+		mu.Unlock()
 	})
 	if err != nil {
 		return err
 	}
 	defer sub.Unsubscribe()
 
-	deadline := time.After(300 * time.Millisecond)
-	var ads []*fabricv0.Advert
-	for done := false; !done; {
-		select {
-		case ad := <-found:
-			ads = append(ads, ad)
-		case <-deadline:
-			done = true
-		}
-	}
+	// The replay is not an event this can wait for the end of — the watch just
+	// keeps following — so the snapshot is what arrived in a beat.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
 	sort.Slice(ads, func(i, j int) bool { return ads[i].GetWorkerId() < ads[j].GetWorkerId() })
 
 	if len(ads) == 0 {

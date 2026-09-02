@@ -3,6 +3,7 @@ package bus_test
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,10 +24,15 @@ import (
 func TestSentinels(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		open func(*testing.T) (bus.Bus, bus.KV)
+		// redelivers says whether the durable lane replays a message whose
+		// handler failed. It is the one §9.1 behaviour the two transports do
+		// not share, so it is a field rather than a shared assertion: stating
+		// it here is what stops "durable" quietly meaning two things.
+		redelivers bool
+		open       func(*testing.T) (bus.Bus, bus.KV)
 	}{
-		{"inproc", func(*testing.T) (bus.Bus, bus.KV) { b := inproc.New(); return b, b }},
-		{"nats", func(t *testing.T) (bus.Bus, bus.KV) {
+		{"inproc", false, func(*testing.T) (bus.Bus, bus.KV) { b := inproc.New(); return b, b }},
+		{"nats", true, func(t *testing.T) (bus.Bus, bus.KV) {
 			b, err := natsbus.Open(t.Context(), natsbus.Config{
 				Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
 			})
@@ -94,6 +100,54 @@ func TestSentinels(t *testing.T) {
 					}
 				case <-time.After(5 * time.Second):
 					t.Fatalf("Watch never reported the CAS write %q", want)
+				}
+			}
+
+			// The durable lane, and the one place the transports genuinely
+			// differ. On NATS a handler that returns an error does not ack, so
+			// JetStream redelivers it (MaxDeliver 5, backoff from 1 s) — that
+			// is what "durable" is for, and a caller writing an event journal
+			// depends on it. inproc has no journal at all: DurableSubscribe is
+			// Subscribe and a failed handler drops the message. Asserting both
+			// is what keeps that ceiling a documented choice (§21) instead of a
+			// surprise the day a Cell host runs the same code on the small bus.
+			subj := "fabric.home.event.conformance"
+			deliveries := make(chan int, 8)
+			var n atomic.Int32
+			ds, err := b.DurableSubscribe(subj, "conformance", func(bus.Msg) error {
+				got := int(n.Add(1))
+				deliveries <- got
+				if got == 1 {
+					return errors.New("handler failed")
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ds.Unsubscribe()
+			if err := b.DurablePublish(ctx, subj, []byte("event")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-deliveries:
+				if got != 1 {
+					t.Fatalf("first delivery reported %d", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the durable lane never delivered")
+			}
+			// The redelivery window is generous: the NATS backoff starts at 1 s.
+			select {
+			case got := <-deliveries:
+				if !tc.redelivers {
+					t.Errorf("delivery %d arrived on a transport with no journal; if this "+
+						"grew a redelivery the ceiling in §21 is stale", got)
+				}
+			case <-time.After(5 * time.Second):
+				if tc.redelivers {
+					t.Error("a failed handler was never redelivered; the durable lane is " +
+						"acking messages nobody consumed, which is silent data loss")
 				}
 			}
 

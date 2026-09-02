@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -221,5 +222,47 @@ func TestCoordEpochRisesFromTheWatch(t *testing.T) {
 	if got := assign("t2", "test.echo", 1).GetError().GetCode(); got != "STALE_COORDINATOR" {
 		t.Fatalf("assign from the deposed leader = %q, want STALE_COORDINATOR; the worker never "+
 			"saw the takeover written to coord.home", got)
+	}
+}
+
+// blindKV and unwatchable are the two ways a transport that HAS a KV can fail
+// to answer for it: the read fails, or the watch cannot be established.
+type blindKV struct{ fenceBus }
+
+func (blindKV) Get(context.Context, string) (bus.Entry, error) {
+	return bus.Entry{}, errors.New("nats: no responders available for request")
+}
+
+type unwatchable struct{ fenceBus }
+
+func (unwatchable) Watch(string, func(string, []byte, bool)) (bus.Sub, error) {
+	return nil, errors.New("nats: jetstream not enabled")
+}
+
+// TestServeRefusesToComeUpWithoutTheCoordEpoch: a failing KV is not an absent
+// one. Coming up anyway leaves Invariant XV's high-water mark at 0 — and a
+// worker at 0 obeys the first Assign any coordinator sends it, including one
+// that was superseded hours ago, with a log line as the only trace. Refusing to
+// start is loud: the supervisor restarts, and a worker that never joins is a
+// visible outage rather than a silent fence failure.
+func TestServeRefusesToComeUpWithoutTheCoordEpoch(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		wrap func(*inproc.Bus) fenceBus
+	}{
+		{"the coordinator key cannot be read", func(b *inproc.Bus) fenceBus { return blindKV{b} }},
+		{"the bucket cannot be watched", func(b *inproc.Bus) fenceBus { return unwatchable{b} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := New(Config{
+				Bus: c.wrap(inproc.New()), Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+				Total: oneCPU, MaxConcurrency: 1,
+				Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+			})
+			t.Cleanup(func() { w.Close() })
+			if err := w.Serve(t.Context()); err == nil {
+				t.Fatalf("Serve came up with coord_epoch %d and no way to learn better", w.coordEpoch.Load())
+			}
+		})
 	}
 }

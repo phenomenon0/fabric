@@ -10,7 +10,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
-	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/cell"
@@ -38,7 +36,8 @@ func main() {
 
 func run() error {
 	var (
-		db = flag.String("db", "fabric.db", "SQLite ledger path")
+		cfg config
+		db  = flag.String("db", "fabric.db", "SQLite ledger path")
 		// Loopback by default. §9.4's v0 trust boundary is Tailscale
 		// membership, and until `fabric enroll` mints credentials the embedded
 		// server has no auth at all: anything that can reach the port gets full
@@ -52,22 +51,37 @@ func run() error {
 		creds = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
 	)
 	flag.Parse()
-	log := slog.Default()
+	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return serve(ctx, stop, cfg, slog.Default())
+}
 
-	st, err := store.Open(*db)
+// config is what serve needs. It is separate from the flags so the test can
+// drive the whole shutdown shape — the thing §13.1's "loses the lease ⇒ exit"
+// actually is — rather than the one pure predicate inside it.
+type config struct {
+	db, host, cell, creds string
+	port                  int
+	// renew is how often leadership is renewed; 0 means cell.RenewEvery. The
+	// test sets it so a takeover is observed in milliseconds instead of a
+	// third of the lease.
+	renew time.Duration
+}
+
+func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
+	st, err := store.Open(cfg.db)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
 	b, err := natsbus.Open(ctx, natsbus.Config{
-		Cell: *cellN, Creds: *creds, Host: *host, Port: *port,
+		Cell: cfg.cell, Creds: cfg.creds, Host: cfg.host, Port: cfg.port,
 		// JetStream state next to the ledger: the two are one node's state and
 		// backing up one without the other is backing up neither.
-		StoreDir: filepath.Join(filepath.Dir(*db), "jetstream"),
+		StoreDir: filepath.Join(filepath.Dir(cfg.db), "jetstream"),
 	})
 	if err != nil {
 		return err
@@ -79,13 +93,13 @@ func run() error {
 	// between them.
 	hostname, _ := os.Hostname()
 	owner := hostname + "/" + ulid.MustNewDefault(time.Now()).String()
-	lease, err := cell.Claim(ctx, b, bus.KeyCoord(*cellN), owner, cell.LeaseTTL, time.Now)
+	lease, err := cell.Claim(ctx, b, bus.KeyCoord(cfg.cell), owner, cell.LeaseTTL, time.Now)
 	if err != nil {
 		return fmt.Errorf("coordinator lease: %w", err)
 	}
 
 	co := sched.New(sched.Config{
-		Store: st, Bus: b, Cell: *cellN, Now: time.Now,
+		Store: st, Bus: b, Cell: cfg.cell, Now: time.Now,
 		Interval: sched.CycleEvery, CoordEpoch: lease.Epoch(), Log: log,
 	})
 	if err := co.Start(ctx); err != nil {
@@ -98,10 +112,21 @@ func run() error {
 	// epoch exists to prevent, and reporting success on the way out would let a
 	// supervisor treat it as a clean shutdown and not restart it.
 	lost := make(chan error, 1)
-	go renew(ctx, lease, lost, log)
-	log.Info("fabricd: serving", "url", b.URL(), "db", *db, "cell", *cellN, "coord_epoch", lease.Epoch())
+	renewed := make(chan struct{})
+	go func() {
+		defer close(renewed)
+		renew(ctx, lease, cfg.renew, lost, log)
+	}()
+	log.Info("fabricd: serving", "url", b.URL(), "db", cfg.db, "cell", cfg.cell, "coord_epoch", lease.Epoch())
 	select {
 	case <-ctx.Done():
+		// Wait for the renew goroutine before handing the lease back. Both see
+		// ctx.Done, but a renewal already on the wire would land *after* the
+		// release and write a live `until` at the same revision — Release reads
+		// that as a lost CAS and reports success, and the restart that follows
+		// gets ErrHeld for a full TTL. Which is the outage the release exists
+		// to prevent.
+		<-renewed
 		// Hand the lease back rather than letting it time out. Without this a
 		// restart waits out the full LeaseTTL before it can claim coord.<cell>
 		// again, so every deploy is a 30 s outage. WithoutCancel because ctx is
@@ -112,6 +137,13 @@ func run() error {
 		log.Info("fabricd: stopping")
 		return nil
 	case err := <-lost:
+		// Cancel the signal context on the way out. Every defer above is
+		// written against a dead ctx — co.Close() waits for the cycle goroutine
+		// that only ctx stops — so returning with it still live deadlocks in
+		// Close and this process never exits at all. Which is exactly the split
+		// brain the fence is for: no exit code, no restart, and a deposed
+		// coordinator still running placement passes.
+		stop()
 		return err
 	}
 }
@@ -121,21 +153,15 @@ func run() error {
 // this fabricd would keep writing its own SQLite while every worker refused
 // its Assigns with STALE_COORDINATOR, which is a silent outage.
 //
-// Only a lease that is actually gone ends the process. §16 renews at a third of
-// the TTL precisely so two round trips can fail without losing leadership; a
-// bus hiccup that killed the coordinator on the first missed renewal would make
-// the timing margin the spec asked for unreachable.
-// fatal decides whether a failed renewal ends this coordinator. A takeover
-// does, immediately: somebody else holds coord.<cell> and every worker will
-// refuse this instance's Assigns. A transient failure does not until the lease
-// this process still holds has actually run out — which is the only reason §16
-// renews at a third of the TTL.
-func fatal(err error, until, now time.Time) bool {
-	return errors.Is(err, fabric.ErrLeaseLost) || !now.Before(until)
-}
-
-func renew(ctx context.Context, l *cell.Lease, lost chan<- error, log *slog.Logger) {
-	t := time.NewTicker(cell.RenewEvery)
+// Only a lease that is actually gone ends the process (cell.Fatal): §16 renews
+// at a third of the TTL precisely so two round trips can fail without losing
+// leadership, and a bus hiccup that killed the coordinator on the first missed
+// renewal would make the timing margin the spec asked for unreachable.
+func renew(ctx context.Context, l *cell.Lease, every time.Duration, lost chan<- error, log *slog.Logger) {
+	if every <= 0 {
+		every = cell.RenewEvery
+	}
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
@@ -146,7 +172,7 @@ func renew(ctx context.Context, l *cell.Lease, lost chan<- error, log *slog.Logg
 			if err == nil {
 				continue
 			}
-			if !fatal(err, l.Until(), time.Now()) {
+			if !cell.Fatal(err, l.Until(), time.Now()) {
 				log.Warn("fabricd: renew failed, lease still held", "err", err, "until", l.Until())
 				continue
 			}

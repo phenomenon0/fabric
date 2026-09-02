@@ -571,16 +571,30 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 // It is not fenced on the epoch: the caller is the human or the API, not the
 // lease holder, and cancelling exactly the attempt that happens to be current
 // would leave a task running after a cancel that reported success.
-func (s *Store) Cancel(now time.Time, id, reason string) error {
+//
+// It returns the lease this cancel actually took away — the owner and epoch as
+// they were inside this transaction — because that is who has to be told to
+// stop. Reading them from a Get before the call is a different question asked
+// at a different time: the placement pass runs concurrently with every caller,
+// so a task that was eligible when the caller looked can be leased by the time
+// the row is cancelled, and the worker that got it would never hear the Cancel
+// at all. The owner is read here rather than through RETURNING because the same
+// statement clears lease_owner, and RETURNING reports the row after the update.
+func (s *Store) Cancel(now time.Time, id, reason string) (owner string, epoch uint64, err error) {
 	js, err := errJSON(&fabricv0.Error{Code: "CANCELLED", Message: reason})
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	tx, err := s.begin()
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	defer tx.Rollback()
+	var held sql.NullString
+	if err = tx.QueryRow(`SELECT lease_owner FROM tasks WHERE task_id=?`, id).Scan(&held); err != nil &&
+		!errors.Is(err, sql.ErrNoRows) {
+		return "", 0, err
+	}
 	// Refund first, while the row still says what it was. A task charged at
 	// admission (§8.5, once, on attempt 0) that is cancelled before anything
 	// ran is money the queue never spent, and leaving it on the counter means
@@ -591,9 +605,8 @@ func (s *Store) Cancel(now time.Time, id, reason string) error {
 		SET spent_micro = MAX(0, spent_micro - (SELECT est_cost_micro FROM tasks WHERE task_id=?1))
 		WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?1 AND state='eligible' AND attempt=0)`,
 		id); err != nil {
-		return err
+		return "", 0, err
 	}
-	var epoch uint64
 	err = tx.QueryRow(`UPDATE tasks
 		SET state='cancelled', finalized_at=?, error_json=?, lease_owner=NULL, lease_until=NULL,
 		    reserved_json=NULL, updated_at=?
@@ -601,19 +614,19 @@ func (s *Store) Cancel(now time.Time, id, reason string) error {
 		RETURNING lease_epoch`, ms(now), js, ms(now), id).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Either unknown or already terminal; the caller distinguishes with Get.
-		return ErrNotFound
+		return "", 0, ErrNotFound
 	}
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	if err := appendEvent(tx, id, now, epoch, "CANCELLED", "", dedupe("cancel", id, epoch)); err != nil {
-		return err
+		return "", 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return "", 0, err
 	}
 	s.notify()
-	return nil
+	return held.String, epoch, nil
 }
 
 // Hold records an admission refusal on a task that stays pending (§7, §8.5).

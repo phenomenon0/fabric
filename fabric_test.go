@@ -204,7 +204,7 @@ func TestWorkerIDIsPerBootNotPerNode(t *testing.T) {
 	for i := range ids {
 		// Read the owner while the task is in flight: a finished task has no
 		// lease left to name one.
-		f, entered := openGated(t) // same Config.Node, a new process each time
+		f, entered, _ := openGated(t) // same Config.Node, a new process each time
 		id, err := fabric.Submit(ctx, f, "test.slow", &fabricv0.Envelope{Id: "hello"})
 		if err != nil {
 			t.Fatalf("submit: %v", err)
@@ -235,7 +235,7 @@ func TestWorkerIDIsPerBootNotPerNode(t *testing.T) {
 func TestCancelEndsAwaitWithACodeAndStatusKeepsIt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	f, entered := openGated(t)
+	f, entered, left := openGated(t)
 
 	id, err := fabric.Submit(ctx, f, "test.slow", &fabricv0.Envelope{Id: "hello"})
 	if err != nil {
@@ -250,6 +250,18 @@ func TestCancelEndsAwaitWithACodeAndStatusKeepsIt(t *testing.T) {
 	if err := fabric.Cancel(ctx, f, id, "operator changed their mind"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
+	// The command reached the worker that actually holds the task. The owner
+	// Cancel addresses it to comes out of the cancelling transaction, not from
+	// a Status read beforehand: placement runs concurrently, so a task that
+	// looked unleased a moment earlier can be running by the time the row is
+	// cancelled, and a Cancel addressed to nobody leaves that handler running —
+	// billing a provider for work whose caller has already been told it stopped.
+	select {
+	case <-left:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler was never cancelled; the Cancel command did not reach the worker holding the task")
+	}
+
 	_, err = fabric.Await[*fabricv0.Envelope](ctx, f, id)
 	var ferr *fabric.Error
 	if !errors.As(err, &ferr) || ferr.Code != "CANCELLED" {
@@ -275,8 +287,10 @@ func TestCancelEndsAwaitWithACodeAndStatusKeepsIt(t *testing.T) {
 }
 
 // openGated is a fabric whose only capability blocks until its context is
-// cancelled, so a test can act on a task that is genuinely mid-flight.
-func openGated(t *testing.T) (*fabric.Fabric, chan struct{}) {
+// cancelled, so a test can act on a task that is genuinely mid-flight. entered
+// closes when the handler starts; left closes when it returns, which is how a
+// test sees that a Cancel actually reached the worker running the task.
+func openGated(t *testing.T) (f *fabric.Fabric, entered, left chan struct{}) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	f, err := fabric.Open(ctx, fabric.Config{
@@ -291,19 +305,20 @@ func openGated(t *testing.T) (*fabric.Fabric, chan struct{}) {
 	}
 	t.Cleanup(func() { f.Close(); cancel() })
 
-	entered := make(chan struct{})
-	var once sync.Once
+	entered, left = make(chan struct{}), make(chan struct{})
+	var in, out sync.Once
 	err = fabric.Provide(f, fabric.Capability{
 		Name: "test.slow", Idempotent: true, Requires: fabric.Resources{"cpu_milli": 1000},
-	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
-		once.Do(func() { close(entered) })
+	}, func(ctx context.Context, _ *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		in.Do(func() { close(entered) })
+		defer out.Do(func() { close(left) })
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
 	if err != nil {
 		t.Fatalf("provide: %v", err)
 	}
-	return f, entered
+	return f, entered, left
 }
 
 // §4.1's idempotency key: submitting the same work twice is one task, because

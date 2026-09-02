@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -24,16 +25,13 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 )
 
-// WorkerTTL is §9.2's FABRIC_WORKERS TTL and §6's "a worker that stops
-// heartbeating disappears from placement in ≤15 s". It is the bucket's MaxAge,
-// so every advert expires 15 s after it was last written and a worker
-// heartbeating every 5 s survives two lost heartbeats.
-//
-// It is not the only liveness check and is not meant to be: the coordinator
-// judges last_heartbeat_at against the same 15 s (§8's filter), because a
-// transport that drops an expiry notification must not leave a dead worker
-// eligible. Two mechanisms, one number.
-const WorkerTTL = 15 * time.Second
+// WorkerTTL is bus.WorkerTTL used as the bucket's MaxAge: every advert expires
+// 15 s after it was last written, so a worker heartbeating every 5 s survives
+// two lost heartbeats. It is not the only liveness check and is not meant to
+// be — the coordinator judges last_heartbeat_at against the same number (§8's
+// filter), because a transport that drops an expiry notification must not
+// leave a dead worker eligible. Two mechanisms, one number.
+const WorkerTTL = bus.WorkerTTL
 
 const (
 	workersBucket = "FABRIC_WORKERS"
@@ -254,7 +252,18 @@ func (b *Bus) Subscribe(subject, queueGroup string, h func(bus.Msg)) (bus.Sub, e
 	cb := func(m *natsgo.Msg) {
 		msg := bus.Msg{Subject: m.Subject, Data: m.Data}
 		if m.Reply != "" {
-			msg.Reply = func(r []byte) { _ = m.Respond(r) }
+			msg.Reply = func(r []byte) {
+				// A failed Respond is silence on the caller's side, and every
+				// caller here treats silence as a timeout it retries: the
+				// coordinator gives the task to another worker, the worker
+				// keeps the lease it was not told it lost. Both are correct
+				// responses to the wrong diagnosis, so the one trace that says
+				// the answer existed and did not leave this process has to be
+				// in the log.
+				if err := m.Respond(r); err != nil {
+					slog.Default().Error("fabric/bus/nats: reply", "subject", m.Subject, "err", err)
+				}
+			}
 		}
 		h(msg)
 	}
@@ -335,11 +344,23 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 		// Ack only on success: a handler that failed has not consumed the
 		// message, and JetStream redelivering it is the point of the lane.
 		if err := h(bus.Msg{Subject: m.Subject(), Data: m.Data()}); err == nil {
-			_ = m.Ack()
+			// A failed Ack means JetStream will redeliver a message this
+			// process has already handled — the duplicate §4.1's idempotency
+			// key exists for — and the only place that is visible.
+			if err := m.Ack(); err != nil {
+				slog.Default().Error("fabric/bus/nats: ack", "subject", m.Subject(), "err", err)
+			}
 		} else {
 			// Delayed, so the retry is the BackOff above rather than an
-			// instant redelivery of a message that just failed.
-			_ = m.NakWithDelay(time.Second)
+			// instant redelivery of a message that just failed. A failed Nak
+			// is worse than the handler failure it reports: the message is
+			// neither acked nor returned, so it waits out AckWait instead of
+			// the backoff, and the handler error would otherwise vanish
+			// entirely.
+			slog.Default().Warn("fabric/bus/nats: durable handler", "subject", m.Subject(), "err", err)
+			if err := m.NakWithDelay(time.Second); err != nil {
+				slog.Default().Error("fabric/bus/nats: nak", "subject", m.Subject(), "err", err)
+			}
 		}
 	})
 	if err != nil {
