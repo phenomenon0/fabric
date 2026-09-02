@@ -96,14 +96,23 @@ func (h Host) Send(t *testing.T, local string) {
 // also matches the ssh command carrying it (and, on a shared machine, somebody
 // else's process). The log is appended, not truncated, so a restart in the
 // middle of a test keeps the evidence the earlier run wrote.
+//
+// Only the worker itself is backgrounded, and the braces are what make that
+// true. `cd X && cmd & echo $!` backgrounds the whole `cd && cmd` list, and a
+// shell cannot exec a two-command list — so it forks one that lives as long as
+// the worker does, still holding the stdout and stderr ssh handed it. ssh then
+// waits for an EOF that only arrives when the worker exits, and Try kills the
+// call at sshTimeout with the worker already running and no pid file written.
+// macOS's shell happens to exec through it and the Pi's bash does not, which is
+// why two nodes' worth of runs never showed it.
 func (h Host) Start(t *testing.T, args ...string) int {
 	t.Helper()
 	q := make([]string, len(args))
 	for i, a := range args {
 		q[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
 	}
-	h.Run(t, "cd ~/"+remoteDir+" && nohup ./"+remoteBin+" "+strings.Join(q, " ")+
-		" >> worker.log 2>&1 </dev/null & echo $! > worker.pid")
+	h.Run(t, "cd ~/"+remoteDir+" && { nohup ./"+remoteBin+" "+strings.Join(q, " ")+
+		" >> worker.log 2>&1 </dev/null & echo $! > worker.pid; }")
 	pid := h.Pid(t)
 	if pid <= 0 {
 		t.Fatalf("%s: started %s but its pid file holds %d; log:\n%s", h.Addr, remoteBin, pid, h.Log(t))

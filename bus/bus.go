@@ -156,6 +156,26 @@ func SubjStream(cell, name string) string { return "fabric." + cell + ".stream."
 // nothing about it is per worker id, and nothing about it is durable.
 func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd." + capability }
 
+// SubjCmdAt is the same lane addressed to one node: fabric.Prefer on a Do.
+// Every provider subscribes to it as well as to SubjCmd, with no queue group,
+// because there is exactly one worker per node in a cell and the point of the
+// subject is that the transport does not get to choose.
+//
+// The node goes before the capability so the name stays unambiguous: a
+// capability name may contain dots (`probe.echo`), a node name is one token,
+// and appending the node would make `cmd.probe.echo` on node `pi` and a
+// capability literally called `probe.echo.pi` the same subject.
+//
+// This does not put a host in a capability's identity (Invariant VI): the
+// identity is still the name, and the node is a property of the instance —
+// exactly as §9.2's task.assign.<worker_id> addresses a machine without
+// renaming the work. Without it, Prefer had no meaning at all on this lane
+// (§21), so the only way to ask *this* machine a question was to submit a task
+// and wait for a placement cycle.
+func SubjCmdAt(cell, node, capability string) string {
+	return "fabric." + cell + ".at." + node + ".cmd." + capability
+}
+
 // WorkerTTL is §9.2's FABRIC_WORKERS TTL and §6's "a worker that stops
 // heartbeating disappears from placement in <=15 s". It lives here, beside the
 // key helpers, because three places need it and they must not disagree: the

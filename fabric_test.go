@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/adapters/probe"
 	"github.com/phenomenon0/fabric/bus/inproc"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
@@ -492,5 +493,57 @@ func TestASecondSubmitPastMaxPendingIsRefusedAndSaysWhy(t *testing.T) {
 	}
 	if !ferr.Retryable {
 		t.Error("max_pending is retryable: the queue drains and the same submit works")
+	}
+}
+
+// Prefer names a machine, and on the Command lane naming one has to mean it.
+// §9.2 routes a Do through a queue group, so without a pin the transport picks
+// the responder — and every caller that names a node has a reason another
+// node's answer does not satisfy: the device is attached to that machine, or
+// that link is the one being measured. A pin that could be silently ignored
+// would return a plausible wrong answer rather than an error, which is the one
+// failure mode §0 forbids.
+//
+// It doubles as adapters/probe's own check: the reply has to name the node
+// that ran it and to have actually held its reservation for sleep_ms.
+func TestPreferPinsACommandToTheNodeThatWasNamed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b := inproc.New()
+	for _, node := range []string{"pi", "fedora-1"} {
+		if err := probe.Register(openBusOnly(t, ctx, b, node)); err != nil {
+			t.Fatalf("probe.Register on %s: %v", node, err)
+		}
+	}
+	caller := openBusOnly(t, ctx, b, "omen")
+
+	// Ten, not one: an unpinned Do would answer from the named node roughly
+	// half the time, and a single call could not tell a pin from luck.
+	for i := 0; i < 10; i++ {
+		rep, err := fabric.Do[*fabricv0.ProbeReply](ctx, caller, "probe.echo",
+			&fabricv0.ProbeRequest{Text: "ping", SleepMs: 20}, fabric.Prefer("pi"))
+		if err != nil {
+			t.Fatalf("pinned probe %d: %v", i, err)
+		}
+		if rep.GetNode() != "pi" {
+			t.Fatalf("probe %d pinned to pi was answered by %q: the pin was ignored and the caller "+
+				"cannot tell", i, rep.GetNode())
+		}
+		if rep.GetText() != "ping" {
+			t.Errorf("probe %d echoed %q, want ping", i, rep.GetText())
+		}
+		if rep.GetTookMs() < 20 {
+			t.Errorf("probe %d asked for a 20 ms sleep and took %d ms; the handler is not holding its "+
+				"reservation for as long as it was asked to, so nothing can measure occupancy with it",
+				i, rep.GetTookMs())
+		}
+	}
+
+	// A node that is not there is NO_WORKER, not somebody else's answer.
+	_, err := fabric.Do[*fabricv0.ProbeReply](ctx, caller, "probe.echo",
+		&fabricv0.ProbeRequest{Text: "ping"}, fabric.Prefer("depths-mac"))
+	var ferr *fabric.Error
+	if !errors.As(err, &ferr) || ferr.Code != "NO_WORKER" {
+		t.Fatalf("probe pinned to a node that provides nothing = %v, want NO_WORKER", err)
 	}
 }

@@ -477,6 +477,10 @@ type CallSpec struct {
 
 type CallOption func(*CallSpec)
 
+// Prefer pins a Do to one node (see Do). On the Task lane it is not a
+// TaskOption at all: a submit aims at a machine through §8's own filter, with
+// fabric.Attr against an advertised attribute, so placement still sees the
+// constraint and can say NO_WORKER for it.
 func Prefer(node string) CallOption      { return func(s *CallSpec) { s.Prefer = node } }
 func Timeout(d time.Duration) CallOption { return func(s *CallSpec) { s.Timeout = d } }
 
@@ -936,10 +940,15 @@ func Reject(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 // Invariant VII says a Command must not: a worker-only node must be able to
 // call its peers.
 //
-// ponytail: Prefer is not honoured on this path. §9.2 gives the command lane
-// one subject per capability and lets the transport's queue group choose the
-// responder, so there is no scoring step to weigh an affinity in; §21 records
-// it. Submit is the call that gets placement.
+// Prefer names a node and is a pin, not a hint: the call goes to that node's
+// own command subject (bus.SubjCmdAt) and gets NO_WORKER if that machine is not
+// providing the capability, rather than being answered by a peer that is. There
+// is no scoring step on this lane to weigh a soft affinity in — §9.2 lets the
+// transport's queue group choose among providers — so a preference that could
+// be silently ignored would be worse than none: the caller's reason for naming
+// a machine (that device is attached to it, that link is the one being
+// measured) is never satisfied by another node's answer. Submit is the call
+// that gets placement and scoring.
 //
 // Nothing on this lane is fenced: there is no lease, so Invariant I does not
 // apply and a reply that arrives after the caller gave up is simply dropped. A
@@ -969,15 +978,23 @@ func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Me
 	ctx, cancel := context.WithTimeout(ctx, spec.Timeout)
 	defer cancel()
 
-	rb, err := f.bus.Request(ctx, bus.SubjCmd(f.cfg.Cell, cap), req, spec.Timeout)
+	subj := bus.SubjCmd(f.cfg.Cell, cap)
+	if spec.Prefer != "" {
+		subj = bus.SubjCmdAt(f.cfg.Cell, spec.Prefer, cap)
+	}
+	rb, err := f.bus.Request(ctx, subj, req, spec.Timeout)
 	switch {
 	case errors.Is(err, bus.ErrNoResponders):
 		// The transport fact behind NO_WORKER: nothing is subscribed to this
 		// capability's subject at all, which a timeout would have hidden
 		// behind a wait (Invariant VIII).
+		where := ""
+		if spec.Prefer != "" {
+			where = " on node " + spec.Prefer
+		}
 		return zero, &Error{
 			Code: ErrNoWorker.Code, Retryable: true,
-			Message: "no worker provides " + cap,
+			Message: "no worker provides " + cap + where,
 		}
 	case errors.Is(err, bus.ErrNoReply):
 		// A provider was subscribed, it ran, and it answered nothing. That is

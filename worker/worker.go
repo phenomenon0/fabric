@@ -384,9 +384,18 @@ func (w *Worker) bindCmd(name string) error {
 	if err != nil {
 		return err
 	}
+	// And the same capability addressed to this node, which is what
+	// fabric.Prefer asks for. No queue group: the subject already names one
+	// machine, and a group would mean a second worker for the same node could
+	// answer for it — which is the one thing the pin exists to prevent.
+	at, err := w.cfg.Bus.Subscribe(bus.SubjCmdAt(w.cfg.Cell, w.cfg.Node, name), "", func(m bus.Msg) { w.onCmd(name, m) })
+	if err != nil {
+		s.Unsubscribe()
+		return err
+	}
 	w.mu.Lock()
 	w.cmds[name] = s
-	w.subs = append(w.subs, s)
+	w.subs = append(w.subs, s, at)
 	w.mu.Unlock()
 	return nil
 }

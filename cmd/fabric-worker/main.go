@@ -23,6 +23,7 @@ import (
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
 	"github.com/phenomenon0/fabric/adapters/openai"
+	"github.com/phenomenon0/fabric/adapters/probe"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
@@ -58,7 +59,7 @@ type adapter struct {
 // adapter advertises one capability per model and republishes the set on a
 // residency ticker — a shape a single (cap, handler) tuple cannot hold.
 //
-// ponytail: three entries. §11's others (comfy, shell, fleet) are separate
+// ponytail: four entries. §11's others (comfy, shell, fleet) are separate
 // packages that will register the same way; an empty registry with a plugin
 // loader would be scaffolding for code nobody has written.
 var adapters = map[string]adapter{
@@ -70,6 +71,11 @@ var adapters = map[string]adapter{
 		}, func(_ context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
 			return in, nil
 		})
+	}},
+	// probe is every node's smoke capability (§15): it needs no backend, so it
+	// composes with whichever real adapter a node runs.
+	"probe": {serves: []string{"probe.echo"}, register: func(_ context.Context, f *fabric.Fabric, _ opts) error {
+		return probe.Register(f)
 	}},
 	"llamaswap": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return llamaswap.Register(ctx, f, llamaswap.Config{URL: o.swapURL, ConfigPath: o.swapConf})
@@ -205,7 +211,7 @@ func run() error {
 		node     = flag.String("node", host, "node name; the worker id is <node>/<boot>")
 		cellN    = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds    = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names    = flag.String("adapters", "echo", "comma-separated adapters to serve (echo, llamaswap, openai)")
+		names    = flag.String("adapters", "echo", "comma-separated adapters to serve (echo, probe, llamaswap, openai)")
 		maxc     = flag.Uint("max-concurrency", 4, "most tasks to run at once")
 		resFlag  = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
 		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")

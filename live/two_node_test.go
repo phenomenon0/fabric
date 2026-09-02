@@ -839,6 +839,26 @@ type outcome struct {
 // epoch as the COMPLETED one.
 func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 	t.Helper()
+	o, result := fl.history(t, id)
+	var reply fabricv0.GenerateReply
+	if err := proto.Unmarshal(result, &reply); err != nil {
+		t.Fatalf("task %s reply: %v", id, err)
+	}
+	o.tokens, o.model = reply.GetUsage().GetCompletionTokens(), reply.GetModel()
+	if o.tokens == 0 {
+		t.Errorf("task %s succeeded reporting zero completion tokens; nothing was actually generated", id)
+	}
+	return o
+}
+
+// history is outcome without the reply: the part of a task's story that is the
+// same whatever capability ran it — which node won, at which epoch, how many
+// attempts it cost and how long the winning one ran. It is split out because
+// the ledger is where "exactly once" is checked and the four-node suite checks
+// it over probe.echo, whose reply is not a GenerateReply; a second copy of this
+// walk would be a second definition of what the journal means.
+func (fl *fleet) history(t *testing.T, id fabric.TaskID) (outcome, []byte) {
+	t.Helper()
 	var o outcome
 	var state string
 	var errJSON sql.NullString
@@ -852,8 +872,8 @@ func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 		t.Fatalf("task %s ended %s: %s", id, state, errJSON.String)
 	}
 	if ref.Valid && ref.String != "" {
-		t.Fatalf("task %s spilled its result to the CAS; a reply of at most %d tokens should be inline",
-			id, injectTokens)
+		t.Fatalf("task %s spilled its result to the CAS; every reply in this suite is small enough "+
+			"to be inline, so the assertions below are reading the wrong column", id)
 	}
 
 	rows, err := fl.db.Query(`SELECT type, ts, epoch, payload_json FROM task_events WHERE task_id=? ORDER BY seq`,
@@ -907,15 +927,7 @@ func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 	if s, ok := started[o.epoch]; ok {
 		o.runMS = o.completedAt - s
 	}
-	var reply fabricv0.GenerateReply
-	if err := proto.Unmarshal(result, &reply); err != nil {
-		t.Fatalf("task %s reply: %v", id, err)
-	}
-	o.tokens, o.model = reply.GetUsage().GetCompletionTokens(), reply.GetModel()
-	if o.tokens == 0 {
-		t.Errorf("task %s succeeded reporting zero completion tokens; nothing was actually generated", id)
-	}
-	return o
+	return o, result
 }
 
 // drainBudget is every awaitAll's ceiling, and it is set against the suite's
