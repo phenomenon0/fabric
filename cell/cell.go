@@ -29,8 +29,8 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
-	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/apierror"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -222,11 +222,11 @@ func (l *Lease) Renew(ctx context.Context) error {
 // third of the TTL. Both the renew loop here and fabricd's leadership loop ask
 // this one question, so they answer it the same way (Rule 7).
 func Fatal(err error, until, now time.Time) bool {
-	return errors.Is(err, fabric.ErrLeaseLost) || !now.Before(until)
+	return errors.Is(err, apierror.ErrLeaseLost) || !now.Before(until)
 }
 
 func (l *Lease) lost() error {
-	return &fabric.Error{Code: "LEASE_LOST", Message: "fabric/cell: " + l.key + " was taken over"}
+	return &apierror.Error{Code: "LEASE_LOST", Message: "fabric/cell: " + l.key + " was taken over"}
 }
 
 // update is one CAS write of the current epoch at the revision this holder
@@ -570,25 +570,25 @@ func (c *Client) Ask(ctx context.Context, name string, msg proto.Message, timeou
 	raw, err := c.b.Request(ctx, bus.SubjCell(c.cell, name), b, timeout)
 	switch {
 	case errors.Is(err, bus.ErrNoResponders):
-		return nil, &fabric.Error{Code: "NOT_FOUND", Retryable: true,
+		return nil, &apierror.Error{Code: "NOT_FOUND", Retryable: true,
 			Message: "fabric/cell: no holder for " + name}
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, bus.ErrNoReply):
 		// ErrNoReply is folded in rather than surfaced: it is inproc-only (a
 		// holder past its lease drops the message instead of answering it), and
 		// over NATS the same silence is a deadline. Two codes for one event
 		// would make the transports behave differently to the caller.
-		return nil, &fabric.Error{Code: "TIMEOUT", Retryable: true, Message: "fabric/cell: " + name}
+		return nil, &apierror.Error{Code: "TIMEOUT", Retryable: true, Message: "fabric/cell: " + name}
 	case err != nil:
 		return nil, err
 	}
 	var rep fabricv0.Complete
 	if err := proto.Unmarshal(raw, &rep); err != nil {
-		return nil, &fabric.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
+		return nil, &apierror.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
 	}
 	if err := c.observe(name, rep.GetEpoch()); err != nil {
 		return nil, err
 	}
-	if e := fabric.ErrorFromProto(rep.GetError()); e != nil {
+	if e := apierror.ErrorFromProto(rep.GetError()); e != nil {
 		return nil, e
 	}
 	return rep.GetResult(), nil
@@ -600,7 +600,7 @@ func (c *Client) observe(name string, epoch uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if hi := c.seen[name]; epoch < hi {
-		return &fabric.Error{Code: "LEASE_LOST", Message: "fabric/cell: " + name +
+		return &apierror.Error{Code: "LEASE_LOST", Message: "fabric/cell: " + name +
 			" replied at epoch " + strconv.FormatUint(epoch, 10) +
 			", already saw " + strconv.FormatUint(hi, 10)}
 	}

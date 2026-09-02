@@ -18,6 +18,7 @@ import (
 
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
+	"github.com/phenomenon0/fabric/cell"
 	"github.com/phenomenon0/fabric/internal/fp"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
@@ -60,6 +61,11 @@ type Fabric struct {
 	obj   *object.Store
 	coord *sched.Coordinator
 	w     *worker.Worker
+
+	// lease is the coordinator lease this Fabric holds while it runs one
+	// (§13.1), and renewed is closed when the goroutine renewing it is gone.
+	lease   *cell.Lease
+	renewed chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -108,24 +114,32 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	f.obj = obj
 
 	if cfg.Store != "" {
-		if err := f.refuseSecondCoordinator(ctx); err != nil {
+		if err := f.leadCell(ctx); err != nil {
 			f.cancel()
 			return nil, err
 		}
 		st, err := store.Open(cfg.Store)
 		if err != nil {
 			f.cancel()
+			f.dropLease()
 			return nil, err
 		}
 		f.st = st
 		f.coord = sched.New(sched.Config{
 			Store: st, Bus: f.bus, Cell: cfg.Cell, Now: cfg.Now,
-			Interval: sched.CycleEvery, Log: cfg.Log,
+			Interval: sched.CycleEvery, CoordEpoch: f.coordEpoch(), Log: cfg.Log,
 		})
 		if err := f.coord.Start(f.ctx); err != nil {
 			f.cancel()
+			f.dropLease()
 			st.Close()
 			return nil, err
+		}
+		// After Start, because renew stops the coordinator when the lease is
+		// gone and must not race the assignment of it.
+		if f.lease != nil {
+			f.renewed = make(chan struct{})
+			go f.renew()
 		}
 	}
 
@@ -147,45 +161,100 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	return f, nil
 }
 
-// refuseSecondCoordinator keeps Open from starting an embedded coordinator on a
-// cell that already has one.
+// leadCell takes §13.1's coordinator lease before this Fabric starts placing.
 //
-// Open builds sched.Config with no CoordEpoch, so its coordinator stamps
-// coord_epoch 0 on every Assign and Cancel. §13.1 allows that on the premise
-// that "Open is one process with one coordinator by construction" — which holds
-// while the bus is this process's private one and not at all when Config.Bus is
-// a nats bus dialing a cell fabricd already runs. There the zero fails open in
-// one direction (two coordinators placing tasks on one store-backed cell, and
-// Invariant XV fencing neither, because worker.onAssign refuses only a
+// Open used to build sched.Config with no CoordEpoch, so its coordinator
+// stamped coord_epoch 0 on every Assign and Cancel. §13.1 allows that on the
+// premise that "Open is one process with one coordinator by construction" —
+// which holds while the bus is this process's private one and not at all when
+// Config.Bus is a nats bus dialing a cell fabricd already runs. There the zero
+// failed open in one direction (two coordinators placing tasks on one store,
+// and Invariant XV fencing neither, because worker.onAssign refuses only a
 // coord_epoch *below* the high-water mark) and closed in the other (every
 // worker seeded from KV at fabricd's epoch refuses every Assign this
 // coordinator sends, and the tasks silently never run).
 //
-// Refusing is the cheap half. Claiming the lease is what cmd/fabricd does and
-// it cannot be done from here: package cell imports this one for §4.2's error
-// type, so this one cannot import cell.
-func (f *Fabric) refuseSecondCoordinator(ctx context.Context) error {
+// Refusing to open when the key is live was the honest half; it left the case
+// nobody holds the key, which is two Opens racing each other at epoch 0. The
+// claim closes it, with the same CAS cmd/fabricd uses — there is one
+// coordinator lease in this system, not one per entry point.
+func (f *Fabric) leadCell(ctx context.Context) error {
 	if _, private := f.bus.(*inproc.Bus); private {
+		// A private bus has no other coordinator on it by construction, and
+		// nothing outside this process can read the epoch it would claim.
 		return nil
 	}
 	kv, ok := f.bus.(bus.KV)
 	if !ok {
 		return nil
 	}
-	e, err := kv.Get(ctx, bus.KeyCoord(f.cfg.Cell))
+	// Host and boot, like fabricd's: two Opens in sequence in one process are
+	// two leaders, and the epoch has to move between them.
+	owner := f.cfg.Node + "/" + store.NewID(f.cfg.Now())
+	l, err := cell.Claim(ctx, kv, bus.KeyCoord(f.cfg.Cell), owner, cell.LeaseTTL, f.cfg.Now)
+	if errors.Is(err, cell.ErrHeld) {
+		return &Error{Code: ErrStaleCoordinator.Code,
+			Message: fmt.Sprintf("fabric: cell %s already has a coordinator (%s)", f.cfg.Cell, holderOf(ctx, kv, f.cfg.Cell)),
+			Hint:    "open this fabric without Config.Store to join that cell as a worker"}
+	}
 	if err != nil {
-		// A key nothing wrote, a key that was deleted, or a transport that
-		// cannot answer: none of them is a live coordinator, and refusing to
-		// open on a KV hiccup would be worse than the race it prevents.
-		return nil
+		return err
+	}
+	f.lease = l
+	return nil
+}
+
+// holderOf names the holder for the refusal message. Best effort: the refusal
+// is decided by the CAS above, and a KV that will not answer this second read
+// does not turn a lost race into a won one.
+func holderOf(ctx context.Context, kv bus.KV, cellName string) string {
+	e, err := kv.Get(ctx, bus.KeyCoord(cellName))
+	if err != nil {
+		return "owner unknown"
 	}
 	var rec bus.CellRecord
-	if err := json.Unmarshal(e.Value, &rec); err != nil || !f.cfg.Now().Before(rec.Until) {
-		return nil // unreadable, or a lease whose holder is gone
+	if err := json.Unmarshal(e.Value, &rec); err != nil {
+		return "owner unknown"
 	}
-	return &Error{Code: ErrStaleCoordinator.Code,
-		Message: fmt.Sprintf("fabric: cell %s already has a coordinator (%s at epoch %d)", f.cfg.Cell, rec.Owner, rec.Epoch),
-		Hint:    "open this fabric without Config.Store to join that cell as a worker"}
+	return fmt.Sprintf("%s at epoch %d", rec.Owner, rec.Epoch)
+}
+
+// renew holds the lease for as long as this Fabric coordinates. Losing it stops
+// the coordinator and leaves the worker running: a coordinator that keeps
+// placing on a dead lease is the split brain the epoch exists to prevent, and
+// the process may still be a perfectly good worker for whoever won.
+//
+// ponytail: it does not re-claim. §13's losers watch the key and retry, which
+// is a supervisor's job for a coordinator — cmd/fabricd exits and is restarted.
+func (f *Fabric) renew() {
+	defer close(f.renewed)
+	t := time.NewTicker(cell.RenewEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-f.ctx.Done():
+			return
+		case <-t.C:
+			if err := f.lease.Renew(f.ctx); err != nil {
+				if f.ctx.Err() != nil {
+					return
+				}
+				f.cfg.Log.Error("fabric: lost the coordinator lease; this node stops placing",
+					"cell", f.cfg.Cell, "epoch", f.lease.Epoch(), "err", err)
+				f.coord.Close()
+				return
+			}
+		}
+	}
+}
+
+// coordEpoch is the epoch every Assign this coordinator sends is stamped with.
+// Zero without a lease, which is the single-process case §13.1 allows.
+func (f *Fabric) coordEpoch() uint64 {
+	if f.lease == nil {
+		return 0
+	}
+	return f.lease.Epoch()
 }
 
 // objectBus decides whether the CAS publishes what it stores (§11's transfer
@@ -210,10 +279,33 @@ func (f *Fabric) Close() error {
 	if f.coord != nil {
 		f.coord.Close()
 	}
+	f.dropLease()
 	if f.st != nil {
 		return f.st.Close()
 	}
 	return nil
+}
+
+// dropLease hands leadership back. Nothing happens if this Fabric never held
+// it, so the failure paths in Open can call it before the renew goroutine
+// exists.
+func (f *Fabric) dropLease() {
+	if f.lease == nil {
+		return
+	}
+	if f.renewed != nil {
+		// Wait for the renew goroutine first. Both see ctx.Done, but a renewal
+		// already on the wire would land *after* the release and write a live
+		// `until` at the same revision — Release reads that as a lost CAS and
+		// reports success, and the next Open gets refused for a full TTL.
+		<-f.renewed
+	}
+	// Handing the lease back rather than letting it time out is what keeps a
+	// restart from waiting out LeaseTTL before it can lead again.
+	if err := f.lease.Release(context.WithoutCancel(f.ctx)); err != nil {
+		f.cfg.Log.Warn("fabric: releasing the coordinator lease", "cell", f.cfg.Cell, "err", err)
+	}
+	f.lease = nil
 }
 
 // ---- provide -------------------------------------------------------------

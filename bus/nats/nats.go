@@ -10,6 +10,7 @@ package nats
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zeebo/blake3"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	natsgo "github.com/nats-io/nats.go"
@@ -383,8 +386,32 @@ func (b *Bus) LimitStream(ctx context.Context, subject string, maxMsgs int) erro
 		case got <= 0:
 			// A lane a receiver opened, with no bound claimed yet. Claiming it
 			// now is the producer arriving, not a second one disagreeing.
+			//
+			// Read back after the write, because the read above and this write
+			// are not one operation: two producers coming up together both see
+			// the unbounded lane a receiver created, both update, and whichever
+			// landed last silently decides the depth for both. The loser has to
+			// learn that, and ErrStreamBound is what it means (a retried
+			// ProvideStream attempt reuses the stream's name, so the racing
+			// pair is the ordinary retry, not an exotic case).
+			//
+			// ponytail: no test drives the interleaving. Two goroutines calling
+			// UpdateStream on one stream trips a data race inside
+			// nats-server v2.11.10 itself (jsAccount.tieredReservation, reached
+			// from stream.updateWithAdvisory), so a test that produced the race
+			// this guards would fail the suite on the server's bug rather than
+			// on ours. It costs one Info round trip on the branch that claims
+			// an unclaimed lane, which happens once per flow.
 			if s, err = b.js.UpdateStream(ctx, cfg); err != nil {
 				return err
+			}
+			info, err := s.Info(ctx)
+			if err != nil {
+				return err
+			}
+			if info.Config.MaxMsgs != cfg.MaxMsgs {
+				return fmt.Errorf("fabric/bus/nats: %s is bounded at %d, not %d: %w",
+					subject, info.Config.MaxMsgs, cfg.MaxMsgs, bus.ErrStreamBound)
 			}
 		default:
 			return fmt.Errorf("fabric/bus/nats: %s is bounded at %d, not %d: %w",
@@ -481,6 +508,20 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 		// forever. Five attempts over ~15 s, then JetStream stops offering it.
 		MaxDeliver: 5,
 		BackOff:    []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second},
+		// A consumer nobody is pulling from is reaped. Unsubscribe stops this
+		// process from consuming but leaves the durable object on the server,
+		// and a §12 lane is InterestPolicy + DiscardNew with the producer's
+		// MaxMsgs: an abandoned cursor keeps interest in every frame, so the
+		// lane fills to the bound, the server refuses new frames and the next
+		// producer's ErrFull retry never ends. It is a threshold and not a
+		// delete-on-unsubscribe because "a reader that was briefly away
+		// catches up" is the whole difference between this and Subscribe.
+		//
+		// ponytail: a reader that stops reading for longer than this loses its
+		// place; a resume-after-restart property longer than the grace needs
+		// the consumer name to be durable state the caller owns, which is a
+		// second protocol on this lane.
+		InactiveThreshold: consumerGrace,
 	})
 	if err != nil {
 		return nil, err
@@ -519,12 +560,39 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 	if err != nil {
 		return nil, err
 	}
-	return consumeSub{cc}, nil
+	return consumeSub{cc: cc, st: st, name: consumer}, nil
 }
 
-type consumeSub struct{ cc jetstream.ConsumeContext }
+// consumerGrace is the backstop for a consumer whose process died without
+// unsubscribing. Unsubscribe below deletes the consumer, so this only has to
+// cover a crash — generous on purpose, because a Reliable receiver's
+// backpressure is a handler that does not return, and a threshold short enough
+// to be convenient in a test would reap the cursor of a consumer that is
+// merely slow, which is the one thing §12's Reliable row promises not to do.
+const consumerGrace = 5 * time.Minute
 
-func (s consumeSub) Unsubscribe() error { s.cc.Stop(); return nil }
+type consumeSub struct {
+	cc   jetstream.ConsumeContext
+	st   jetstream.Stream
+	name string
+}
+
+// Unsubscribe stops consuming *and* deletes the durable consumer. Stopping
+// alone leaves the cursor on the server, and on an InterestPolicy + DiscardNew
+// lane a cursor nobody pulls from retains every frame: the stream fills to its
+// MaxMsgs bound, the server refuses new frames, and the next producer blocks
+// forever on a lane whose only reader is gone. It also made StreamReaders — the
+// fact ProvideStream waits on — count readers that no longer exist.
+func (s consumeSub) Unsubscribe() error {
+	s.cc.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.st.DeleteConsumer(ctx, s.name)
+	if errors.Is(err, jetstream.ErrConsumerNotFound) {
+		return nil
+	}
+	return err
+}
 
 func (b *Bus) stream(ctx context.Context, subject string) (jetstream.Stream, error) {
 	b.mu.Lock()
@@ -543,15 +611,19 @@ func (b *Bus) stream(ctx context.Context, subject string) (jetstream.Stream, err
 }
 
 // streamName turns a subject into a legal stream name: NATS allows
-// [A-Za-z0-9_-] there, and every §9.2 subject is dots and those.
+// [A-Za-z0-9_-] there, and a §9.2 subject is dots and those.
 //
-// ponytail: '.' and '_' collapse to the same character, so "evt.a.b" and
-// "evt.a_b" would name one stream. Latent — nothing in the fabric declares a
-// durable subject yet — and it goes away with the ceiling above: when phase 3
-// declares durable topics the stream name comes from the topic, not from the
-// subject string.
+// A hash and not a character filter. Punching '.' out to '_' is not injective —
+// stream "a.b" and stream "a_b" both became "S_A_B" — and two live named flows
+// sharing one JetStream stream is not a cosmetic clash: the second producer's
+// CreateStream returns ErrStreamNameAlreadyInUse, it binds to the *other*
+// flow's lane, its frames go to a subject that lane does not carry, and
+// removeStreamLater tearing down either one deletes the other's live stream and
+// everything still held in it. The same non-injectivity was fixed for the
+// durable cursor (fabric.consumerName); this is the other half of it.
 func streamName(subject string) string {
-	return strings.ToUpper(strings.NewReplacer(".", "_", "*", "X", ">", "ALL", "/", "_").Replace(subject))
+	sum := blake3.Sum256([]byte(subject))
+	return "S_" + hex.EncodeToString(sum[:16])
 }
 
 // ---- liveness (FABRIC_WORKERS) -------------------------------------------

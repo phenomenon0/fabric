@@ -53,7 +53,7 @@ func DefaultObjectDir(store string) string {
 func Put(ctx context.Context, f *Fabric, r io.Reader, schema string) (ObjectRef, error) {
 	hash, size, err := f.obj.Put(ctx, r)
 	if err != nil {
-		return ObjectRef{}, err
+		return ObjectRef{}, objectError("", err)
 	}
 	return ObjectRef{Hash: hash, Size: size, Schema: schema}, nil
 }
@@ -61,7 +61,14 @@ func Put(ctx context.Context, f *Fabric, r io.Reader, schema string) (ObjectRef,
 // Get opens an object, verifying its content against its address as it is read
 // (§11). Local CAS first, then the bus.
 func Get(ctx context.Context, f *Fabric, ref ObjectRef) (io.ReadCloser, error) {
-	return f.obj.Get(ctx, ref.Hash)
+	rc, err := f.obj.Get(ctx, ref.Hash)
+	if err != nil {
+		// Coded, like the unspill path below. §4.2 is what a caller branches
+		// on, and a Get of an object no store has was returning a bare
+		// os.ErrNotExist wrapper — an error that matches none of the thirteen.
+		return nil, objectError(ref.Hash, err)
+	}
+	return rc, nil
 }
 
 // spill is §11's rule in one place: a payload over 64 KiB is written to the CAS

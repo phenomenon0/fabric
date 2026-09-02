@@ -51,9 +51,9 @@ func openStreamer(t *testing.T, b bus.Bus, store bool) *Fabric {
 	return openStreamerAs(t, "omen", b, store)
 }
 
-// openStreamerAs names the node, because on a durable lane the node is the
-// cursor's identity (consumerName): two receivers on one node share a position,
-// two nodes each get their own copy of every frame.
+// openStreamerAs names the node, because the node is half of every subject and
+// of every worker id. It is deliberately not the identity of a durable cursor:
+// see consumerName.
 func openStreamerAs(t *testing.T, node string, b bus.Bus, store bool) *Fabric {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -235,7 +235,7 @@ func TestKeepLatestDeliversOnlyTheNewestFrame(t *testing.T) {
 			// for the newest id instead of sleeping a fixed 200 ms: the sleep
 			// was a guess that fails on a loaded machine and wastes 200 ms on
 			// every other one.
-			var reads, last int
+			var last int
 			for deadline := time.Now().Add(10 * time.Second); last != total-1 && time.Now().Before(deadline); {
 				rctx, c := context.WithTimeout(ctx, 100*time.Millisecond)
 				v, err := rx.Recv(rctx)
@@ -243,18 +243,24 @@ func TestKeepLatestDeliversOnlyTheNewestFrame(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				reads++
 				last = seq(t, v)
 			}
 			if last != total-1 {
 				t.Errorf("newest frame delivered was %d, want %d", last, total-1)
 			}
-			// One slot means one frame survives a stall. A handful is slack for
-			// frames that landed between reads; fifty would mean KeepLatest
-			// became a queue.
-			if reads > 3 {
-				t.Errorf("a 1-slot stream yielded %d frames after a stall of %d sends", reads, total)
-			}
+			// Those two are the whole of §12's row: one slot, and the frame in
+			// it is the newest. A one-slot buffer that kept the *older* frame
+			// would still deliver 50 frames in order and end on 49 only if it
+			// never had to drop one — with the reader asleep for all 50 sends
+			// it drops 49 of them, so last == 49 is exactly the claim that the
+			// arriving frame evicts the waiting one.
+			//
+			// There used to be a third assertion, a cap on how many frames the
+			// poll loop saw in total. It measured the runtime, not the policy:
+			// core NATS hands all 50 frames to the client's pending queue at
+			// once and the delivery goroutine drains them into the channel
+			// *while* the loop reads, so the count was decided by preemption
+			// and the test failed on a loaded box with nothing changed under it.
 		})
 	}
 }
@@ -424,13 +430,27 @@ func TestAStreamRefusesFramesOfAnotherType(t *testing.T) {
 // nodes are two independent readers of the same transcript.
 func TestTwoNodesEachReadEveryFrame(t *testing.T) {
 	const total = 5
+	// The second receiver is on another node in the first case and on this one
+	// in the second. The same-node case is the ordinary one — two goroutines of
+	// a single fabricd reading one named flow — and it was the broken one: the
+	// durable cursor was keyed on (node, stream), so both receivers bound to
+	// one consumer and JetStream gave each of them about half the frames, with
+	// no error on either side, while bus/inproc gave both of them everything.
+	for _, node := range []string{"depths-mac", "omen"} {
+		t.Run(node, func(t *testing.T) {
+			twoReceiversEachReadEveryFrame(t, node, total)
+		})
+	}
+}
+
+func twoReceiversEachReadEveryFrame(t *testing.T, node string, total int) {
 	for _, tp := range transports {
 		t.Run(tp.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			b := tp.open(t)
 			one := openStreamerAs(t, "omen", b, false)
-			two := openStreamerAs(t, "depths-mac", b, false)
+			two := openStreamerAs(t, node, b, false)
 			pol := StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 8}
 
 			rx1, err := Stream[*fabricv0.Envelope](ctx, one, "transcript", pol)
@@ -456,7 +476,7 @@ func TestTwoNodesEachReadEveryFrame(t *testing.T) {
 			if err := tx.Close(); err != nil {
 				t.Fatal(err)
 			}
-			for name, rx := range map[string]Receiver[*fabricv0.Envelope]{"omen": rx1, "depths-mac": rx2} {
+			for name, rx := range map[string]Receiver[*fabricv0.Envelope]{"first": rx1, "second": rx2} {
 				for i := range total {
 					v, err := rx.Recv(ctx)
 					if err != nil {
@@ -951,15 +971,18 @@ func TestAFinishedStreamIsDeletedFromTheTransport(t *testing.T) {
 	}
 }
 
-// Open with a Store starts a coordinator, and that coordinator stamps
-// coord_epoch 0 on every Assign because Open has no lease to take an epoch
-// from. §13.1 allows the zero on the premise that "Open is one process with one
-// coordinator by construction", which stops being true the moment Config.Bus is
-// a shared transport: two coordinators then place onto one cell and Invariant
-// XV fences neither, because a worker refuses only an epoch *below* its
-// high-water mark. Refusing to open is the honest half of the fix — claiming
-// the lease is what cmd/fabricd is for.
-func TestOpenRefusesToBeASecondCoordinator(t *testing.T) {
+// Open with a Store starts a coordinator, and §13.1 gives a cell exactly one.
+// It used to take the role by starting: no lease, so coord_epoch 0 on every
+// Assign, which is allowed only on the premise that "Open is one process with
+// one coordinator by construction". That stops being true the moment Config.Bus
+// is a shared transport — two coordinators place onto one cell and Invariant XV
+// fences neither, because a worker refuses only an epoch *below* its high-water
+// mark, and 0 is below nothing.
+//
+// So Open claims the same lease cmd/fabricd claims, on the same key, and
+// leadership is decided by the KV's CAS rather than by which process started
+// first.
+func TestOpenLeadsACellOnlyByHoldingItsLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// Not *inproc.Bus: a private in-process bus has no other coordinator on it
@@ -1009,6 +1032,35 @@ func TestOpenRefusesToBeASecondCoordinator(t *testing.T) {
 	if err := open(t); err != nil {
 		t.Fatalf("Open onto a cell whose coordinator's lease expired = %v, want success", err)
 	}
+
+	// And that Open took the lease rather than merely finding it free. Two
+	// Opens racing an empty key is the case refusing alone never covered: both
+	// find nothing, both lead, and both stamp coord_epoch 0, which no worker
+	// can tell apart (Invariant XV fences only a *lower* epoch).
+	e, err = b.Get(ctx, bus.KeyCoord("home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held bus.CellRecord
+	if err := json.Unmarshal(e.Value, &held); err != nil {
+		t.Fatal(err)
+	}
+	if held.Epoch <= 7 {
+		t.Errorf("coord epoch after a takeover = %d, want above the 7 the dead holder had", held.Epoch)
+	}
+	if !strings.HasPrefix(held.Owner, "omen/") {
+		t.Errorf("coord owner = %q, want this node's; the lease was not claimed", held.Owner)
+	}
+	if !now.Before(held.Until) {
+		t.Errorf("the claimed lease is already expired at %v", held.Until)
+	}
+	// Which the next Open now loses to, without anybody having written the key
+	// by hand.
+	err = open(t)
+	if !errors.As(err, &fe) || fe.Code != ErrStaleCoordinator.Code {
+		t.Fatalf("a second Open against the coordinator the first one became = %v, want %s",
+			err, ErrStaleCoordinator.Code)
+	}
 }
 
 // A receiver that closed itself must not report io.EOF. End-of-stream is the
@@ -1039,26 +1091,251 @@ func TestClosingAReceiverIsNotEndOfStream(t *testing.T) {
 	}
 }
 
-// A durable cursor's identity is (node, stream), and NATS allows no '.', '*',
-// '>' or '/' in a durable name. Punching those through a character filter is
-// not injective: node "a_b" + stream "c" and node "a" + stream "b_c" both
-// became "s_a_b_c", which is two nodes silently sharing one cursor and each
-// seeing half the frames — the exact fan-out failure
-// TestTwoNodesEachReadEveryFrame exists to prevent, reappearing only for names
-// no test happens to use.
+// A durable cursor's identity is the receiver, and NATS allows no '.', '*', '>'
+// or '/' in a durable name. Punching those through a character filter is not
+// injective: node "a_b" + stream "c" and node "a" + stream "b_c" both became
+// "s_a_b_c", which is two receivers silently sharing one cursor and each seeing
+// half the frames — the exact fan-out failure TestTwoNodesEachReadEveryFrame
+// exists to prevent, reappearing only for names no test happens to use.
+//
+// The last two rows are the same node and stream twice: two receivers opened
+// with identical names are still two readers, which is what the uniquifier is
+// for.
 func TestTwoStreamsNeverShareADurableCursor(t *testing.T) {
-	seen := map[string][2]string{}
-	for _, p := range [][2]string{
-		{"a_b", "c"}, {"a", "b_c"}, {"a", "b.c"}, {"a.b", "c"}, {"", "a_b_c"},
+	seen := map[string][3]string{}
+	for _, p := range [][3]string{
+		{"a_b", "c", "1"}, {"a", "b_c", "1"}, {"a", "b.c", "1"}, {"a.b", "c", "1"}, {"", "a_b_c", "1"},
+		{"omen", "transcript", "1"}, {"omen", "transcript", "2"},
 	} {
-		n := consumerName(p[0], p[1])
+		n := consumerName(p[0], p[1], p[2])
 		if strings.ContainsAny(n, ".*>/ ") {
-			t.Fatalf("consumer name %q for (%q, %q) is not a legal durable name", n, p[0], p[1])
+			t.Fatalf("consumer name %q for %v is not a legal durable name", n, p)
 		}
 		if prev, dup := seen[n]; dup {
-			t.Fatalf("(%q, %q) and (%q, %q) share the cursor %q; one of the two nodes reads half the stream",
-				prev[0], prev[1], p[0], p[1], n)
+			t.Fatalf("%v and %v share the cursor %q; one of the two receivers reads half the stream", prev, p, n)
 		}
 		seen[n] = p
+	}
+}
+
+// §12 gives BestEffort two backpressure rows and they are not the same rule at
+// a different depth: KeepLatest keeps one frame, DropOldest keeps Buffer of
+// them. The row had no test that could fail — TestKeepLatestDeliversOnlyTheNewestFrame
+// pins depth 1, and every other DropOldest stream in this file has a reader
+// that keeps up, so a DropOldest that silently blocked, or that dropped the
+// arriving frame instead of the waiting one, passed everything.
+//
+// This half is the producer's: BestEffort never blocks. A stalled reader and a
+// buffer of 8 means 42 of the 50 sends have nowhere to put their frame, and
+// each one still has to return.
+func TestDropOldestNeverBlocksTheProducer(t *testing.T) {
+	const total, buffer = 50, 8
+	for _, tp := range transports {
+		t.Run(tp.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			f := openStreamer(t, tp.open(t), false)
+			pol := StreamPolicy{Reliability: BestEffort, Backpressure: DropOldest, Buffer: buffer}
+
+			rx, err := Stream[*fabricv0.Envelope](ctx, f, "cast", pol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rx.Close()
+			tx, err := Broadcast[*fabricv0.Envelope](f, "cast", pol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cap(rx.(*receiver[*fabricv0.Envelope]).ch); got != buffer {
+				t.Fatalf("a DropOldest stream with Buffer %d buffers %d frames", buffer, got)
+			}
+			for i := range total {
+				// Per send, not for the whole loop: a Block policy on this lane
+				// would stop on the ninth frame and this deadline is what tells
+				// that apart from a slow machine.
+				sctx, c := context.WithTimeout(ctx, 5*time.Second)
+				err := tx.Send(sctx, frame(i))
+				c()
+				if err != nil {
+					t.Fatalf("send %d of %d: %v (BestEffort never blocks on a full buffer)", i, total, err)
+				}
+			}
+			// And the newest frame is still there to be read, in order: a lane
+			// that dropped the arriving frame instead of the oldest one would
+			// have stopped at 7.
+			var last int
+			for deadline := time.Now().Add(10 * time.Second); last != total-1 && time.Now().Before(deadline); {
+				rctx, c := context.WithTimeout(ctx, 100*time.Millisecond)
+				v, err := rx.Recv(rctx)
+				c()
+				if err != nil {
+					continue
+				}
+				if n := seq(t, v); n < last {
+					t.Fatalf("frame %d arrived after %d; dropping must not reorder", n, last)
+				} else {
+					last = n
+				}
+			}
+			if last != total-1 {
+				t.Errorf("newest frame delivered was %d, want %d", last, total-1)
+			}
+		})
+	}
+}
+
+// The other half, which frames are dropped, asserted without a transport in the
+// way. Over core NATS the delivery goroutine drains into the buffer while the
+// reader reads, so "how many frames survived a stall" is a fact about the
+// scheduler; the rule itself — an arriving frame evicts the oldest waiting one,
+// never itself, never one out of the middle — is a property of the receiver, so
+// it is asserted on the receiver.
+func TestDropOldestDiscardsTheOldestFrame(t *testing.T) {
+	const total, buffer = 50, 8
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f := openStreamer(t, inproc.New(), false)
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, "cast",
+		StreamPolicy{Reliability: BestEffort, Backpressure: DropOldest, Buffer: buffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	r := rx.(*receiver[*fabricv0.Envelope])
+	// No producer on this subject, so the buffer holds exactly what is pushed.
+	for i := range total {
+		if err := r.push(frame(i)); err != nil {
+			t.Fatalf("push %d: %v", i, err)
+		}
+	}
+	var got []int
+	for range buffer {
+		v, err := rx.Recv(ctx)
+		if err != nil {
+			t.Fatalf("recv after %v: %v", got, err)
+		}
+		got = append(got, seq(t, v))
+	}
+	for i, n := range got {
+		if want := total - buffer + i; n != want {
+			t.Fatalf("a full DropOldest buffer held %v, want the newest %d frames %d..%d",
+				got, buffer, total-buffer, total-1)
+		}
+	}
+}
+
+// A Reliable lane is InterestPolicy + DiscardNew at the producer's Buffer, so
+// every durable consumer bound to it holds every frame until it acks. A
+// receiver that closed and left its consumer behind therefore holds the lane
+// for everyone: it fills to MaxMsgs, the server refuses the next frame, and a
+// producer that has never met that reader blocks until its context ends. One
+// abandoned reader wedges the flow permanently — the receiver is gone, so
+// nothing will ever ack — and this is the shape it takes in a program: a task
+// finishes, its caller's stream closes, and the next task on the same
+// capability cannot send.
+//
+// nats only: the wedge is JetStream's retention, and bus/inproc has no durable
+// queue to wedge.
+func TestAClosedReaderDoesNotWedgeTheLane(t *testing.T) {
+	const buffer = 4
+	const total = 5 * buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	f := openStreamer(t, transports[1].open(t), false)
+	pol := StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: buffer}
+
+	gone, err := Stream[*fabricv0.Envelope](ctx, f, "transcript", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gone.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, "transcript", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	tx, err := Broadcast[*fabricv0.Envelope](f, "transcript", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan int, total)
+	go func() {
+		for {
+			v, err := rx.Recv(ctx)
+			if err != nil {
+				return
+			}
+			read <- seq(t, v)
+		}
+	}()
+	for i := range total {
+		// Comfortably longer than a live consumer needs and far shorter than
+		// the test's own deadline: with the cursor left behind, the fifth send
+		// is the one that never lands.
+		sctx, c := context.WithTimeout(ctx, 10*time.Second)
+		err := tx.Send(sctx, frame(i))
+		c()
+		if err != nil {
+			t.Fatalf("send %d of %d: %v (a closed reader still holds the lane at its %d-frame bound)",
+				i, total, err, buffer)
+		}
+	}
+	for i := range total {
+		select {
+		case n := <-read:
+			if n != i {
+				t.Fatalf("frame %d arrived where %d was expected", n, i)
+			}
+		case <-ctx.Done():
+			t.Fatalf("only %d of %d frames arrived", i, total)
+		}
+	}
+}
+
+// Two flows whose names differ only in a character JetStream will not take in a
+// stream name. They are different streams, and mapping both onto one name meant
+// the second flow bound to the first one's stream — a subject filter it does
+// not match, so its reader waits forever while its producer's frames land in a
+// stream nobody is reading. Closing either flow then deleted the shared stream
+// out from under the other.
+func TestTwoFlowsWithSimilarNamesDoNotShareAStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	f := openStreamer(t, transports[1].open(t), false)
+	pol := StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 8}
+
+	names := []string{"cam.left", "cam_left"}
+	rx := make([]Receiver[*fabricv0.Envelope], len(names))
+	tx := make([]Sender[*fabricv0.Envelope], len(names))
+	for i, n := range names {
+		var err error
+		if rx[i], err = Stream[*fabricv0.Envelope](ctx, f, n, pol); err != nil {
+			t.Fatalf("read end of %q: %v", n, err)
+		}
+		defer rx[i].Close()
+		if tx[i], err = Broadcast[*fabricv0.Envelope](f, n, pol); err != nil {
+			t.Fatalf("write end of %q: %v", n, err)
+		}
+	}
+	// Frame i on flow i, so a receiver reading the wrong stream reads the wrong
+	// number rather than merely reading nothing.
+	for i := range names {
+		if err := tx[i].Send(ctx, frame(i)); err != nil {
+			t.Fatalf("send on %q: %v", names[i], err)
+		}
+	}
+	for i, n := range names {
+		rctx, c := context.WithTimeout(ctx, 20*time.Second)
+		v, err := rx[i].Recv(rctx)
+		c()
+		if err != nil {
+			t.Fatalf("recv on %q: %v", n, err)
+		}
+		if got := seq(t, v); got != i {
+			t.Fatalf("%q delivered frame %d, which was sent on %q", n, got, names[got])
+		}
 	}
 }

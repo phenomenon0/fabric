@@ -126,16 +126,21 @@ func TestSentinelCodesAreTheSpecVocabulary(t *testing.T) {
 }
 
 // declaredSentinelCodes reads the Code of every package-level `= &Error{...}`
-// across every non-test file in the package (packageFiles, types_test.go).
+// across every non-test file of the package that declares them — which is
+// internal/apierror, not this one: the root re-exports the sentinels as aliases
+// so that package cell can raise §4.2 codes without importing the root (see
+// errors.go). The guard has to read the definitions, and an alias is not one.
 // Reflection cannot enumerate package variables, and a hand-kept slice would be
 // the same tautology as counting the table above. Scanning the package rather
 // than errors.go alone is load-bearing: verified that a fourteenth sentinel
 // declared in a second file, or written positionally so it carries no `Code:`
 // key, passed the single-file version of this guard clean.
+const sentinelDir = "internal/apierror"
+
 func declaredSentinelCodes(t *testing.T) []string {
 	t.Helper()
 	var codes []string
-	for _, f := range packageFiles(t) {
+	for _, f := range packageFiles(t, sentinelDir) {
 		for _, d := range f.Decls {
 			gd, ok := d.(*ast.GenDecl)
 			if !ok || gd.Tok != token.VAR {

@@ -31,7 +31,13 @@ func TestAddressIsTheCowrieMultihash(t *testing.T) {
 	if !object.Valid(want) {
 		t.Fatal("Valid rejected a real address")
 	}
+	// Uppercase hex included: it decodes to the same digest, so accepting it
+	// gives one object two addresses — two files in the CAS, two entries in
+	// the object store, and Has() answering no about a blob this node holds
+	// under the other spelling. §11 names one encoding.
 	for _, bad := range []string{"", "1220", strings.Repeat("z", 68), "../../etc/passwd",
+		"1220E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+		"1220e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852B855",
 		"0011e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"} {
 		if object.Valid(bad) {
 			t.Errorf("Valid(%q) = true; an address becomes a path, so a non-address must never reach the filesystem", bad)
@@ -94,18 +100,102 @@ func TestGetOfATamperedFileFails(t *testing.T) {
 	if err := os.WriteFile(path, []byte("the fake payload"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.GetBytes(t.Context(), addr); !errors.Is(err, object.ErrMismatch) {
-		t.Fatalf("GetBytes of a tampered object = %v, want ErrMismatch", err)
-	}
-	// The streaming reader must fail too, and at the end rather than never:
-	// a caller that reads to EOF has been told it has the whole object.
+	// The streaming reader must fail, and at the end rather than never: a
+	// caller that reads to EOF has been told it has the whole object.
 	rc, err := s.Get(t.Context(), addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rc.Close()
 	if _, err := io.Copy(io.Discard, rc); !errors.Is(err, object.ErrMismatch) {
 		t.Fatalf("streamed read of a tampered object = %v, want ErrMismatch", err)
+	}
+	rc.Close()
+	// Reading it also unlinked it: a store with no bus behind it cannot heal,
+	// so all it can do is stop answering with bytes it has proved are wrong.
+	// The next read is a miss rather than a second ErrMismatch.
+	if s.Has(addr) {
+		t.Fatal("a file that failed verification is still in the CAS; Get will keep serving it")
+	}
+	if err := os.WriteFile(path, []byte("the fake payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetBytes(t.Context(), addr); !errors.Is(err, object.ErrMismatch) {
+		t.Fatalf("GetBytes of a tampered object = %v, want ErrMismatch", err)
+	}
+}
+
+// The same corruption on a node that has a bus behind it. This is the case that
+// actually happens — a worker's cache of an object the object store still holds
+// — and it used to be terminal: Get answers out of the local directory whenever
+// the file is there, so the good copy one hop away was unreachable forever,
+// Has() went on advertising the address, and §8's locality term then *preferred*
+// the one node that could not serve it. Every task routed to it failed with a
+// non-retryable SCHEMA_MISMATCH (worker.ObjectFetchError), which is a permanent
+// wrong answer produced by a cache.
+func TestACorruptCachedObjectHealsFromTheBus(t *testing.T) {
+	b := inproc.New()
+	dir := t.TempDir()
+	src, err := object.Open(t.TempDir(), b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := object.Open(dir, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("the real payload")
+	addr, _, err := src.PutBytes(t.Context(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.GetBytes(t.Context(), addr); err != nil {
+		t.Fatal(err)
+	}
+	// Rot in dst's cache, under the right name and the same length, which is
+	// what silent corruption looks like.
+	if err := os.WriteFile(filepath.Join(dir, addr[4:6], addr), []byte("the fake payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.GetBytes(t.Context(), addr)
+	if err != nil {
+		t.Fatalf("GetBytes over a corrupt cache = %v, want the object store's copy", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("GetBytes returned %q, want %q", got, payload)
+	}
+}
+
+// A peer that answers with bytes that are not the ones asked for must not leave
+// them in the CAS. The fetch path used to write whatever arrived under the
+// address it wanted and only then compare, so one bad answer poisoned the cache
+// permanently — a store that had never held the object now reads as if it did.
+func TestBytesServedUnderTheWrongAddressAreNotCached(t *testing.T) {
+	b := inproc.New()
+	dir := t.TempDir()
+	s, err := object.Open(dir, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The object store holds the wrong bytes under this name. Nothing in §11
+	// stops that: PutObject takes the name from its caller, so one buggy or
+	// hostile publisher is enough.
+	addr := object.Address([]byte("the real payload"))
+	if err := b.PutObject(t.Context(), addr, strings.NewReader("not the payload")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetBytes(t.Context(), addr); !errors.Is(err, object.ErrMismatch) {
+		t.Fatalf("GetBytes from a lying peer = %v, want ErrMismatch", err)
+	}
+	if s.Has(addr) {
+		t.Fatal("the wrong bytes were cached under the address they are not; every later " +
+			"read of this object on this node returns them")
+	}
+	// And not under their own address either. A fetch is not a Put: nobody
+	// asked this node to hold "not the payload", so writing it means one bad
+	// answer per bogus reference accumulates in a directory nothing evicts,
+	// and Hashes() — the advert's locality summary — starts offering it.
+	if held, err := s.Hashes(); err != nil || len(held) != 0 {
+		t.Fatalf("the CAS holds %v after a failed fetch (err %v), want nothing", held, err)
 	}
 }
 

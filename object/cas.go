@@ -65,9 +65,20 @@ func addressOf(digest []byte) string {
 // Callers check it before touching the filesystem: the address becomes a path,
 // so a value that is not 68 hex characters is a path traversal waiting to be
 // written, not merely a lookup that will miss.
+// Lowercase only, because Address emits only lowercase and a content address
+// has to be canonical: hex.DecodeString accepts "A-F", so an uppercase variant
+// used to pass here, miss its own file on a case-sensitive filesystem, be
+// fetched from the bus, land under the lowercase name and come back as
+// ErrMismatch — a non-retryable SCHEMA_MISMATCH ("the bytes under this address
+// are not the bytes it names") for what is only a spelling.
 func Valid(s string) bool {
 	if len(s) != 2*(2+sha256.Size) {
 		return false
+	}
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'F' {
+			return false
+		}
 	}
 	raw, err := hex.DecodeString(s)
 	return err == nil && raw[0] == multihashPrefix[0] && raw[1] == multihashPrefix[1]
@@ -143,7 +154,15 @@ func (s *Store) Put(ctx context.Context, r io.Reader) (string, uint64, error) {
 }
 
 // putLocal is the write half without the publish.
-func (s *Store) putLocal(r io.Reader) (string, uint64, error) {
+func (s *Store) putLocal(r io.Reader) (string, uint64, error) { return s.putExpecting(r, "") }
+
+// putExpecting is putLocal with an address the bytes must turn out to have.
+// want == "" takes whatever arrives, which is what a local Put means; a fetch
+// from the bus names the address it asked for, so a peer serving the wrong blob
+// under the right name leaves nothing behind. It used to be committed under its
+// own (correct) address before the caller compared, which cached junk a peer
+// sent and then advertised it to the cell from this node's bloom.
+func (s *Store) putExpecting(r io.Reader, want string) (string, uint64, error) {
 	tmp, err := os.CreateTemp(s.dir, "put-*")
 	if err != nil {
 		return "", 0, err
@@ -155,10 +174,21 @@ func (s *Store) putLocal(r io.Reader) (string, uint64, error) {
 		tmp.Close()
 		return "", 0, err
 	}
+	// Flushed before the rename, not after it. The rename is what publishes the
+	// file, and on a crash between the two a reader finds a file named after
+	// content the disk never received — which Has() then advertises and Get
+	// serves as ErrMismatch forever.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", 0, err
+	}
 	if err := tmp.Close(); err != nil {
 		return "", 0, err
 	}
 	addr := addressOf(h.Sum(nil))
+	if want != "" && addr != want {
+		return addr, uint64(n), nil // the temp file is removed by the defer
+	}
 	dst := s.path(addr)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", 0, err
@@ -204,7 +234,7 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	}
 	f, err := os.Open(s.path(addr))
 	if err == nil {
-		return &verifier{f: f, h: sha256.New(), want: addr}, nil
+		return &verifier{f: f, h: sha256.New(), want: addr, bad: s.forget}, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -216,7 +246,7 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	got, _, err := s.putLocal(rc)
+	got, _, err := s.putExpecting(rc, addr)
 	rc.Close()
 	if err != nil {
 		return nil, err
@@ -228,7 +258,20 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &verifier{f: f, h: sha256.New(), want: addr}, nil
+	return &verifier{f: f, h: sha256.New(), want: addr, bad: s.forget}, nil
+}
+
+// forget unlinks a local file that did not hash to its own name. A corrupt CAS
+// entry is otherwise permanent: Get answers out of the local directory whenever
+// the file exists, so it never reaches the bus copy that is sitting there
+// intact, Has() keeps advertising the address in this node's locality bloom,
+// and §8's placement then *prefers* the one node that cannot serve it — with
+// ObjectFetchError making every one of those tasks a non-retryable
+// SCHEMA_MISMATCH. Removing it turns all of that into one failed read.
+func (s *Store) forget(addr string) {
+	if Valid(addr) {
+		_ = os.Remove(s.path(addr))
+	}
 }
 
 // maxBytes is the ceiling on GetBytes. An address proves what the bytes are,
@@ -250,7 +293,21 @@ var maxBytes int64 = 256 << 20
 var ErrTooLarge = errors.New("fabric/object: object is larger than a message may carry")
 
 // GetBytes is Get read to the end, which is also where verification happens.
+//
+// A local file that failed verification has been unlinked by the time the error
+// comes back (Store.forget), so one retry is the difference between "this node's
+// copy is corrupt" and "this object is unreadable": the second attempt misses
+// locally and fetches the good bytes the object store still holds. Once, and
+// only with a bus — a second failure is the object, not the cache.
 func (s *Store) GetBytes(ctx context.Context, addr string) ([]byte, error) {
+	b, err := s.getBytes(ctx, addr)
+	if errors.Is(err, ErrMismatch) && s.bus != nil {
+		return s.getBytes(ctx, addr)
+	}
+	return b, err
+}
+
+func (s *Store) getBytes(ctx context.Context, addr string) ([]byte, error) {
 	rc, err := s.Get(ctx, addr)
 	if err != nil {
 		return nil, err
@@ -276,6 +333,9 @@ type verifier struct {
 	h    hash.Hash
 	want string
 	done bool
+	// bad is called once, with the address, when the bytes turn out not to be
+	// the ones the address names.
+	bad func(string)
 }
 
 func (v *verifier) Read(p []byte) (int, error) {
@@ -286,6 +346,9 @@ func (v *verifier) Read(p []byte) (int, error) {
 	if errors.Is(err, io.EOF) && !v.done {
 		v.done = true
 		if got := addressOf(v.h.Sum(nil)); got != v.want {
+			if v.bad != nil {
+				v.bad(v.want)
+			}
 			return n, fmt.Errorf("fabric/object: %s reads as %s: %w", v.want, got, ErrMismatch)
 		}
 	}

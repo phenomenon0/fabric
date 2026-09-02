@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -172,9 +173,9 @@ func TestStateAndEventVocabulariesMatchTheSpec(t *testing.T) {
 // ponytail: two walkers over this one parse is the ceiling. When phase 1 adds a
 // third vocabulary (§7's queue names), extend one of them — do not write a
 // third walker.
-func packageFiles(t *testing.T) []*ast.File {
+func packageFiles(t *testing.T, dir string) []*ast.File {
 	t.Helper()
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("read package dir: %v", err)
 	}
@@ -185,14 +186,14 @@ func packageFiles(t *testing.T) []*ast.File {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
 		files = append(files, f)
 	}
 	if len(files) == 0 {
-		t.Fatal("no non-test .go files found; the vocabulary guards are reading the wrong directory")
+		t.Fatalf("no non-test .go files in %s; the vocabulary guards are reading the wrong directory", dir)
 	}
 	return files
 }
@@ -202,7 +203,7 @@ func packageFiles(t *testing.T) []*ast.File {
 func declaredConsts(t *testing.T, prefix string) []string {
 	t.Helper()
 	var names []string
-	for _, f := range packageFiles(t) {
+	for _, f := range packageFiles(t, ".") {
 		for _, d := range f.Decls {
 			gd, ok := d.(*ast.GenDecl)
 			if !ok || gd.Tok != token.CONST {

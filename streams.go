@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zeebo/blake3"
@@ -16,6 +15,7 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/internal/fp"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/store"
 	"github.com/phenomenon0/fabric/worker"
 )
 
@@ -219,9 +219,18 @@ func (s *sender[T]) Send(ctx context.Context, v T) error {
 		// above is already recorded.
 		payload, ref, err = s.f.spill(ctx, b)
 		if err != nil {
-			return err
+			// Coded like every other branch of this function: a CAS write that
+			// failed reaches the handler as one of §4.2's thirteen, not as a
+			// bare filesystem error on a lane where streamErr codes the rest.
+			return objectError("", err)
 		}
 	}
+	// ponytail: bus/inproc has no maximum payload, so an oversized BestEffort
+	// frame is delivered there and refused over NATS (a non-retryable
+	// SCHEMA_MISMATCH from streamErr). Stated rather than equalised: the
+	// ceiling is the transport's, the frame is droppable by policy, and giving
+	// the in-process bus an invented limit would make every laptop run refuse
+	// frames that its own wire can carry.
 	return s.publish(ctx, &fabricv0.Envelope{
 		Kind: fabricv0.Kind_STREAM, Capability: s.name, TypeName: s.typeName,
 		SchemaFp: s.fp, Payload: payload, PayloadRef: ref, Caller: s.f.w.ID(),
@@ -307,7 +316,7 @@ func Stream[T proto.Message](ctx context.Context, f *Fabric, name string, pol St
 	var sub bus.Sub
 	var err error
 	if pol.Reliability == Reliable {
-		sub, err = f.bus.DurableSubscribe(subject, consumerName(f.cfg.Node, name), r.deliver)
+		sub, err = f.bus.DurableSubscribe(subject, consumerName(f.cfg.Node, name, store.NewID(f.cfg.Now())), r.deliver)
 	} else {
 		sub, err = f.bus.Subscribe(subject, "", func(m bus.Msg) {
 			if err := r.deliver(m); err != nil {
@@ -323,20 +332,26 @@ func Stream[T proto.Message](ctx context.Context, f *Fabric, name string, pol St
 	return r, nil
 }
 
-// consumerName is the durable cursor's identity. It is per node and per stream
-// because that is what owns the position: two processes on one node reading the
-// same Reliable stream share a cursor, while a second *node* gets its own copy
-// of every frame (bus/nats declares the lane with interest retention, not as a
-// work queue, so a named flow has any number of receivers — §4).
+// consumerName is the durable cursor's identity. It is per *receiver*: the
+// position belongs to the Stream[T] that reads it, so the uniquifier is what
+// makes two receivers two readers.
 //
-// A hash of the pair rather than the two names punched through a character
-// filter: NATS allows no '.', '*', '>' or '/' in a durable name, and replacing
-// each with '_' is not injective — node "a_b" + stream "c" and node "a" +
-// stream "b_c" both became "s_a_b_c", which is two nodes silently sharing one
-// cursor and each seeing half the frames. That is the exact fan-out bug
-// TestTwoNodesEachReadEveryFrame exists to prevent.
-func consumerName(node, stream string) string {
-	sum := blake3.Sum256([]byte(node + "\x00" + stream))
+// It was (node, stream), which made every receiver in one process share one
+// cursor and split the frames between them — two goroutines of one fabricd
+// each reading half a transcript, with no error on either side, while the same
+// program on bus/inproc gave both of them everything (Invariant VII). §12 asks
+// for interest retention and explicit ack on this lane and for no
+// resume-after-restart property, which is the only thing the shared name
+// bought; a receiver that closes deletes its cursor (bus/nats
+// consumeSub.Unsubscribe), so the extra cursors are not left behind either.
+//
+// A hash rather than the names punched through a character filter: NATS allows
+// no '.', '*', '>' or '/' in a durable name, and replacing each with '_' is not
+// injective — node "a_b" + stream "c" and node "a" + stream "b_c" both became
+// "s_a_b_c", which is two receivers silently sharing one cursor for names no
+// test happened to use.
+func consumerName(node, stream, uniq string) string {
+	sum := blake3.Sum256([]byte(node + "\x00" + stream + "\x00" + uniq))
 	return "s_" + hex.EncodeToString(sum[:16])
 }
 
@@ -353,10 +368,21 @@ type receiver[T proto.Message] struct {
 	done   chan struct{}
 	once   sync.Once
 
-	// handed records that at least one frame has been given to the caller. It
-	// is what makes an epoch bump unrecoverable: a drained buffer can be
-	// silently replaced, a frame the caller already read cannot.
-	handed atomic.Bool
+	// gone counts frames pushed into the buffer that this receiver has not
+	// taken back out of it, so once drain has emptied the buffer what is left
+	// is exactly the frames the caller holds or is inside Recv taking. That is
+	// what makes an epoch bump unrecoverable: a drained buffer can be silently
+	// replaced, a frame the caller already read cannot.
+	//
+	// A count kept by the delivery side rather than a flag Recv sets, because
+	// Recv takes the frame off the channel and *then* would set the flag: an
+	// epoch bump in that window drained an empty buffer, read the flag as
+	// false and let the caller keep a superseded frame and read the winning
+	// attempt's frames straight after it — the two attempts concatenated,
+	// which is exactly what the epoch is on the frame to prevent. push and
+	// drain both run under dmu, and every frame that left the channel any
+	// other way is a frame the caller has.
+	gone int64
 
 	// emu guards err, and is deliberately not dmu: deliver holds dmu while it
 	// blocks in push, and Close has to be able to end the stream from under it.
@@ -432,7 +458,7 @@ func (r *receiver[T]) deliver(m bus.Msg) error {
 		// two attempts concatenated. That is the silent data corruption the
 		// epoch is on the frame to prevent, so it is said out loud instead: the
 		// prefix already read is void and the caller has to start again.
-		if r.handed.Load() {
+		if r.gone > 0 {
 			r.fail(&Error{Code: ErrLeaseLost.Code, Retryable: true,
 				Message: "fabric: stream " + r.name + " restarted at a new attempt",
 				Hint:    "the frames already read belong to an attempt that lost its lease; discard them and re-open the stream"})
@@ -498,10 +524,13 @@ func (r *receiver[T]) failure() error {
 	return io.EOF
 }
 
+// drain empties the buffer. Every frame it takes back is one the caller never
+// saw, so it is not counted against gone.
 func (r *receiver[T]) drain() {
 	for {
 		select {
 		case <-r.ch:
+			r.gone--
 		default:
 			return
 		}
@@ -519,6 +548,7 @@ func (r *receiver[T]) push(v T) error {
 	if r.pol.Backpressure == Block {
 		select {
 		case r.ch <- v:
+			r.gone++
 			return nil
 		case <-r.done:
 			return errors.New("fabric: receiver closed")
@@ -527,6 +557,7 @@ func (r *receiver[T]) push(v T) error {
 	for {
 		select {
 		case r.ch <- v:
+			r.gone++
 			return nil
 		case <-r.done:
 			return errors.New("fabric: receiver closed")
@@ -537,6 +568,7 @@ func (r *receiver[T]) push(v T) error {
 		// only the newest" and "drop the oldest" are the same rule at depth 1.
 		select {
 		case <-r.ch:
+			r.gone--
 		default:
 		}
 	}
@@ -546,13 +578,11 @@ func (r *receiver[T]) Recv(ctx context.Context) (T, error) {
 	var zero T
 	select {
 	case v := <-r.ch:
-		r.handed.Store(true)
 		return v, nil
 	default:
 	}
 	select {
 	case v := <-r.ch:
-		r.handed.Store(true)
 		return v, nil
 	case <-ctx.Done():
 		// A caller that cancelled its own context is not a stream that timed
@@ -570,7 +600,6 @@ func (r *receiver[T]) Recv(ctx context.Context) (T, error) {
 		// Reliable lane exists to rule out.
 		select {
 		case v := <-r.ch:
-			r.handed.Store(true)
 			return v, nil
 		default:
 		}
@@ -641,26 +670,34 @@ func (f *Fabric) waitForReader(ctx context.Context, name string) error {
 		return nil
 	}
 	subject := bus.SubjStream(f.cfg.Cell, name)
-	deadline := f.cfg.Now().Add(streamReaderWait)
+	// One clock for both halves. It was cfg.Now for the deadline and real time
+	// for the poll, which is two clocks that only agree by accident: a fabric
+	// opened with a frozen fake clock spun on real 20 ms ticks until the
+	// attempt died, and one fast-forwarded past the deadline gave up on the
+	// first poll before any reader could possibly have subscribed. This wait is
+	// a real-time bound on a real transport's API round trips, so it is real
+	// time on both sides.
+	wctx, cancel := context.WithTimeout(ctx, streamReaderWait)
+	defer cancel()
 	for {
-		n, err := rd.StreamReaders(ctx, subject)
-		if err != nil {
-			return streamErr(name, err)
-		}
-		if n > 0 {
+		n, err := rd.StreamReaders(wctx, subject)
+		switch {
+		case err == nil && n > 0:
 			return nil
-		}
-		if !f.cfg.Now().Before(deadline) {
-			return &Error{Code: ErrTimeout.Code, Retryable: true,
-				Message: "fabric: nobody opened the read end of stream " + name,
-				Hint:    "the caller reads a streaming capability with Stream[O](StreamOf(cap, id)); a Reliable flow retains frames only for the consumers that exist when they are published"}
-		}
-		select {
-		case <-ctx.Done():
+		case ctx.Err() != nil:
 			// The attempt's own context: cancelled or out of lease. Returned
 			// bare so worker.WireErr names it CANCELLED or TIMEOUT, which is
 			// what it is — not a stream failure.
 			return ctx.Err()
+		case wctx.Err() != nil:
+			return &Error{Code: ErrTimeout.Code, Retryable: true,
+				Message: "fabric: nobody opened the read end of stream " + name,
+				Hint:    "the caller reads a streaming capability with Stream[O](StreamOf(cap, id)); a Reliable flow retains frames only for the consumers that exist when they are published"}
+		case err != nil:
+			return streamErr(name, err)
+		}
+		select {
+		case <-wctx.Done():
 		case <-time.After(readerPoll):
 		}
 	}
@@ -759,7 +796,15 @@ func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx con
 		// one worker-originated write with no fenced statement behind it.
 		if !worker.Holds(ctx) {
 			_ = out.discard()
-			return nil, ctx.Err()
+			// Named, not ctx.Err(). worker.abort drops the attempt from held
+			// before it cancels the context, so a handler that reaches this
+			// line in that window sees no lease and a nil ctx.Err() — and a
+			// nil error out of here is a handler that succeeded. It is caught
+			// today only because worker.run re-checks the fence and rewrites
+			// the outcome, which is a second file deciding what this one
+			// already knows.
+			return nil, &Error{Code: ErrLeaseLost.Code,
+				Message: "fabric: lease lost while streaming " + name}
 		}
 		if err := out.Close(); err != nil {
 			return nil, err

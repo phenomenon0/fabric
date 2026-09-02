@@ -237,6 +237,40 @@ func TestPutGetThroughTheFabric(t *testing.T) {
 	}
 }
 
+// Invariant VIII on the object lane: every remote failure a caller sees is one
+// of §4.2's thirteen codes. Get and Put used to hand back whatever the CAS
+// returned — an os.ErrNotExist wrapper for an object no store has — so a caller
+// branching on ErrNotFound or reading Retryable got nothing, on the one API
+// §11 gives it for bulk data. The worker lane already coded these (§10's
+// ObjectFetchError); the caller-facing one did not.
+func TestObjectFailuresReachTheCallerCoded(t *testing.T) {
+	ctx := t.Context()
+	f := openSpill(t)
+
+	missing := ObjectRef{Hash: object.Address([]byte("nobody put this")), Size: 15}
+	_, err := Get(ctx, f, missing)
+	var fe *Error
+	if !errors.As(err, &fe) {
+		t.Fatalf("Get of an unknown object = %v (%T), want a *fabric.Error", err, err)
+	}
+	if fe.Code != ErrNotFound.Code {
+		t.Errorf("Get of an unknown object = %s, want %s", fe.Code, ErrNotFound.Code)
+	}
+
+	// And the write half, which has the same problem: a CAS that cannot be
+	// written to is a filesystem error on the path a task's 4 GB input takes.
+	if _, err := Put(ctx, f, badReader{}, "fabric.v0.Envelope"); !errors.As(err, &fe) {
+		t.Fatalf("Put over a failing reader = %v (%T), want a *fabric.Error", err, err)
+	}
+	if fe.Code == "" {
+		t.Error("Put returned a *fabric.Error with no code, which matches none of the thirteen")
+	}
+}
+
+type badReader struct{}
+
+func (badReader) Read([]byte) (int, error) { return 0, errors.New("disk went away") }
+
 // countingBus is the bus with a meter on the one operation that moves bulk
 // data. Embedding keeps every other method — including bus.Limits — exactly the
 // transport's own.

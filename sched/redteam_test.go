@@ -11,6 +11,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -52,6 +53,9 @@ func (c *clock) Advance(d time.Duration) {
 }
 
 func quiet() *slog.Logger {
+	if os.Getenv("FABRIC_DEBUG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
@@ -235,6 +239,18 @@ func (w *tw) handle(ctx context.Context, req []byte) ([]byte, error) {
 		return nil, ctx.Err()
 	}
 	return []byte("done:" + label), nil
+}
+
+// hold re-arms the block, so a worker that finished one attempt stalls inside
+// the next one. §5.3's fence is about two attempts of one task on one worker,
+// and a worker refuses a second assignment of a task it is still holding
+// (ADMISSION_REJECTED), so the only way to reach that state is the real one:
+// finish attempt 1 late, then stall in attempt 2.
+func (w *tw) hold() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.release = make(chan struct{})
+	w.blocking = true
 }
 
 func (w *tw) releaseAll() {
@@ -666,6 +682,109 @@ func (f *fx) progress(id, worker string, epoch uint64, note string) string {
 		f.t.Fatalf("unmarshal error reply: %v", err)
 	}
 	return werr.GetCode()
+}
+
+// complete reports an outcome the way a worker does, with the epoch and the
+// worker id the test chooses rather than the ones a live handler happens to
+// hold. §5.3's COMMIT fence is a predicate on three columns and a test that can
+// only drive it through worker.Worker can never present two of the three.
+func (f *fx) complete(id, worker string, epoch uint64, result string) string {
+	f.t.Helper()
+	b, err := proto.Marshal(&fabricv0.Complete{
+		TaskId: id, Epoch: epoch, WorkerId: worker,
+		Outcome: &fabricv0.Complete_Result{Result: []byte(result)},
+	})
+	if err != nil {
+		f.t.Fatalf("marshal complete: %v", err)
+	}
+	rb, err := f.bus.Request(f.ctx, bus.SubjComplete("home"), b, 5*time.Second)
+	if err != nil {
+		f.t.Fatalf("complete request: %v", err)
+	}
+	if len(rb) == 0 {
+		return ""
+	}
+	var werr fabricv0.Error
+	if err := proto.Unmarshal(rb, &werr); err != nil {
+		f.t.Fatalf("unmarshal error reply: %v", err)
+	}
+	return werr.GetCode()
+}
+
+// The epoch half of §5.3's COMMIT fence, alone. Every other test of it puts the
+// two attempts on two different workers, so `AND lease_owner=?` refuses the
+// loser and deleting `AND lease_epoch=?` from tasks.go leaves the suite green —
+// which is §17 row 3's gate testing something the row does not say. The reap is
+// not "the task moved to another worker"; it is "the attempt is void", and the
+// commonest fabric has one worker per capability, so the task comes back to the
+// same process. A stalled goroutine there is holding a result for attempt 1
+// while attempt 2 is running beside it under the same worker id, and the epoch
+// is the only column that differs.
+func TestACommitFromTheSameWorkerAtAStaleEpochIsRefused(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, true, true)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 1 {
+		t.Fatalf("after placement owner=%q epoch=%d, want A at epoch 1", got.LeaseOwner, got.LeaseEpoch)
+	}
+
+	// A stalls past its lease and the reaper voids attempt 1.
+	f.clk.Advance(31 * time.Second)
+	a.heartbeat()
+	f.cycle()
+	if got := f.get(id); got.State != "pending" {
+		t.Fatalf("after the lease expired state=%q, want pending (§5.3 REAP)", got.State)
+	}
+
+	// A's handler returns at last. The task cannot go back to A until it does:
+	// the worker's own ledger still holds the reservation, so the placement in
+	// between is refused. This is the ordinary shape of the bug — a slow
+	// attempt finishes after the reaper gave up on it — and it is what leaves
+	// A free to be given the same task again.
+	f.clk.Advance(2 * time.Second)
+	a.releaseAll()
+	if d := a.waitDone(); worker.Code(d.err) != "LEASE_LOST" {
+		t.Fatalf("attempt 1's late report = %v (code %q), want LEASE_LOST", d.err, worker.Code(d.err))
+	}
+	a.hold()
+	a.heartbeat()
+	f.cycle()
+	a.waitRan("job")
+	f.waitState(id, "running")
+	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 2 {
+		t.Fatalf("after the reap owner=%q epoch=%d, want A at epoch 2", got.LeaseOwner, got.LeaseEpoch)
+	}
+
+	// The report attempt 1 would have sent if its process had not noticed:
+	// right task, right worker, dead epoch, and attempt 2 running underneath.
+	// The owner column matches, the state column matches; lease_epoch is the
+	// only one that refuses.
+	if code := f.complete(id, "A", 1, "stale"); code != "LEASE_LOST" {
+		t.Errorf("a commit at epoch 1 while A holds epoch 2 = %q, want LEASE_LOST", code)
+	}
+	got := f.get(id)
+	if got.State == "succeeded" || !got.FinalizedAt.IsZero() {
+		t.Errorf("state = %q finalized_at = %v; the voided attempt finished the live one",
+			got.State, got.FinalizedAt)
+	}
+	if string(got.Result) == "stale" {
+		t.Error("the caller would be handed the result of an attempt the reaper voided")
+	}
+	if n := f.countEvents(id, "COMPLETED"); n != 0 {
+		t.Errorf("COMPLETED events = %d before attempt 2 finished, want 0", n)
+	}
+
+	// And the live attempt still commits, so this is a fence and not a wall: a
+	// COMMIT that refused everything would pass every assertion above.
+	if code := f.complete(id, "A", 2, "live"); code != "" {
+		t.Fatalf("the lease holder's own commit was refused with %q", code)
+	}
+	if got := f.get(id); got.State != "succeeded" || string(got.Result) != "live" {
+		t.Errorf("state=%q result=%q, want succeeded/live", got.State, got.Result)
+	}
 }
 
 // §5.1 draws blocked --approve/resume--> eligible, and until this stage nothing
