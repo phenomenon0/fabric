@@ -157,9 +157,11 @@ func SubjStream(cell, name string) string { return "fabric." + cell + ".stream."
 func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd." + capability }
 
 // SubjCmdAt is the same lane addressed to one node: fabric.Prefer on a Do.
-// Every provider subscribes to it as well as to SubjCmd, with no queue group,
-// because there is exactly one worker per node in a cell and the point of the
-// subject is that the transport does not get to choose.
+// Every provider subscribes to it as well as to SubjCmd, under the same queue
+// group "<capability>": the subject already names the machine, so the group has
+// nowhere else to send the request, and it is what keeps two worker processes
+// on one node from both running the handler for one at-most-once Command
+// (Invariant XII).
 //
 // The node goes before the capability so the name stays unambiguous: a
 // capability name may contain dots (`probe.echo`), a node name is one token,

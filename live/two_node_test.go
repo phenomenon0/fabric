@@ -435,7 +435,7 @@ func (fl *fleet) crash(t *testing.T) {
 	// the two deadlines are both measured from the kill and the reap is the
 	// longer of them, so waiting for one before starting to watch for the
 	// other would report the sum and call §6's 15 s a 33 s failure.
-	dead := fl.watchDead("depths-mac", 60*time.Second)
+	dead := fl.watchDead(t, "depths-mac", 60*time.Second)
 
 	// Watched over the tasks that were actually in flight: a LEASE_EXPIRED
 	// somewhere else in the batch would be a different event with a different
@@ -759,6 +759,33 @@ func (fl *fleet) submitAny(t *testing.T, n, tokens int, ask string) []fabric.Tas
 	return ids
 }
 
+// advert is the latest advert a node has published, read from the ledger.
+// false is "no row yet": a worker whose first heartbeat has not landed is a
+// worker placement cannot use.
+//
+// One reader, because there were three (advertised here, awaitProbe and total
+// in the four-node suite), each spelling its own SQL and its own error text for
+// a corrupt advert — three chances to disagree about which row counts the day
+// a stale boot's row has to be excluded.
+func (fl *fleet) advert(t *testing.T, node string) (*fabricv0.Advert, bool) {
+	t.Helper()
+	var blob []byte
+	err := fl.db.QueryRow(
+		`SELECT advert FROM workers WHERE node=? ORDER BY last_heartbeat_at DESC LIMIT 1`,
+		node).Scan(&blob)
+	if err == sql.ErrNoRows {
+		return nil, false
+	}
+	if err != nil {
+		t.Fatalf("reading %s's advert: %v", node, err)
+	}
+	var ad fabricv0.Advert
+	if err := proto.Unmarshal(blob, &ad); err != nil {
+		t.Fatalf("%s advert: %v", node, err)
+	}
+	return &ad, true
+}
+
 // advertised is the model a node says it is holding, read from the advert in
 // the ledger. Polled rather than assumed: a worker's first heartbeat is a
 // round trip away, and hardcoding the name would make the placement assertion
@@ -769,17 +796,9 @@ func (fl *fleet) submitAny(t *testing.T, n, tokens int, ask string) []fabric.Tas
 // placement assertion from a one-node one.
 func (fl *fleet) advertised(t *testing.T, node string, budget time.Duration, logs func() string) (string, []string) {
 	t.Helper()
-	deadline := time.Now().Add(budget)
+	deadline := until(t, budget)
 	for {
-		var blob []byte
-		err := fl.db.QueryRow(
-			`SELECT advert FROM workers WHERE node=? ORDER BY last_heartbeat_at DESC LIMIT 1`,
-			node).Scan(&blob)
-		if err == nil {
-			var ad fabricv0.Advert
-			if err := proto.Unmarshal(blob, &ad); err != nil {
-				t.Fatalf("%s advert: %v", node, err)
-			}
+		if ad, ok := fl.advert(t, node); ok {
 			var all []string
 			loaded := ""
 			for _, c := range ad.GetCaps() {
@@ -794,8 +813,6 @@ func (fl *fleet) advertised(t *testing.T, node string, budget time.Duration, log
 			if loaded != "" {
 				return loaded, all
 			}
-		} else if err != sql.ErrNoRows {
-			t.Fatalf("reading %s's advert: %v", node, err)
 		}
 		if time.Now().After(deadline) {
 			// This node's log, not a fixed one: the two workers fail for
@@ -930,30 +947,51 @@ func (fl *fleet) history(t *testing.T, id fabric.TaskID) (outcome, []byte) {
 	return o, result
 }
 
-// drainBudget is every awaitAll's ceiling, and it is set against the suite's
-// own `-timeout 25m` rather than against how long a batch might plausibly take.
-// A go-test timeout is a panic in the test binary and t.Cleanup does NOT run,
-// so the two cleanups this suite depends on — mac.Stop/mac.Idle and
-// startLocal's SIGTERM — never fire, and a hang leaves a fabric-worker running
-// on depths-mac and on omen against the brief's "leave both hosts clean, even
-// on failure". Every declared ceiling in this file has to sum to less than 25 m
-// for a hang to fail *inside* the harness, through awaitAll's own t.Fatal with
-// the state histogram, so every step that can block carries one: the two
-// cross-compiles (buildTimeout, 2 min each), the scp (copyTimeout, 2 min), each
-// ssh (sshTimeout, 30 s) and setup's two 15 s advert waits — call setup 7 min in
-// the worst case. Three drains at 3 min, crash's 90 s + 65 s + 60 s and stall's
-// 90 s + 45 s put the declared worst case at about 22 min, inside the 25 m.
-// Three minutes is still ~2x the slowest drain measured on this fleet
-// (placement, ~80 s), and the builds and the copy are why it is not four: at
-// four the declared worst case is ~24 min, which leaves the -timeout no room to
-// be the thing that never fires.
+// drainBudget is every awaitAll's ceiling: ~2x the slowest drain measured on
+// this fleet (the two-node placement batch, ~80 s).
 const drainBudget = 3 * time.Minute
+
+// cleanupMargin is the slice of the test binary's -timeout that `until` keeps
+// back for t.Cleanup: two ssh round trips (Stop, then Idle) per remote host,
+// plus startLocal's SIGTERM, at sshTimeout each.
+const cleanupMargin = 4 * time.Minute
+
+// until turns a declared ceiling into an absolute deadline that is never later
+// than cleanupMargin before go test's own -timeout.
+//
+// It is this package's only guarantee of the brief's "leave every host clean,
+// even on failure". A go-test timeout is a panic in the test binary and
+// t.Cleanup does NOT run, so a wait that outlived it leaves a fabric-worker
+// running on depths-mac, on the Pi, on fedora-1 and on omen. Every step that
+// can block therefore has to give up *inside* the -timeout, so that the failure
+// is the harness's own t.Fatal (awaitAll's state histogram, awaitProbe's worker
+// log) and the cleanups run.
+//
+// The rule used to be arithmetic in this comment — every declared ceiling in
+// the file summed by hand against `-timeout 25m` — and it silently stopped
+// being true the moment TestFourNodes was added in front of it: three more
+// cross-compiles, three more scps, four more advert waits, two more drains and
+// 100 pinned Do calls put the package's declared worst case past 45 min while
+// the comment still said 22. Clamping against t.Deadline() is the same
+// guarantee with nothing to keep in sync: whatever -timeout the suite is run
+// at, every ceiling below is at most that.
+func until(t *testing.T, budget time.Duration) time.Time {
+	end := time.Now().Add(budget)
+	dl, ok := t.Deadline()
+	if !ok {
+		return end
+	}
+	if last := dl.Add(-cleanupMargin); last.Before(end) {
+		return last
+	}
+	return end
+}
 
 // awaitAll waits for every task to reach a terminal state.
 func (fl *fleet) awaitAll(t *testing.T, ids []fabric.TaskID, budget time.Duration) {
 	t.Helper()
 	in, args := inClause(ids)
-	deadline := time.Now().Add(budget)
+	deadline := until(t, budget)
 	for {
 		var done int
 		if err := fl.db.QueryRow(`SELECT count(*) FROM tasks WHERE task_id IN `+in+
@@ -976,7 +1014,7 @@ func (fl *fleet) awaitAll(t *testing.T, ids []fabric.TaskID, budget time.Duratio
 func (fl *fleet) awaitRunning(t *testing.T, ids []fabric.TaskID, n int, budget time.Duration) {
 	t.Helper()
 	in, args := inClause(ids)
-	deadline := time.Now().Add(budget)
+	deadline := until(t, budget)
 	for {
 		var running int
 		if err := fl.db.QueryRow(`SELECT count(*) FROM tasks WHERE task_id IN `+in+
@@ -1078,7 +1116,7 @@ func (fl *fleet) awaitEvent(t *testing.T, ids []fabric.TaskID, typ string, after
 	t.Helper()
 	in, args := inClause(ids)
 	args = append(args, typ, after.UnixMilli())
-	deadline := time.Now().Add(budget)
+	deadline := until(t, budget)
 	for {
 		var ts sql.NullInt64
 		if err := fl.db.QueryRow(`SELECT min(ts) FROM task_events WHERE task_id IN `+in+
@@ -1180,9 +1218,9 @@ func (a *assignLog) since(t0 time.Time, workers []string) []assignRec {
 // timestamp is what §8 filters on. It runs in a goroutine because the caller
 // has another clock to watch at the same time, which is also why it reports
 // failure over the channel instead of calling t.Fatal off the test goroutine.
-func (fl *fleet) watchDead(node string, budget time.Duration) <-chan time.Time {
+func (fl *fleet) watchDead(t *testing.T, node string, budget time.Duration) <-chan time.Time {
 	out := make(chan time.Time, 1)
-	deadline := time.Now().Add(budget)
+	deadline := until(t, budget)
 	go func() {
 		defer close(out)
 		for {
@@ -1249,7 +1287,7 @@ func build(t *testing.T, goos, goarch, out string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), until(t, buildTimeout))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, "./cmd/fabric-worker")
 	cmd.Dir = root

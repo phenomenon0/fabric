@@ -12,12 +12,14 @@
 // what this is and all that it is.
 //
 // It is deliberately the *cheap* answer: one capability, no ticker, no probe
-// of anything, nothing to be stale. The one attribute that is not constant —
-// `node` — is on the advert so a submit can be aimed at a specific machine
-// through §8's own filter (fabric.Attr("node", …)) rather than through a
-// second addressing scheme; capability identity still contains no host
-// (Invariant VI), because the identity is the name and the node is an
-// attribute of the instance.
+// of anything, nothing to be stale. Exactly one advertised attribute, `node`,
+// so a submit can be aimed at a specific machine through §8's own filter
+// (fabric.Attr("node", …)) rather than through a second addressing scheme;
+// capability identity still contains no host (Invariant VI), because the
+// identity is the name and the node is an attribute of the instance. The arch
+// is on the *reply* and not on the advert: nothing filters or scores on it, so
+// on the advert it would ride every worker's 5 s heartbeat to be read nowhere,
+// while on the reply it is the executing machine's own statement of what it is.
 package probe
 
 import (
@@ -53,7 +55,7 @@ func Register(f *fabric.Fabric) error {
 	arch := runtime.GOOS + "/" + runtime.GOARCH
 	return fabric.Provide(f, fabric.Capability{
 		Name:  "probe.echo",
-		Attrs: map[string]string{"node": node, "arch": arch},
+		Attrs: map[string]string{"node": node},
 		// One core, so a node's advertised cpu_milli is the number of probes it
 		// can hold at once.
 		Requires: fabric.Resources{"cpu_milli": cpuMilli},

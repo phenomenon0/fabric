@@ -79,7 +79,7 @@ func (h Host) Send(t *testing.T, local string) {
 	// run's file is exactly that run's evidence while a restart inside a test
 	// still keeps what the first worker wrote.
 	h.Run(t, "mkdir -p ~/"+remoteDir+" && : > ~/"+remoteDir+"/worker.log")
-	ctx, cancel := context.WithTimeout(context.Background(), copyTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), until(t, copyTimeout))
 	defer cancel()
 	dst := h.Addr + ":" + remoteDir + "/" + remoteBin
 	cmd := exec.CommandContext(ctx, "scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", local, dst)

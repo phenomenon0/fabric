@@ -385,10 +385,18 @@ func (w *Worker) bindCmd(name string) error {
 		return err
 	}
 	// And the same capability addressed to this node, which is what
-	// fabric.Prefer asks for. No queue group: the subject already names one
-	// machine, and a group would mean a second worker for the same node could
-	// answer for it — which is the one thing the pin exists to prevent.
-	at, err := w.cfg.Bus.Subscribe(bus.SubjCmdAt(w.cfg.Cell, w.cfg.Node, name), "", func(m bus.Msg) { w.onCmd(name, m) })
+	// fabric.Prefer asks for. Queue group <name> here too: the subject already
+	// names one machine, so the group cannot send the request anywhere else,
+	// and what it does prevent is the same machine running the handler twice.
+	// Two processes on one node is a supported shape — §21 makes
+	// `-adapters llamaswap,openai` a startup error, so a node serving two
+	// backends runs two workers and `probe` composes into both — and without a
+	// group both of them execute a pinned Do while Request keeps the first
+	// reply and drops the rest. §4 calls Do at-most-once and Invariant XII says
+	// a Command to a device is never auto-retried; Prefer exists for exactly
+	// that lane (§15.2's display.*/system.reboot on the Pi), where a duplicate
+	// delivery is a second reboot.
+	at, err := w.cfg.Bus.Subscribe(bus.SubjCmdAt(w.cfg.Cell, w.cfg.Node, name), name, func(m bus.Msg) { w.onCmd(name, m) })
 	if err != nil {
 		s.Unsubscribe()
 		return err

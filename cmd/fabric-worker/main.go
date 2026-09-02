@@ -25,7 +25,6 @@ import (
 	"github.com/phenomenon0/fabric/adapters/openai"
 	"github.com/phenomenon0/fabric/adapters/probe"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
-	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
 // opts is what the adapters read off the command line. It is a struct rather
@@ -59,21 +58,17 @@ type adapter struct {
 // adapter advertises one capability per model and republishes the set on a
 // residency ticker — a shape a single (cap, handler) tuple cannot hold.
 //
-// ponytail: four entries. §11's others (comfy, shell, fleet) are separate
+// ponytail: three entries. §11's others (comfy, shell, fleet) are separate
 // packages that will register the same way; an empty registry with a plugin
 // loader would be scaffolding for code nobody has written.
 var adapters = map[string]adapter{
-	"echo": {serves: []string{"echo"}, register: func(_ context.Context, f *fabric.Fabric, _ opts) error {
-		return fabric.Provide(f, fabric.Capability{
-			Name:       "echo",
-			Requires:   fabric.Resources{"cpu_milli": 100},
-			Idempotent: true,
-		}, func(_ context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
-			return in, nil
-		})
-	}},
 	// probe is every node's smoke capability (§15): it needs no backend, so it
-	// composes with whichever real adapter a node runs.
+	// composes with whichever real adapter a node runs. It replaced an inline
+	// `echo` entry that it was a strict superset of — probe.echo reserves a
+	// real core instead of a token 100 milli, holds it for sleep_ms, names the
+	// node that ran it, is classified read_only/idempotent and has a frozen
+	// wire in proto/fabric/v0 — and two spellings of "the capability every node
+	// serves" is two places for the next change to land.
 	"probe": {serves: []string{"probe.echo"}, register: func(_ context.Context, f *fabric.Fabric, _ opts) error {
 		return probe.Register(f)
 	}},
@@ -117,6 +112,29 @@ func pick(names string) ([]string, error) {
 		return nil, fmt.Errorf("no adapters in %q; this worker would advertise nothing and never be placed on", names)
 	}
 	return out, nil
+}
+
+// checkNode refuses a node name that is not one bus subject token.
+//
+// This is the only place a node name is minted, so it is the only place the
+// premise bus.SubjCmdAt reasons from can be enforced: that subject is
+// `fabric.<cell>.at.<node>.cmd.<capability>` built by concatenation, so a name
+// containing a dot silently splits into two tokens and a name of `*` or `>`
+// subscribes a wildcard that answers every *other* node's pinned Do — which is
+// exactly what the pin exists to prevent, and it would fail silently. Fatal at
+// startup rather than a check in bus/: the bus builds that subject on every
+// call, and there is nothing it could do about a bad name by then.
+func checkNode(node string) error {
+	if node == "" {
+		return fmt.Errorf("-node is empty; the worker id is <node>/<boot> and the bus addresses this " +
+			"machine by name")
+	}
+	if strings.ContainsAny(node, ".*> \t") {
+		return fmt.Errorf("-node %q contains one of . * > or whitespace; a node name is one NATS "+
+			"subject token in fabric.<cell>.at.<node>.cmd.<capability>, and a wildcard there would "+
+			"answer other nodes' pinned commands", node)
+	}
+	return nil
 }
 
 // units are the suffixes -resources accepts. Binary only: every resource the
@@ -211,7 +229,7 @@ func run() error {
 		node     = flag.String("node", host, "node name; the worker id is <node>/<boot>")
 		cellN    = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds    = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names    = flag.String("adapters", "echo", "comma-separated adapters to serve (echo, probe, llamaswap, openai)")
+		names    = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai)")
 		maxc     = flag.Uint("max-concurrency", 4, "most tasks to run at once")
 		resFlag  = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
 		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
@@ -232,6 +250,9 @@ func run() error {
 
 	chosen, err := pick(*names)
 	if err != nil {
+		return err
+	}
+	if err := checkNode(*node); err != nil {
 		return err
 	}
 	// ponytail: CPU is the only capacity derived from the machine; everything

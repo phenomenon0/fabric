@@ -21,10 +21,10 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 		want  int
 		wantE string
 	}{
-		{"the default", "echo", 1, ""},
-		{"whitespace and a trailing comma", " echo , ", 1, ""},
-		{"the two real ones", "echo,llamaswap", 2, ""},
-		{"the pair depths-mac runs", "echo,openai", 2, ""},
+		{"the default", "probe", 1, ""},
+		{"whitespace and a trailing comma", " probe , ", 1, ""},
+		{"the pair omen runs", "probe,llamaswap", 2, ""},
+		{"the pair depths-mac runs", "probe,openai", 2, ""},
 		// Both names are in the registry, and both provide llm.generate:
 		// worker.RegisterAll replaces every capability of a name and its
 		// handler, so this list would advertise only openai's models while
@@ -33,7 +33,7 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 		// every call landing on whichever one published last.
 		{"two providers of one capability", "llamaswap,openai", 0, "llm.generate"},
 		{"a typo", "eco", 0, "eco"},
-		{"one good name and one typo", "echo,olama", 0, "olama"},
+		{"one good name and one typo", "probe,olama", 0, "olama"},
 		{"empty", "", 0, "advertise nothing"},
 		{"nothing but separators", " , ", 0, "advertise nothing"},
 	} {
@@ -54,8 +54,8 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 			if len(got) != c.want {
 				t.Fatalf("pick(%q) returned %d adapters, want %d", c.flag, len(got), c.want)
 			}
-			if got[0] != "echo" {
-				t.Errorf("adapter is %q, want echo", got[0])
+			if got[0] != "probe" {
+				t.Errorf("adapter is %q, want probe", got[0])
 			}
 		})
 	}
@@ -185,6 +185,37 @@ func TestResourcesFlagParsesTheUnitsAnOperatorWillType(t *testing.T) {
 				if got[k] != v {
 					t.Errorf("parseResources(%q)[%q] = %d, want %d", c.in, k, got[k], v)
 				}
+			}
+		})
+	}
+}
+
+// -node is the only place a node name is minted, and bus.SubjCmdAt builds
+// fabric.<cell>.at.<node>.cmd.<capability> from it by concatenation. A name
+// with a dot in it splits into two subject tokens; a name of "*" or ">"
+// subscribes a wildcard that answers every other node's pinned Do — the fan-out
+// fabric.Prefer exists to prevent, and silent, because the caller still gets a
+// plausible reply. The default is os.Hostname, which can be anything.
+func TestCheckNodeRefusesANameThatIsNotOneSubjectToken(t *testing.T) {
+	for _, c := range []struct {
+		node string
+		bad  bool
+	}{
+		{node: "omen"}, {node: "depths-mac"}, {node: "fedora-1"}, {node: "pi_4"},
+		{node: "", bad: true},
+		{node: "omen.local", bad: true},
+		{node: "*", bad: true},
+		{node: ">", bad: true},
+		{node: "two words", bad: true},
+	} {
+		t.Run(c.node, func(t *testing.T) {
+			err := checkNode(c.node)
+			if c.bad && err == nil {
+				t.Fatalf("checkNode(%q) = nil; that name is a wildcard or an extra token in "+
+					"fabric.<cell>.at.<node>.cmd.<cap>", c.node)
+			}
+			if !c.bad && err != nil {
+				t.Fatalf("checkNode(%q) = %v; that is a legal node name on this fleet", c.node, err)
 			}
 		})
 	}

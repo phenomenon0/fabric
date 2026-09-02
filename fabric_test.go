@@ -18,7 +18,9 @@ import (
 
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/adapters/probe"
+	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
+	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
 )
@@ -180,7 +182,7 @@ func TestDoNeedsNoCoordinator(t *testing.T) {
 
 // openBusOnly is a node with no Store: no coordinator, no task table, just a
 // worker on the shared bus.
-func openBusOnly(t *testing.T, ctx context.Context, b *inproc.Bus, node string) *fabric.Fabric {
+func openBusOnly(t *testing.T, ctx context.Context, b bus.Bus, node string) *fabric.Fabric {
 	t.Helper()
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: node, Bus: b, Resources: fabric.Resources{"cpu_milli": 4000},
@@ -545,5 +547,65 @@ func TestPreferPinsACommandToTheNodeThatWasNamed(t *testing.T) {
 	var ferr *fabric.Error
 	if !errors.As(err, &ferr) || ferr.Code != "NO_WORKER" {
 		t.Fatalf("probe pinned to a node that provides nothing = %v, want NO_WORKER", err)
+	}
+}
+
+// Two worker processes on one node is a supported shape, not an accident: §21
+// makes `-adapters llamaswap,openai` a startup error, so a node that serves two
+// backends runs two workers and `probe` composes into both. fabric.Prefer
+// addresses the *node*, and both of those processes subscribe the node's pinned
+// command subject.
+//
+// Without a queue group on that subject NATS delivers the request to every
+// subscriber — each one runs the handler — and bus.Request keeps whichever
+// reply lands first and drops the rest, so the caller sees one answer and the
+// fleet did the work twice. §4 calls Do at-most-once and Invariant XII says a
+// Command to a device is never auto-retried; Prefer's motivating lane is
+// §15.2's `display.*` / `system.reboot` on the Pi, where the second execution
+// is a second reboot.
+//
+// It has to run on a real NATS server: bus/inproc's Request hands a request to
+// exactly one subscriber whatever the queue group (bus/inproc's pick), so
+// TestPreferPinsACommandToTheNodeThatWasNamed above cannot fail on this.
+func TestAPinnedCommandRunsOnceWhenTwoWorkersShareTheNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("embedded nats: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+
+	var ran atomic.Int64
+	for i := 0; i < 2; i++ {
+		f := openBusOnly(t, ctx, b, "pi") // same Node, a separate process each time
+		if err := fabric.Provide(f, fabric.Capability{
+			Name: "probe.echo", Attrs: map[string]string{"node": "pi"},
+			Requires: fabric.Resources{"cpu_milli": 1000}, Idempotent: true,
+		}, func(_ context.Context, in *fabricv0.ProbeRequest) (*fabricv0.ProbeReply, error) {
+			ran.Add(1)
+			return &fabricv0.ProbeReply{Text: in.GetText(), Node: "pi"}, nil
+		}); err != nil {
+			t.Fatalf("provide on worker %d: %v", i, err)
+		}
+	}
+	caller := openBusOnly(t, ctx, b, "omen")
+
+	const n = 10
+	for i := 0; i < n; i++ {
+		rep, err := fabric.Do[*fabricv0.ProbeReply](ctx, caller, "probe.echo",
+			&fabricv0.ProbeRequest{Text: "ping"}, fabric.Prefer("pi"), fabric.Timeout(10*time.Second))
+		if err != nil {
+			t.Fatalf("pinned probe %d: %v", i, err)
+		}
+		if rep.GetNode() != "pi" {
+			t.Fatalf("probe %d pinned to pi was answered by %q", i, rep.GetNode())
+		}
+	}
+	if got := ran.Load(); got != n {
+		t.Errorf("%d pinned Do calls ran the handler %d times; two workers on one node both executed "+
+			"the same at-most-once Command and the caller kept only the first reply", n, got)
 	}
 }
