@@ -93,8 +93,16 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 var errSuperseded = errors.New("fabric/sched: a worker refused this coordinator as superseded")
 
 type candidate struct {
-	w     *store.Worker
-	cp    *fabricv0.Capability
+	w  *store.Worker
+	cp *fabricv0.Capability
+	// need is what placing this task on THIS instance costs: the task's own
+	// Requires (frozen at Submit, and the caller's floor when it named one)
+	// raised to whatever the chosen instance advertises. cp is a choice — a
+	// worker may advertise one capability name per model — so the number that
+	// is filtered, reserved on the wire and written to reserved_json has to
+	// come from the instance that was scored, not from the one Submit happened
+	// to resolve a cycle earlier (Invariant XI).
+	need  map[string]int64
 	score float64
 }
 
@@ -117,10 +125,11 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		if !bytes.Equal(cp.GetRequestFp(), t.RequestFP) {
 			continue
 		}
-		if !res.Fits(res.Sub(w.Total, reserved[w.ID]), t.Requires) {
+		need := res.Max(t.Requires, cp.GetRequires().GetUnits())
+		if !res.Fits(res.Sub(w.Total, reserved[w.ID]), need) {
 			continue
 		}
-		cands = append(cands, candidate{w: w, cp: cp})
+		cands = append(cands, candidate{w: w, cp: cp, need: need})
 		if x := price(cp); x > maxCost {
 			maxCost = x
 		}
@@ -161,11 +170,11 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 				PayloadRef: t.RequestRef,
 				SentAt:     timestamppb.New(grant),
 			},
-			Reserve: &fabricv0.Resources{Units: t.Requires},
-			// The instance that was scored and priced, not just the name: an
-			// adapter that advertises one capability per model has to run the
-			// model whose vram_bytes is in Reserve, or the reservation is
-			// fiction for the whole lease (Invariant XI).
+			// Reserve and cap_attrs describe ONE instance. The worker runs the
+			// model in cap_attrs, so the VRAM in Reserve has to be that model's
+			// — sending the task's Submit-time estimate instead is a 30 GiB
+			// load against a 4 GiB booking, which is the whole of Invariant XI.
+			Reserve:    &fabricv0.Resources{Units: cd.need},
 			CapAttrs:   cd.cp.GetAttrs(),
 			CoordEpoch: c.epoch,
 		})
@@ -218,7 +227,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		}
 
 		// LEASE only after the ACK, with the epoch the worker was told (§8).
-		got, err := c.st.Lease(grant, t.ID, cd.w.ID, grant.Add(LeaseTTL), t.Requires)
+		got, err := c.st.Lease(grant, t.ID, cd.w.ID, grant.Add(LeaseTTL), cd.need)
 		if errors.Is(err, store.ErrLeaseLost) {
 			// The row moved between Eligible and here — a cancel. The worker
 			// has already reserved, so it has to be told to let go.
@@ -242,7 +251,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		if reserved[cd.w.ID] == nil {
 			reserved[cd.w.ID] = map[string]int64{}
 		}
-		res.Add(reserved[cd.w.ID], t.Requires)
+		res.Add(reserved[cd.w.ID], cd.need)
 		running[cd.w.ID]++
 		return true, nil
 	}
@@ -270,7 +279,7 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 	w := cd.w
 	if cd.cp.GetAttrs()["loaded"] == "true" {
 		s += 50
-	} else if sec, err := strconv.Atoi(cd.cp.GetAttrs()["swap_cost_s"]); err == nil && sec > 0 {
+	} else if sec := swapCost(cd.cp); sec > 0 {
 		// Cold is not one thing. §8.2 has the adapter advertise what evicting
 		// costs precisely so the choice between two cold models is priced: a
 		// 9 GB model that reloads in 10 s and a 40 GB one that takes 60 are
@@ -341,11 +350,17 @@ func price(c *fabricv0.Capability) float64 {
 // happened to build its advert in, and a node with a resident model could score
 // as cold and lose the placement to a node that has to swap for 40-60 s.
 //
-// ponytail: `loaded` is the only tiebreak. It is worth 50 points and every
-// other term in score() is worth 30 or less, so no second attribute can change
-// the answer; scoring every matching entry needs the reservation and locality
-// terms per entry, which is a rewrite of assign() for a case that does not
-// exist yet.
+// When nothing matching is resident the cheapest reload wins, on the same
+// advertised swap_cost_s score() prices a cold candidate with. assign() takes
+// ONE instance per worker, so score() only ever compares across workers — and
+// on omen every model is behind one llama-swap, which means the choice between
+// two cold models is made here or nowhere. Config order was deciding a 60 s
+// reload against a 10 s one.
+//
+// ponytail: `loaded` then `swap_cost_s`. An advert that names no cost reads 0,
+// exactly as score() reads it, so a config with no evict_costs keeps config
+// order; scoring every matching entry needs the reservation and locality terms
+// per entry, which is a rewrite of assign() for a case that does not exist yet.
 func CapOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.Capability {
 	var found *fabricv0.Capability
 	for _, c := range ad.GetCaps() {
@@ -355,11 +370,22 @@ func CapOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.C
 		if c.GetAttrs()["loaded"] == "true" {
 			return c
 		}
-		if found == nil {
+		if found == nil || swapCost(c) < swapCost(found) {
 			found = c
 		}
 	}
 	return found
+}
+
+// swapCost is the advertised seconds to make this instance resident. Unset or
+// unparseable is 0 — free — which is what score() already assumes of a cold
+// candidate that priced nothing.
+func swapCost(c *fabricv0.Capability) int {
+	sec, err := strconv.Atoi(c.GetAttrs()["swap_cost_s"])
+	if err != nil || sec < 0 {
+		return 0
+	}
+	return sec
 }
 
 // AttrsMatch is "exact or >=" (§8): a string constraint must match exactly, a

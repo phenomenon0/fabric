@@ -602,18 +602,17 @@ func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Cap
 			found = c
 			continue
 		}
-		// §14's gate is read off whatever this returns, and `found` is the
-		// first provider in worker_id order — so two nodes providing one
-		// capability, one of them on an older build that has not classified
-		// itself, decided whether a destructive verb needs a human by which id
-		// sorted first. The strictest classification any provider claims wins:
-		// a disagreement about danger is not a tie to break arbitrarily.
-		found = stricter(found, c)
 		// Two providers that disagree about the request shape cannot both be
 		// described by one task row: the row carries exactly one request_fp,
 		// and placement refuses every candidate that does not match it. Say so
 		// here rather than submitting work that can only ever be placed on
 		// whichever node happened to be read first.
+		//
+		// Before the merge, not after: stricter may return `c` itself, and the
+		// comparison then read c against c and was true for every input — the
+		// check could only ever fire when the first provider happened to be the
+		// stricter one, which is the arbitrary worker_id order the merge exists
+		// to stop depending on.
 		if !bytes.Equal(found.GetRequestFp(), c.GetRequestFp()) {
 			return nil, &Error{
 				Code: ErrSchemaMismatch.Code,
@@ -621,6 +620,13 @@ func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Cap
 					"constrain the choice with fabric.Attr",
 			}
 		}
+		// §14's gate is read off whatever this returns, and `found` is the
+		// first provider in worker_id order — so two nodes providing one
+		// capability, one of them on an older build that has not classified
+		// itself, decided whether a destructive verb needs a human by which id
+		// sorted first. The strictest classification any provider claims wins:
+		// a disagreement about danger is not a tie to break arbitrarily.
+		found = stricter(found, c)
 	}
 	if found == nil {
 		return nil, &Error{

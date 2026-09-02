@@ -1058,6 +1058,53 @@ func TestCancelReportsTheLeaseItTookAway(t *testing.T) {
 	}
 }
 
+// A task can be blocked more than once: §14 blocks it at Submit, and §5.3's
+// reaper parks every interrupted non-idempotent attempt in blocked after that.
+// The human's second answer has to be as visible as the first — a RESUMED row
+// is what a Watch consumer wakes on, and appendEvent is ON CONFLICT DO NOTHING,
+// so a dedupe key scoped to the task alone silently dropped it. The row moved,
+// the journal said nothing, and anything waiting on the approval waited
+// forever.
+func TestASecondApprovalOfTheSameTaskIsItsOwnJournalRow(t *testing.T) {
+	s := open(t)
+	// Non-idempotent: that is what makes the reaper block it rather than send
+	// it back to pending, which is the only way a task reaches blocked twice.
+	id := submit(t, s, Submission{BlockReason: "APPROVAL_REQUIRED"})
+
+	if err := s.Resume(t0, id); err != nil {
+		t.Fatalf("first approval: %v", err)
+	}
+	if _, err := s.Admit(t0, id); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	if _, err := s.Lease(t0, id, "w1", t0.Add(30*time.Second), map[string]int64{"cpu_milli": 100}); err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	reaped, err := s.Reap(t0.Add(31 * time.Second))
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+	if len(reaped) != 1 || reaped[0].State != "blocked" {
+		t.Fatalf("reap = %+v, want one task blocked: a non-idempotent attempt whose lease "+
+			"expired is exactly §5.3's INTERRUPTED_NON_IDEMPOTENT case", reaped)
+	}
+
+	if err := s.Resume(t0.Add(32*time.Second), id); err != nil {
+		t.Fatalf("second approval: %v", err)
+	}
+	if n := countEvents(t, s, id, "RESUMED"); n != 2 {
+		t.Errorf("RESUMED rows = %d, want 2: the human answered twice and both answers "+
+			"moved the task, so both belong in the journal", n)
+	}
+	// Still deduped within the attempt: a retried approval call is one answer.
+	if err := s.Resume(t0.Add(33*time.Second), id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("third approval = %v, want ErrNotFound", err)
+	}
+	if n := countEvents(t, s, id, "RESUMED"); n != 2 {
+		t.Errorf("RESUMED rows after a repeated delivery = %d, want 2", n)
+	}
+}
+
 // dedupeKeys reads the journal's dedupe column, which Events() does not expose
 // because nothing outside the store branches on it. §14's approval flow is the
 // one place the key itself is the contract: it is what makes a decision
@@ -1086,10 +1133,14 @@ func dedupeKeys(t *testing.T, s *Store, id string) map[string]string {
 // a dangerous task as eligible and place it, which is exactly the thing the
 // approval was for.
 //
-// The two dedupe keys are the other half. `approval-req:<task>:<attempt>` is
-// per attempt, so a task blocked again after a retry asks again; `approval:<id>`
-// is per task, so the human's answer applies once no matter how many times it
-// is delivered.
+// The two dedupe keys are the other half, and both are per attempt.
+// `approval-req:<task>:<attempt>` asks again when a task is blocked again;
+// `approval:<task>:<attempt>` answers once per question. Scoping the answer to
+// the task alone was wrong in the direction that loses a journal row: the
+// reaper parks every interrupted non-idempotent attempt in blocked (§5.3), so
+// a task approved, run, interrupted and approved again moved twice and only
+// the first RESUMED was ever written — appendEvent is ON CONFLICT DO NOTHING,
+// and a Watch consumer waiting on the second approval waited forever.
 func TestAnApprovalGatedTaskIsBornBlockedAndItsDecisionIsDeduped(t *testing.T) {
 	s := open(t)
 	id := submit(t, s, Submission{Idempotent: true, BlockReason: "APPROVAL_REQUIRED"})
@@ -1123,8 +1174,8 @@ func TestAnApprovalGatedTaskIsBornBlockedAndItsDecisionIsDeduped(t *testing.T) {
 	if got := mustGet(t, s, id); got.BlockReason != "" {
 		t.Errorf("block_reason = %q after approval, want cleared", got.BlockReason)
 	}
-	if keys := dedupeKeys(t, s, id); keys["RESUMED"] != "approval:"+id {
-		t.Errorf("RESUMED dedupe key = %q, want %q", keys["RESUMED"], "approval:"+id)
+	if want := "approval:" + id + ":0"; dedupeKeys(t, s, id)["RESUMED"] != want {
+		t.Errorf("RESUMED dedupe key = %q, want %q", dedupeKeys(t, s, id)["RESUMED"], want)
 	}
 	// A second delivery of the same answer is refused, so an approval UI that
 	// retries cannot resurrect a task that has since moved on.

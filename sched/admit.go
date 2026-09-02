@@ -2,6 +2,8 @@ package sched
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/phenomenon0/fabric/internal/res"
@@ -43,38 +45,20 @@ func (c *Coordinator) admit(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	var firstErr error
-	for _, q := range queues {
-		if err := c.admitQueue(now, q); err != nil {
-			c.log.Error("fabric/sched: admit queue", "queue", q.ID, "err", err)
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	return firstErr
-}
-
-func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
-	active, eligible, pending, err := c.st.Counts(q.ID)
-	if err != nil || pending == 0 {
-		return err
-	}
-	cands, err := c.st.Pending(now, q.ID, admitBatch)
-	if err != nil || len(cands) == 0 {
-		return err
-	}
-
-	// Free capacity is derived from the table every cycle and never cached: an
+	// One `used` for the whole pass, not one per queue. Free capacity is
+	// derived from the table every cycle and never cached across cycles: an
 	// in-memory reservation with its own lifetime is the Kubernetes bug
-	// (#106361) that double-booked nodes. Tasks already eligible are charged
-	// against the quota from requires_json, because they have no reserved_json
-	// until they are leased but they are a dispatch that is already committed.
+	// (#106361) that double-booked nodes. Within the cycle it has to be shared,
+	// because a quota key is a physical resource: the head-of-line charge below
+	// keeps a 20 GiB task's place against the small tasks behind it, and a
+	// second queue reading a fresh `used` would admit past it anyway — the same
+	// starvation one level up. Tasks already eligible are charged from
+	// requires_json, because they have no reserved_json until they are leased
+	// but they are a dispatch that is already committed.
 	//
-	// Fleet-wide, not per queue: a quota key is a physical resource and every
-	// queue draws from the same card (§21, phase 4 round 1). A per-queue sum
-	// let `interactive` hold 20 GiB of VRAM that `batch`'s 24 GiB quota could
-	// not see.
+	// ponytail: queues are charged in the order Queues() returns them, so a
+	// held head only holds back the queues after it in that order. Give
+	// admission its own §7 stride pass the day the order decides who starves.
 	used, err := c.st.Reserved()
 	if err != nil {
 		return err
@@ -84,6 +68,39 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 		return err
 	}
 	res.Add(used, waiting)
+
+	var firstErr error
+	for _, q := range queues {
+		if err := c.admitQueue(now, q, used); err != nil {
+			c.log.Error("fabric/sched: admit queue", "queue", q.ID, "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// admitQueue offers one queue's pending head to §7's two gates. `used` is the
+// whole cell's reservations, shared across every queue in this cycle: a quota
+// key is a physical resource and every queue draws from the same card (§21,
+// phase 4 round 1), so a per-queue sum let `interactive` hold 20 GiB of VRAM
+// that `batch`'s 24 GiB quota could not see.
+//
+// ponytail: summed fleet-wide, compared against one queue's quota. That is
+// right across queues on one node and wrong across nodes — work leased on
+// depths-mac charges omen's card (§17 row 2b) — because nothing here knows
+// which node the task would be placed on. Group Reserved() by node and compare
+// against the candidate node's the day a second GPU node advertises.
+func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]int64) error {
+	active, eligible, pending, err := c.st.Counts(q.ID)
+	if err != nil || pending == 0 {
+		return err
+	}
+	cands, err := c.st.Pending(now, q.ID, admitBatch)
+	if err != nil || len(cands) == 0 {
+		return err
+	}
 
 	slots := int64(len(cands))
 	if q.MaxRunning != nil {
@@ -105,15 +122,35 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 			continue
 		}
 		if q.Quota != nil {
-			want := map[string]int64{}
-			res.Add(want, used)
-			res.Add(want, t.Requires)
-			if !res.Fits(q.Quota, want) {
+			// Only the keys the quota names. res.Fits reads a key missing from
+			// `have` as a ceiling of 0 — deliberately, so an undeclared
+			// exclusive unit is never silently available — but a quota is the
+			// opposite question: §7's "quota_json NULL = unbounded" is the same
+			// reasoning applied per key, and a `vram_bytes` ceiling that read
+			// one reserved cpu_milli anywhere in the cell as an overdraft made
+			// every later admission into that queue impossible forever.
+			// Sorted, so a quota with two exhausted keys names the same one
+			// every cycle: map order is random and Hold rewrites the row
+			// whenever the message changes.
+			var blocked string
+			var ceiling int64
+			for _, k := range slices.Sorted(maps.Keys(q.Quota)) {
+				if lim := q.Quota[k]; used[k]+t.Requires[k] > lim {
+					blocked, ceiling = k, lim
+					break
+				}
+			}
+			if blocked != "" {
 				if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 					Code: "ADMISSION_REJECTED", Retryable: true,
 					RetryAfterMs: retryAfterMs,
-					Message: fmt.Sprintf("queue %s quota %v leaves no room for %v (%v already reserved)",
-						q.ID, q.Quota, t.Requires, used),
+					// The blocking key and its ceiling, not the live totals:
+					// Hold rewrites the row whenever the message changes, and
+					// `used` changes on every lease and release anywhere in the
+					// cell — which is the per-cycle write storm the predicate
+					// exists to stop. The numbers belong in a metric.
+					Message: fmt.Sprintf("queue %s quota on %s (%d) has no room for this task's %d",
+						q.ID, blocked, ceiling, t.Requires[blocked]),
 				}); err != nil {
 					return err
 				}

@@ -2,6 +2,7 @@ package fabric
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -232,3 +233,84 @@ func TestBlockedTasksCanBeResumedOrRejectedThroughTheAPI(t *testing.T) {
 		t.Errorf("state = %q, want failed (§5.1's blocked --reject--> failed)", st.State)
 	}
 }
+
+// Two nodes providing one capability is the normal case (§15.1's mac and omen
+// both serve llm.generate), and they can disagree about two things Submit reads
+// off the advert. Neither disagreement may be resolved by whichever worker_id
+// sorted first.
+//
+// Risk resolves to the strictest claim: §14's gate is what stops a side effect
+// nobody wanted, and one provider saying "this is destructive" is evidence that
+// the others' silence is wrong.
+//
+// request_fp does not resolve at all. A task row carries exactly one, and
+// placement refuses every candidate that does not match it — so a task
+// submitted against two disagreeing schemas can only ever run on whichever node
+// happened to be read first, and is refused by the other forever. Saying so at
+// Submit is the only answer that does not leave work eligible for nobody.
+func TestOneCapabilityFromTwoDisagreeingProviders(t *testing.T) {
+	f := openInternal(t, Capability{Name: "unused"}, nil)
+
+	// Written in both worker_id orders, because the whole failure mode is a
+	// merge that reads the first provider against itself: the risk verdict and
+	// the schema refusal have to come out the same either way.
+	for _, order := range [][2]string{{"a-node", "b-node"}, {"b-node", "a-node"}} {
+		t.Run(order[0]+"-first", func(t *testing.T) {
+			for _, id := range order {
+				if err := f.st.DeleteWorker(id); err != nil {
+					t.Fatalf("delete %s: %v", id, err)
+				}
+			}
+			// The safe-looking one is written first in each order, and it is
+			// the one whose classification must not win.
+			plain := &fabricv0.Capability{
+				Name: "fs.write", RequestFp: []byte("v1"), ReplyFp: []byte("r"),
+			}
+			dangerous := &fabricv0.Capability{
+				Name: "fs.write", RequestFp: []byte("v1"), ReplyFp: []byte("r"),
+				Risk: string(RiskDangerous),
+			}
+			caps := map[string]*fabricv0.Capability{order[0]: plain, order[1]: dangerous}
+			for _, id := range order {
+				if err := f.st.UpsertWorker(f.cfg.Now(), &fabricv0.Advert{
+					WorkerId: id, Node: id, Caps: []*fabricv0.Capability{caps[id]},
+				}); err != nil {
+					t.Fatalf("upsert %s: %v", id, err)
+				}
+			}
+			got, err := f.capability("fs.write", nil)
+			if err != nil {
+				t.Fatalf("capability: %v", err)
+			}
+			if Risk(got.GetRisk()) != RiskDangerous {
+				t.Errorf("risk = %v with %s read first, want dangerous: an approval gate "+
+					"decided by worker_id order is not a gate", Risk(got.GetRisk()), order[0])
+			}
+
+			// Now the schemas disagree. This is the case the old merge could
+			// not see: it compared the merged capability's fingerprint against
+			// the one it had just merged in, which for the stricter provider is
+			// the same pointer and always equal.
+			dangerous.RequestFp = []byte("v2")
+			if err := f.st.UpsertWorker(f.cfg.Now(), &fabricv0.Advert{
+				WorkerId: order[1], Node: order[1], Caps: []*fabricv0.Capability{dangerous},
+			}); err != nil {
+				t.Fatalf("upsert: %v", err)
+			}
+			_, err = f.capability("fs.write", nil)
+			var e *Error
+			if !errorAs(err, &e) || e.Code != ErrSchemaMismatch.Code {
+				t.Fatalf("capability with two request schemas = %v, want SCHEMA_MISMATCH: "+
+					"one task row carries one request_fp, and the other provider would "+
+					"refuse every placement of it", err)
+			}
+			if !strings.Contains(e.Message, "fabric.Attr") {
+				t.Errorf("refusal = %q; it has to name the way out, which is constraining "+
+					"the choice with an attr", e.Message)
+			}
+		})
+	}
+}
+
+// errorAs is errors.As, named so the table above reads as one line.
+func errorAs(err error, out **Error) bool { return errors.As(err, out) }

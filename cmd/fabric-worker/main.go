@@ -16,68 +16,114 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
-	"github.com/oklog/ulid/v2"
-
+	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/adapters/llamaswap"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
-	"github.com/phenomenon0/fabric/internal/fp"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
-	"github.com/phenomenon0/fabric/worker"
 )
 
-// adapter is one capability plus the code that runs it. Adapters are named on
-// the command line so a node serves what its operator says it serves and not
-// whatever happens to be linked in: an ollama node and a rendering node run the
-// same binary.
-type adapter struct {
-	cap *fabricv0.Capability
-	h   worker.Handler
+// opts is what the adapters read off the command line. It is a struct rather
+// than a closure over the flag pointers so pick's registry stays a plain map
+// that a test can drive without parsing flags.
+type opts struct {
+	swapURL  string
+	swapConf string
 }
 
-// ponytail: one built-in adapter. §11's real ones (ollama, comfy, shell, fleet)
-// are separate packages that register here, and none of them exists yet;
-// shipping an empty registry with a plugin loader would be scaffolding for
-// code that has not been written. echo is what makes an end-to-end run
-// checkable from a terminal.
-var adapters = map[string]func() adapter{
-	"echo": func() adapter {
-		var env *fabricv0.Envelope
-		return adapter{
-			cap: &fabricv0.Capability{
-				Name:       "echo",
-				Requires:   &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 100}},
-				Idempotent: true,
-				RequestFp:  fp.FingerprintOf(env),
-				ReplyFp:    fp.FingerprintOf(env),
-			},
-			h: func(_ context.Context, req []byte) ([]byte, error) { return req, nil },
-		}
+// adapters is the registry -adapters names. An adapter registers itself
+// against the Fabric; it is not a cap+handler pair, because §8.2's llama-swap
+// adapter advertises one capability per model and republishes the set on a
+// residency ticker — a shape a single (cap, handler) tuple cannot hold.
+//
+// ponytail: two entries. §11's others (comfy, shell, fleet) are separate
+// packages that will register the same way; an empty registry with a plugin
+// loader would be scaffolding for code nobody has written.
+var adapters = map[string]func(context.Context, *fabric.Fabric, opts) error{
+	"echo": func(_ context.Context, f *fabric.Fabric, _ opts) error {
+		return fabric.Provide(f, fabric.Capability{
+			Name:       "echo",
+			Requires:   fabric.Resources{"cpu_milli": 100},
+			Idempotent: true,
+		}, func(_ context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+			return in, nil
+		})
+	},
+	"llamaswap": func(ctx context.Context, f *fabric.Fabric, o opts) error {
+		return llamaswap.Register(ctx, f, llamaswap.Config{URL: o.swapURL, ConfigPath: o.swapConf})
 	},
 }
 
-// pick resolves the -adapters list. A name that is not in the registry is
-// fatal, and so is a list that resolves to nothing: a worker with no
-// capabilities comes up, heartbeats, and is never placed on, so the operator
-// who fat-fingered the flag sees a healthy process serving nothing rather than
-// an error. §6's advert is the contract, and an empty one is not a worker.
-func pick(names string) ([]adapter, error) {
-	var out []adapter
+// pick resolves the -adapters list to registry names, in the order given. A
+// name that is not in the registry is fatal, and so is a list that resolves to
+// nothing: a worker with no capabilities comes up, heartbeats, and is never
+// placed on, so the operator who fat-fingered the flag sees a healthy process
+// serving nothing rather than an error. §6's advert is the contract, and an
+// empty one is not a worker.
+func pick(names string) ([]string, error) {
+	var out []string
 	for _, name := range strings.Split(names, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		newAdapter, ok := adapters[name]
-		if !ok {
+		if _, ok := adapters[name]; !ok {
 			return nil, fmt.Errorf("unknown adapter %q", name)
 		}
-		out = append(out, newAdapter())
+		out = append(out, name)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no adapters in %q; this worker would advertise nothing and never be placed on", names)
+	}
+	return out, nil
+}
+
+// units are the suffixes -resources accepts. Binary only: every resource the
+// blueprint names in bytes (§8.3's vram_bytes) is a hardware quantity, and a
+// card advertised as 24GB when it has 24GiB is a reservation that fits on
+// paper and OOMs on the node.
+var units = map[string]int64{
+	"": 1, "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "Ti": 1 << 40,
+	"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40,
+}
+
+// parseResources reads "vram_bytes=24GiB,cpu_milli=8000" into §4.1's map.
+//
+// It exists because capacity a node does not declare is capacity placement
+// cannot use: §8's filter reads a key missing from Total as zero, so a GPU node
+// with no vram_bytes is refused every llm.generate on the machine it is meant
+// to serve. Nothing probes the card — reading VRAM means cgo or shelling out to
+// nvidia-smi, and on this fleet llama-swap is the arbiter anyway (Invariant
+// XI); the operator who wrote the unit file knows the number.
+func parseResources(s string) (fabric.Resources, error) {
+	out := fabric.Resources{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			return nil, fmt.Errorf("resource %q is not key=value", part)
+		}
+		digits := strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' })
+		suffix := ""
+		if digits >= 0 {
+			v, suffix = v[:digits], v[digits:]
+		}
+		mul, known := units[suffix]
+		if !known {
+			return nil, fmt.Errorf("resource %q: unknown unit %q (want one of Ki/Mi/Gi/Ti[B])", part, suffix)
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("resource %q: %w", part, err)
+		}
+		out[k] = n * mul
 	}
 	return out, nil
 }
@@ -92,15 +138,35 @@ func main() {
 func run() error {
 	host, _ := os.Hostname()
 	var (
-		url   = flag.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
-		node  = flag.String("node", host, "node name; the worker id is <node>/<boot>")
-		cellN = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
-		creds = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names = flag.String("adapters", "echo", "comma-separated adapters to serve")
-		maxc  = flag.Uint("max-concurrency", 4, "most tasks to run at once")
+		url      = flag.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
+		node     = flag.String("node", host, "node name; the worker id is <node>/<boot>")
+		cellN    = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
+		creds    = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
+		names    = flag.String("adapters", "echo", "comma-separated adapters to serve (echo, llamaswap)")
+		maxc     = flag.Uint("max-concurrency", 4, "most tasks to run at once")
+		resFlag  = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
+		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
+		swapConf = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
 	)
 	flag.Parse()
 	log := slog.Default()
+
+	chosen, err := pick(*names)
+	if err != nil {
+		return err
+	}
+	// ponytail: CPU is the only capacity derived from the machine; everything
+	// else comes from -resources. A probe per resource kind is a package of
+	// per-vendor code, and the number an operator types is the one they are
+	// willing to have booked.
+	total := fabric.Resources{"cpu_milli": int64(runtime.NumCPU()) * 1000}
+	extra, err := parseResources(*resFlag)
+	if err != nil {
+		return err
+	}
+	for k, v := range extra {
+		total[k] = v
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -111,41 +177,29 @@ func run() error {
 	}
 	defer b.Close()
 
-	// The boot id is what makes a restarted node a different worker: its old
-	// leases belong to a worker that no longer exists and must be reaped, not
-	// inherited by the process that took its name.
-	boot := ulid.MustNewDefault(time.Now()).String()
-	w := worker.New(worker.Config{
-		Bus: b, Cell: *cellN, ID: *node + "/" + boot, Node: *node, BootID: boot,
-		// ponytail: capacity is CPU only, derived from the machine. §8.3's
-		// vram_gb and the rest need a probe per resource kind and a flag to
-		// override it; a node with a GPU declares it when adapters/ollama
-		// exists to use it.
-		Total:          map[string]int64{"cpu_milli": int64(runtime.NumCPU()) * 1000},
-		MaxConcurrency: uint32(*maxc),
-		// One ticker drives both the advert and the renew, so it runs at the
-		// faster of the two numbers: §6's heartbeat every 5 s against a 15 s
-		// bucket TTL. Renewing at 5 s instead of 10 s is one extra batched
-		// request per worker per tick and still satisfies §16.
-		Interval: worker.HeartbeatEvery,
-		Now:      time.Now,
-		Log:      log,
+	// No Store: this process is a worker and nothing else, so Open skips the
+	// coordinator and the cell lease entirely (§13.1 — there is one coordinator
+	// in a cell and it is fabricd's). Going through Open rather than
+	// worker.New is what gives the adapters a *fabric.Fabric to register
+	// against, and the worker its CAS for §11's spill.
+	f, err := fabric.Open(ctx, fabric.Config{
+		Node: *node, Cell: *cellN, Bus: b, Resources: total,
+		MaxConcurrency: int(*maxc), Log: log,
 	})
-	chosen, err := pick(*names)
 	if err != nil {
 		return err
 	}
-	for _, a := range chosen {
-		if err := w.Register(a.cap, a.h); err != nil {
-			return err
+	defer f.Close()
+
+	o := opts{swapURL: *swapURL, swapConf: *swapConf}
+	for _, name := range chosen {
+		if err := adapters[name](ctx, f, o); err != nil {
+			return fmt.Errorf("adapter %s: %w", name, err)
 		}
 	}
-	if err := w.Serve(ctx); err != nil {
-		return err
-	}
-	defer w.Close()
 
-	log.Info("fabric-worker: serving", "node", *node, "boot", boot, "url", *url, "adapters", *names)
+	log.Info("fabric-worker: serving", "node", *node, "url", *url,
+		"adapters", strings.Join(chosen, ","), "resources", total)
 	<-ctx.Done()
 	log.Info("fabric-worker: stopping")
 	return nil

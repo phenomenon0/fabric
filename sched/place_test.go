@@ -66,6 +66,46 @@ func TestAttrsMatchIsExactOrAtLeast(t *testing.T) {
 	}
 }
 
+// When nothing matching is resident, CapOf takes the cheapest reload. assign()
+// takes one instance per worker, so score() only ever compares across workers —
+// and on a node where every model is behind one llama-swap (Invariant XI), the
+// choice between two cold models is made here or nowhere. Without the tiebreak
+// it was made by the order the adapter happened to build its advert in, which
+// is llama-swap's config file order: a 60 s reload picked over a 10 s one
+// because it was written first.
+func TestCapOfTakesTheCheapestReloadWhenNothingIsResident(t *testing.T) {
+	cold := &fabricv0.Advert{Caps: []*fabricv0.Capability{
+		{Name: "llm.generate", Attrs: map[string]string{"model": "huge", "swap_cost_s": "60"}},
+		{Name: "llm.generate", Attrs: map[string]string{"model": "small", "swap_cost_s": "10"}},
+	}}
+	if got := sched.CapOf(cold, "llm.generate", nil).GetAttrs()["model"]; got != "small" {
+		t.Errorf("CapOf picked %q out of a cold advert, want small: 10 s of reload beats "+
+			"60 s, and config order is not a placement decision", got)
+	}
+
+	// Residency still wins outright, however it is ordered and whatever the
+	// reload would have cost: §8.1 prices a swap at up to 15 points and pays 50
+	// for a model already in VRAM.
+	resident := &fabricv0.Advert{Caps: []*fabricv0.Capability{
+		{Name: "llm.generate", Attrs: map[string]string{"model": "small", "swap_cost_s": "10"}},
+		{Name: "llm.generate", Attrs: map[string]string{"model": "huge", "swap_cost_s": "60", "loaded": "true"}},
+	}}
+	if got := sched.CapOf(resident, "llm.generate", nil).GetAttrs()["model"]; got != "huge" {
+		t.Errorf("CapOf picked %q, want the resident huge: a model already in VRAM costs "+
+			"no reload at all", got)
+	}
+
+	// An advert that prices nothing reads as free, exactly as score() reads it,
+	// so nothing is reordered under a config with no evict_costs.
+	unpriced := &fabricv0.Advert{Caps: []*fabricv0.Capability{
+		{Name: "llm.generate", Attrs: map[string]string{"model": "first"}},
+		{Name: "llm.generate", Attrs: map[string]string{"model": "second"}},
+	}}
+	if got := sched.CapOf(unpriced, "llm.generate", nil).GetAttrs()["model"]; got != "first" {
+		t.Errorf("CapOf reordered an advert that prices nothing, picking %q", got)
+	}
+}
+
 // A request_fp mismatch is not a near miss: the two sides disagree about the
 // shape of the request. Sending it anyway is how a reused field number becomes
 // a wrong answer instead of an error (§10), so the worker is not a candidate at
@@ -704,4 +744,96 @@ func TestASupersededCoordinatorStopsPlacing(t *testing.T) {
 	if n := a.runsOf("job"); n != 0 {
 		t.Errorf("A ran the task %d times", n)
 	}
+}
+
+// The reservation has to be the scored instance's, not the one Submit happened
+// to resolve. A worker advertises several instances of one capability — §15.1's
+// mac offers two llm.generate models, adapters/llamaswap one per model in
+// llama-swap's config — and the instance placement picks a cycle later is not
+// necessarily the one that answered at Submit: residency changes, and the
+// task's requires_json is a snapshot frozen at Submit.
+//
+// Filtering, Assign.Reserve and reserved_json were all reading that snapshot
+// while cap_attrs named a different entry. The worker then loads 20 GiB of
+// weights against a 4 GiB booking, and llama-swap — the one VRAM arbiter on the
+// node (Invariant XI) — evicts work the fabric still believes is resident.
+func TestTheReservationIsTheScoredInstancesNotTheSubmitSnapshot(t *testing.T) {
+	f := newFx(t)
+	const small, big = 4 * gib, 20 * gib
+	w := f.addTwoModelWorker("gpu0", 24*gib, small, big)
+
+	// The snapshot is `small`: a caller that resolved the capability while the
+	// small model was the resident one. `big` is what is loaded now, so §8.1's
+	// residency term is what placement scores.
+	id, _, err := f.st.Submit(f.clk.Now(), store.Submission{
+		Queue: "interactive", Capability: "llm.generate", RequestFP: []byte("fp"),
+		Request: []byte("job"), Requires: map[string]int64{"vram_bytes": small},
+		Idempotent: true, MaxAttempts: 3,
+	})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	f.cycle()
+	w.waitRan("job")
+	f.waitState(id, "running")
+
+	got := f.get(id)
+	// cap_attrs travels on the Assign and is not a column, so the handler's own
+	// context is where the choice is readable.
+	if placed := w.taskPlaced("job")["model"]; placed != "big" {
+		t.Fatalf("placement chose model=%q, want big: it is the resident one", placed)
+	}
+	if n := got.Reserved["vram_bytes"]; n != big {
+		t.Errorf("reserved_json books %d bytes for an attempt running the %d-byte model: "+
+			"the coordinator's free capacity is derived from this column every cycle, so "+
+			"under-booking here is a second task placed on VRAM that is already spent", n, big)
+	}
+	if free := w.w.Ledger().Free()["vram_bytes"]; free != 24*gib-big {
+		t.Errorf("worker ledger has %d bytes free, want %d: Assign.Reserve is what the "+
+			"worker debits (Invariant II), and it has to name the instance that was scored",
+			free, 24*gib-big)
+	}
+	w.releaseAll()
+	f.waitState(id, "succeeded")
+}
+
+// addTwoModelWorker advertises one capability name twice, differing in the
+// model attr and in what each instance reserves — llama-swap's shape (§8.2) with
+// the file sizes made explicit. `big` is the resident one.
+func (f *fx) addTwoModelWorker(id string, total, small, big int64) *tw {
+	f.t.Helper()
+	w := &tw{
+		f: f, id: id, ran: make(chan string, 8), done: make(chan doneMsg, 8),
+		ctxs: map[string]context.Context{}, starts: map[string]int{},
+		placed:  map[string]map[string]string{},
+		release: make(chan struct{}), blocking: true,
+	}
+	w.w = worker.New(worker.Config{
+		Bus: f.bus, Cell: "home", ID: id, Node: id, BootID: "boot",
+		Total: map[string]int64{"vram_bytes": total}, MaxConcurrency: 4,
+		Now: f.clk.Now, Log: quiet(),
+		OnDone: func(task string, err error) { w.done <- doneMsg{task, err} },
+	})
+	if err := w.w.RegisterAll("llm.generate", []*fabricv0.Capability{
+		{
+			Name: "llm.generate", Attrs: map[string]string{"model": "small"},
+			Requires:   &fabricv0.Resources{Units: map[string]int64{"vram_bytes": small}},
+			Idempotent: true, RequestFp: []byte("fp"),
+		},
+		{
+			Name: "llm.generate", Attrs: map[string]string{"model": "big", "loaded": "true"},
+			Requires:   &fabricv0.Resources{Units: map[string]int64{"vram_bytes": big}},
+			Idempotent: true, RequestFp: []byte("fp"),
+		},
+	}, w.handle); err != nil {
+		f.t.Fatalf("register %s: %v", id, err)
+	}
+	if err := w.w.Serve(f.ctx); err != nil {
+		f.t.Fatalf("serve %s: %v", id, err)
+	}
+	f.t.Cleanup(func() {
+		w.releaseAll()
+		w.w.Close()
+	})
+	return w
 }

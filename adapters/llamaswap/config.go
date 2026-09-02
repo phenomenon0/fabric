@@ -18,11 +18,6 @@ type Model struct {
 	// adapter cannot size and therefore does not advertise.
 	Path string
 	Ctx  int
-	// VRAM is an explicit `vram:` (or `vram_bytes:`) key in the model's block.
-	// llama-swap's own schema has none; it is read because §8.2 makes the
-	// reservation this adapter's to declare, and an operator who knows better
-	// than the file-size heuristic needs somewhere to say so.
-	VRAM int64
 	// SwapCost is the model's entry in `matrix.evict_costs`, in seconds — the
 	// number §8.2 puts in the advert as swap_cost_s so the score can see what a
 	// cold placement costs. Zero when the config does not say.
@@ -45,7 +40,6 @@ var (
 	// substring, do not answer for -m and -c.
 	reModelFile = regexp.MustCompile(`(?:^|\s)-m\s+(\S+)`)
 	reCtx       = regexp.MustCompile(`(?:^|\s)-c\s+(\d+)`)
-	reVRAM      = regexp.MustCompile(`(?m)^\s*vram(?:_bytes)?:\s*(\d+)`)
 	reCtxKey    = regexp.MustCompile(`(?m)^\s*ctx:\s*(\d+)`)
 )
 
@@ -141,9 +135,6 @@ func parseConfig(r io.Reader) ([]Model, error) {
 		}
 		if g := reCtxKey.FindStringSubmatch(body); g != nil {
 			m.Ctx, _ = strconv.Atoi(g[1])
-		}
-		if g := reVRAM.FindStringSubmatch(body); g != nil {
-			m.VRAM, _ = strconv.ParseInt(g[1], 10, 64)
 		}
 		out = append(out, m)
 	}

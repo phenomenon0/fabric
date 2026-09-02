@@ -148,10 +148,13 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 }
 
 // reserve is §8.2's rule: the model's file size plus a KV estimate.
+//
+// ponytail: no operator override. A `vram:` key in the model block was read
+// here and is not, because llama-swap's schema has no such key — nothing ever
+// wrote one, so the branch was an untested path guarding a config this adapter
+// invented. Add it back as a real key on Config the day the heuristic is
+// measurably wrong for a model on this node.
 func reserve(m Model) (int64, error) {
-	if m.VRAM > 0 {
-		return m.VRAM, nil
-	}
 	if m.Path == "" {
 		return 0, fmt.Errorf("no -m weights file in its command")
 	}
@@ -410,13 +413,16 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	// nothing. A reported zero corrects the queue's window from the estimate;
 	// silence would leave the estimate standing.
 	fabric.ReportCost(ctx, 0)
-	answered := out.Model
-	if answered == "" {
-		answered = model
-	}
 	return &fabricv0.GenerateReply{
-		Text:  text,
-		Model: answered,
+		Text: text,
+		// The alias placement chose, not out.Model. llama.cpp echoes back
+		// whatever it was started with, which under llama-swap is the GGUF path
+		// on the serving host — "/models/Qwen3-8B-Q4_K_M.gguf" is not a name any
+		// caller can ask for again, and it is not the name in cap_attrs that
+		// this attempt was reserved against. The reply has to name the same
+		// instance the reservation booked (Invariant XI) or a caller comparing
+		// them sees a swap that never happened.
+		Model: model,
 		Usage: &fabricv0.Usage{
 			PromptTokens:     out.Usage.PromptTokens,
 			CompletionTokens: out.Usage.CompletionTokens,

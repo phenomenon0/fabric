@@ -60,7 +60,7 @@ models:
   #     ${llama_server} -m ${models_dir}/Rocinante.gguf -c 8192
 
   "bonsai-27b":
-    vram: 9000000000
+    vram: 9000000000   # not llama-swap's schema and not read: an unknown key
     cmd: >
       ${llama_server} --port ${PORT} -m ${models_dir}/Bonsai-27B.gguf -ngl 99 -c 16384
 
@@ -77,7 +77,7 @@ matrix:
 	}
 	want := []Model{
 		{Name: "qwen3.5-9b", Path: "/models/Qwen3.5-9B-Q4_K_M.gguf", Ctx: 262144},
-		{Name: "bonsai-27b", Path: "/models/Bonsai-27B.gguf", Ctx: 16384, VRAM: 9000000000, SwapCost: 10},
+		{Name: "bonsai-27b", Path: "/models/Bonsai-27B.gguf", Ctx: 16384, SwapCost: 10},
 	}
 	if len(models) != len(want) {
 		t.Fatalf("parsed %v, want %v: a commented-out model is not a model, and every "+
@@ -167,7 +167,11 @@ func newSwap(t *testing.T, ready ...string) *swap {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{
-			"model": req.Model,
+			// What llama.cpp actually echoes: the file it was started with, not
+			// the alias llama-swap routes on. A stub that echoed req.Model back
+			// could not tell whether the adapter reports the name placement
+			// chose or whatever the server said.
+			"model": "/models/" + req.Model + "-Q4_K_M.gguf",
 			"choices": []map[string]any{
 				{"message": map[string]string{"role": "assistant", "content": "hello from " + req.Model}},
 			},
@@ -459,6 +463,12 @@ func TestLiveLlamaSwapAnswers(t *testing.T) {
 	}
 	if strings.TrimSpace(out.GetText()) == "" {
 		t.Errorf("live generate returned no text (model %q, usage %v)", out.GetModel(), out.GetUsage())
+	}
+	// The alias, not llama.cpp's echo of the GGUF path: the reply has to name
+	// the instance the reservation was made against (Invariant XI), and a path
+	// on the serving host is not a name any caller can ask for again.
+	if got := out.GetModel(); got != loaded {
+		t.Errorf("live reply names model %q, want the placed alias %q", got, loaded)
 	}
 	t.Logf("live %s: %q", out.GetModel(), strings.TrimSpace(out.GetText()))
 }

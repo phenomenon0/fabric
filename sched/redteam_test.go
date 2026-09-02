@@ -175,9 +175,13 @@ type tw struct {
 	ran  chan string
 	done chan doneMsg
 
-	mu       sync.Mutex
-	ctxs     map[string]context.Context
-	starts   map[string]int
+	mu     sync.Mutex
+	ctxs   map[string]context.Context
+	starts map[string]int
+	// placed is the capability instance §8 chose for each label, read off the
+	// handler's context: the reservation is that instance's, so a test that
+	// checks reserved_json has to be able to say which entry it belongs to.
+	placed   map[string]map[string]string
 	release  chan struct{}
 	blocking bool
 	// cost, when set, is what the handler reports through §8.5's ReportCost —
@@ -231,6 +235,9 @@ func (w *tw) handle(ctx context.Context, req []byte) ([]byte, error) {
 	w.mu.Lock()
 	w.ctxs[label] = ctx
 	w.starts[label]++
+	if w.placed != nil {
+		w.placed[label] = worker.Placed(ctx)
+	}
 	release := w.release
 	report := w.cost
 	w.mu.Unlock()
@@ -308,6 +315,12 @@ func (w *tw) taskCtx(label string) context.Context {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.ctxs[label]
+}
+
+func (w *tw) taskPlaced(label string) map[string]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.placed[label]
 }
 
 func (w *tw) runsOf(label string) int {
@@ -917,4 +930,61 @@ func TestAFailedRenewIsNotAcknowledged(t *testing.T) {
 		t.Error("the handler is still running past its granted lease_until: an unwritten renew " +
 			"was acknowledged as a renewal, and the reaper has placed this task on another worker")
 	}
+}
+
+// The window between the worker's clock and the coordinator's. A worker drops
+// an attempt the moment its own lease_until passes (§5.3's Temporal rule — it
+// stops rather than paying to spill a result nobody will accept) and says so
+// with LEASE_LOST. The coordinator's reaper has not run yet, so the row is
+// still leased at that epoch and the fenced write would land.
+//
+// Landing it is the bug. The worker's LEASE_LOST is "I have nothing to report",
+// not "this attempt failed": it carries no Retryable, so recording it as the
+// failure finalized an idempotent, retryable task at attempt 1 of 3 — with a
+// reason that says the lease was lost, which is precisely the case §5.3 sends
+// back to pending. The attempt is left alone and the reaper decides on the
+// coordinator's own clock.
+func TestAWorkerDroppingItsOwnExpiredLeaseDoesNotFailTheTask(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, true, true)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+	f.waitState(id, "running")
+
+	// Past the lease on the worker's clock, and RenewAll before any cycle: this
+	// is the worker noticing first, which is the whole point of the window.
+	f.clk.Advance(sched.LeaseTTL + time.Second)
+	a.w.RenewAll(f.ctx, f.clk.Now())
+	a.releaseAll()
+	if d := a.waitDone(); worker.Code(d.err) != "LEASE_LOST" {
+		t.Fatalf("the dropped attempt's Complete = %v (code %q), want LEASE_LOST: the "+
+			"worker's fence is gone and the coordinator has to say so", d.err, worker.Code(d.err))
+	}
+
+	if got := f.get(id); got.State == "failed" {
+		t.Fatalf("task is failed after the worker dropped its own lease (%v): it is "+
+			"idempotent with 3 attempts and nothing has decided anything yet", got.Error)
+	}
+
+	// Now the coordinator's clock catches up and §5.3's three-way rule runs.
+	// Retryable and idempotent means pending with a backoff, not failed.
+	f.cycle()
+	if got := f.get(id); got.State != "pending" {
+		t.Fatalf("task is %q after the reap (%v), want pending: §5.3 sends a retryable "+
+			"idempotent attempt back to the queue", got.State, got.Error)
+	}
+	if got := f.get(id); got.Attempt != 1 {
+		t.Errorf("attempt = %d after one lost lease, want 1", got.Attempt)
+	}
+
+	// And it really does run again, on the same worker, once the backoff is up.
+	// The heartbeat is because time moved: §6's advert bucket has a 15 s TTL and
+	// this test has skipped past two minutes of it.
+	f.clk.Advance(2 * time.Minute)
+	a.heartbeat()
+	f.cycle()
+	a.waitRan("job")
+	f.waitState(id, "succeeded")
 }

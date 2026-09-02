@@ -53,3 +53,24 @@ func Frac(r, total map[string]int64, k string) float64 {
 	}
 	return float64(r[k]) / float64(t)
 }
+
+// Max is the per-key maximum of a and b, over the union of both key sets.
+//
+// It is how placement books what it actually chose (§8): a task's Requires is
+// the estimate frozen at Submit from whichever capability instance resolved
+// then, and the instance the score picks a cycle later may be a bigger model on
+// the same worker. The reservation has to cover both — the caller's own floor
+// and the instance's advertised need — or Invariant XI's one arbiter is booking
+// weights nobody accounted for.
+func Max(a, b map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		if v > out[k] {
+			out[k] = v
+		}
+	}
+	return out
+}

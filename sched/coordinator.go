@@ -508,6 +508,21 @@ func (c *Coordinator) onComplete(data []byte) error {
 			m.GetTaskId(), m.GetEpoch())
 	}
 	if werr := m.GetError(); werr != nil {
+		// A worker reporting LEASE_LOST is reporting that it has nothing to
+		// report: it dropped the attempt because its own lease_until passed
+		// (worker.go's holds check), which the coordinator's clock has not
+		// reached yet. Writing that as the attempt's failure spends an attempt
+		// on a fence the coordinator still considers valid, and — because the
+		// worker sends it without Retryable — finalizes an idempotent task that
+		// §5.3 says must go back to pending. Leave the row alone and let the
+		// reaper apply the three-way rule when the coordinator's own clock
+		// agrees the lease is gone. The sentinel still answers the worker with
+		// code LEASE_LOST, which is the truth from its side.
+		if werr.GetCode() == "LEASE_LOST" {
+			c.log.Warn("fabric/sched: worker dropped an attempt whose lease it no longer holds",
+				"task", m.GetTaskId(), "epoch", m.GetEpoch(), "worker", m.GetWorkerId())
+			return store.ErrLeaseLost
+		}
 		t, err := c.st.Get(m.GetTaskId())
 		if err != nil {
 			return err

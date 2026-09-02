@@ -1014,7 +1014,13 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 
 	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID}
 	switch {
-	case herr != nil:
+	// Before the handler's own error, not after. When this worker aborted the
+	// attempt itself, the handler's error IS the abort — tw's ctx.Err(), an
+	// http client's "context canceled" — and reporting that under a fence the
+	// coordinator still considers valid writes CANCELLED, which is not
+	// retryable, onto a task §5.3 would have sent back to the queue. The
+	// handler failing and the fence being gone are not independent facts here:
+	// losing the lease is what cancelled the handler.
 	case !w.holds(id, epoch):
 		// The fence is already gone: this worker dropped the attempt because
 		// its own lease_until passed, or because RenewAck named it lost.
@@ -1038,6 +1044,9 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 			Code:    "LEASE_LOST",
 			Message: "fabric/worker: " + w.cfg.ID + " finished task " + id + " after its lease at that epoch was gone",
 		}}
+		// Dropped, so the tail below does not overwrite this outcome with it.
+		herr = nil
+	case herr != nil:
 	default:
 		// §8.5's actual, if the handler reported one. Only on the success
 		// branch: a failed attempt corrects nothing, because the estimate it

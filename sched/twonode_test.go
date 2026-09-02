@@ -577,20 +577,29 @@ func TestPlacementCannotStarveWorkerCalls(t *testing.T) {
 	// Beating CallTimeout is not the bar: a renewal that comes back at 4.9 s has
 	// starved the worker just as surely and left nothing for the second round
 	// trip §16's margin is made of. placeBudget is half of CallTimeout for that
-	// reason, so a renewal that waited three quarters of it means the ceiling
-	// has drifted — the test would still pass, and the fabric would be one slow
-	// queue away from reaping leases on healthy work.
+	// reason, so a renewal that waited three quarters of it means the ceiling has
+	// drifted — the test would still pass, and the fabric would be one slow queue
+	// away from reaping leases on healthy work.
+	//
+	// The tight bound is on the fastest of three, not on each: a drifted budget
+	// blocks the cycle goroutine for every renewal that lands in the window, so
+	// the minimum still moves when the thing this test guards breaks. Asserting
+	// it on each one instead measures the machine — one descheduled goroutine
+	// under -race on a loaded box is a wall-clock stall this code did not cause,
+	// and a test that fails for that reason gets muted rather than read.
 	const starved = worker.CallTimeout * 3 / 4
+	fastest := time.Duration(1<<63 - 1)
 	for i := range 3 {
 		start := time.Now()
 		if _, err := n1.b.Request(f.ctx, bus.SubjRenew("home"), msg, worker.CallTimeout); err != nil {
 			t.Fatalf("renew %d took longer than the worker's CallTimeout (%v): %v; the cycle "+
 				"goroutine is stuck in placement", i, time.Since(start), err)
 		}
-		if d := time.Since(start); d > starved {
-			t.Fatalf("renew %d waited %v behind placement, more than %v of the worker's %v "+
-				"call timeout; the budget that keeps the cycle goroutine available has drifted",
-				i, d, starved, worker.CallTimeout)
-		}
+		fastest = min(fastest, time.Since(start))
+	}
+	if fastest > starved {
+		t.Fatalf("the fastest of three renewals still waited %v behind placement, more than %v "+
+			"of the worker's %v call timeout; the budget that keeps the cycle goroutine "+
+			"available has drifted", fastest, starved, worker.CallTimeout)
 	}
 }

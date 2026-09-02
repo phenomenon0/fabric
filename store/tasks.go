@@ -734,7 +734,7 @@ func (s *Store) Resume(now time.Time, id string) error {
 	return s.unblock(now, id, `UPDATE tasks
 		SET state = CASE WHEN lease_epoch=0 THEN 'pending' ELSE 'eligible' END,
 		    block_reason=NULL, error_json=NULL, updated_at=?1
-		WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch`,
+		WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch, attempt`,
 		"RESUMED", "", "approval:"+id, ms(now), id)
 }
 
@@ -749,28 +749,38 @@ func (s *Store) Reject(now time.Time, id, reason string) error {
 		return err
 	}
 	return s.unblock(now, id, `UPDATE tasks SET state='failed', finalized_at=?1, error_json=?3,
-		block_reason=NULL, updated_at=?1 WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch`,
+		block_reason=NULL, updated_at=?1 WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch, attempt`,
 		"FAILED", `{"code":"CANCELLED","reason":"rejected"}`, "reject:"+id, ms(now), id, js)
 }
 
 // unblock is the shared body of Resume and Reject: one UPDATE guarded on
 // state='blocked', its journal row, and ErrNotFound when the row was not
 // blocked. Two copies of that would be two places for the guard to drift.
-func (s *Store) unblock(now time.Time, id, stmt, evType, payload, dedupeKey string, args ...any) error {
+//
+// stmt must RETURNING lease_epoch, attempt, and keyPrefix is completed with
+// that attempt. A task can be blocked more than once — the reaper parks every
+// interrupted non-idempotent attempt (§5.3) — so a key of "approval:<id>"
+// alone made the second human decision on the same task a no-op against the
+// ON CONFLICT DO NOTHING in appendEvent: the row moved and nothing in Watch
+// ever said so. §14's own request key is already scoped this way
+// ("approval-req:<id>:<attempt>"), and the answer has to match the question.
+func (s *Store) unblock(now time.Time, id, stmt, evType, payload, keyPrefix string, args ...any) error {
 	tx, err := s.begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var epoch uint64
-	err = tx.QueryRow(stmt, args...).Scan(&epoch)
+	var attempt int64
+	err = tx.QueryRow(stmt, args...).Scan(&epoch, &attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if err := appendEvent(tx, id, now, epoch, evType, payload, dedupeKey); err != nil {
+	if err := appendEvent(tx, id, now, epoch, evType, payload,
+		keyPrefix+":"+strconv.FormatInt(attempt, 10)); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
