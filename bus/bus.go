@@ -33,6 +33,29 @@ var ErrNoResponders = errors.New("fabric/bus: no responders")
 // it into TIMEOUT for exactly that reason.
 var ErrNoReply = errors.New("fabric/bus: handler sent no reply")
 
+// ErrFull is a DurablePublish refused because the durable lane is at the bound
+// LimitStream set for it. It is the transport half of Invariant V: a producer
+// that outruns its consumer has to be told to wait, because the alternative is
+// a queue that grows until the process dies. Callers block and retry; they do
+// not drop, because the lane it can happen on is the Reliable one.
+var ErrFull = errors.New("fabric/bus: durable lane is full")
+
+// Limits is the optional half of Bus that a transport with a real durable
+// queue implements: it declares an upper bound on how far ahead of its
+// consumer a durable subject may run.
+//
+// Optional rather than a Bus method because it is only meaningful where the
+// durable lane is a separate store with a depth of its own. bus/inproc
+// delivers a DurablePublish straight into the subscriber, so its bound is the
+// subscriber's own buffer and there is nothing here to set — and a method
+// every transport had to declare but only one could honour would be a promise
+// the interface cannot keep (Invariant VII).
+type Limits interface {
+	// LimitStream bounds subject at maxMsgs undelivered messages. Publishing
+	// past the bound returns ErrFull rather than growing the queue.
+	LimitStream(ctx context.Context, subject string, maxMsgs int) error
+}
+
 // Msg is one delivery. Reply is nil unless the message came from Request.
 type Msg struct {
 	Subject string
@@ -68,6 +91,11 @@ func SubjStart(cell string) string          { return "fabric." + cell + ".task.s
 func SubjRenew(cell string) string          { return "fabric." + cell + ".task.renew" }
 func SubjComplete(cell string) string       { return "fabric." + cell + ".task.complete" }
 func SubjProgress(cell string) string       { return "fabric." + cell + ".task.progress" }
+
+// SubjStream is §9.2's stream lane: one subject per named flow. A stream is
+// not per worker id — a Broadcast has one publisher and any number of
+// receivers, and which node runs the publisher is not part of the name.
+func SubjStream(cell, name string) string { return "fabric." + cell + ".stream." + name }
 
 // SubjCmd is §9.2's Command lane: request/reply with queue group
 // "<capability>", so one Do reaches exactly one provider. It is a different

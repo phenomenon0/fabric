@@ -1,0 +1,236 @@
+package fabric
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"testing"
+	"time"
+
+	natsbus "github.com/phenomenon0/fabric/bus/nats"
+	"github.com/phenomenon0/fabric/object"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+// openSpill is openInternal with a CAS of its own, so the objects a test writes
+// cannot be answered out of another test's directory.
+func openSpill(t *testing.T) *Fabric {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	dir := t.TempDir()
+	f, err := Open(ctx, Config{
+		Node:      "omen",
+		Store:     filepath.Join(dir, "fabric.db"),
+		Objects:   filepath.Join(dir, "objects"),
+		Resources: Resources{"cpu_milli": 4000},
+		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { f.Close(); cancel() })
+	err = Provide(f, Capability{
+		Name: "test.echo", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return in, nil
+	})
+	if err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+	return f
+}
+
+// TestABigInputNeverEntersTheCoordinator is §17 row 3's criterion, scaled from
+// 4 GB to 4 MiB so it runs in a test: the number that must not grow is the
+// coordinator's, and a spill rule that stopped working would fail this while
+// every functional test still passed.
+//
+// Both directions matter. A request that travelled inline would put the payload
+// in the task row, and a *result* that travelled inline would put it there on
+// the way back — Invariant III is about the ledger, and the ledger is written
+// twice per task.
+func TestABigInputNeverEntersTheCoordinator(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f := openSpill(t)
+
+	payload := bytes.Repeat([]byte("fabric objects "), 4<<20/15)
+	if len(payload) <= object.MaxInline {
+		t.Fatalf("the fixture is %d bytes; it has to exceed the 64 KiB spill threshold", len(payload))
+	}
+	before := f.coord.BytesIn()
+
+	id, err := Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "big", Payload: payload})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	out, err := Await[*fabricv0.Envelope](ctx, f, id)
+	if err != nil {
+		t.Fatalf("await: %v", err)
+	}
+	if !bytes.Equal(out.GetPayload(), payload) {
+		t.Fatalf("round trip returned %d bytes, want %d", len(out.GetPayload()), len(payload))
+	}
+
+	// The row is the coordinator's copy of the task. Both blobs have to be
+	// references, and the references have to be addresses — a truncated or
+	// empty ref would pass a "the row is small" check while losing the data.
+	row, err := f.st.Get(string(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(row.Request) != 0 || !object.Valid(row.RequestRef) {
+		t.Errorf("row holds %d request bytes and ref %q; want 0 and an address",
+			len(row.Request), row.RequestRef)
+	}
+	if len(row.Result) != 0 || !object.Valid(row.ResultRef) {
+		t.Errorf("row holds %d result bytes and ref %q; want 0 and an address",
+			len(row.Result), row.ResultRef)
+	}
+
+	if got := f.coord.BytesIn() - before; got >= object.MaxInline {
+		t.Errorf("the coordinator accepted %d bytes for one 4 MiB task; §11 caps a task row at %d",
+			got, object.MaxInline)
+	}
+}
+
+// A Command has no task row at all, so the thing to prove is the other half of
+// §11: the payload does not travel on the wire either. That is not an
+// optimisation over NATS — the default max_payload is 1 MiB, so a 4 MiB Do that
+// did not spill would simply fail.
+func TestABigCommandTravelsAsAReference(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f := openSpill(t)
+
+	payload := bytes.Repeat([]byte("x"), 4<<20)
+	before := f.coord.BytesIn()
+	out, err := Do[*fabricv0.Envelope](ctx, f, "test.echo", &fabricv0.Envelope{Id: "cmd", Payload: payload})
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if !bytes.Equal(out.GetPayload(), payload) {
+		t.Fatalf("command returned %d bytes, want %d", len(out.GetPayload()), len(payload))
+	}
+	if got := f.coord.BytesIn() - before; got >= object.MaxInline {
+		t.Errorf("a Command put %d bytes through the coordinator; it has no task row to put them in", got)
+	}
+}
+
+// Put/Get are §4's object API. The reference is the whole contract — it is what
+// a 4 GB input becomes on its way through the ledger — so a Get that returned
+// the wrong bytes would be worse than one that failed.
+func TestPutGetThroughTheFabric(t *testing.T) {
+	ctx := t.Context()
+	f := openSpill(t)
+
+	body := bytes.Repeat([]byte("shard"), 100_000)
+	ref, err := Put(ctx, f, bytes.NewReader(body), "fabric.v0.Envelope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Size != uint64(len(body)) || ref.Schema != "fabric.v0.Envelope" || !object.Valid(ref.Hash) {
+		t.Fatalf("ref = %+v", ref)
+	}
+	rc, err := Get(ctx, f, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatal("Get returned different bytes than Put stored")
+	}
+}
+
+// TestABigInputCrossesNodesAsAReference is the same criterion with the two
+// halves on different nodes and a real bus between them, which is the case §11
+// was written for: the coordinator hands the worker 68 bytes, and the worker
+// turns them into 4 MiB out of the JetStream object store on its own. Nothing
+// in the one-process test can fail if the transfer half is missing, because
+// there both Fabrics share a directory.
+func TestABigInputCrossesNodesAsAReference(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	coordDir, workerDir := t.TempDir(), t.TempDir()
+	coord, err := Open(ctx, Config{
+		Node: "omen", Bus: b, Store: filepath.Join(coordDir, "fabric.db"),
+		Objects: filepath.Join(coordDir, "objects"), Log: quiet,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { coord.Close() })
+	node, err := Open(ctx, Config{
+		Node: "depths-mac", Bus: b, Objects: filepath.Join(workerDir, "objects"),
+		Resources: Resources{"cpu_milli": 4000}, Log: quiet,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { node.Close() })
+	if err := Provide(node, Capability{
+		Name: "test.echo", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return in, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := bytes.Repeat([]byte("across the wire "), 4<<20/16)
+	before := coord.coord.BytesIn()
+
+	// The advert reaches the coordinator through a KV watch, which is not
+	// synchronous over NATS. Retrying the Submit is the honest wait: it is
+	// exactly what a caller that raced a worker's first heartbeat would do.
+	var id TaskID
+	for deadline := time.Now().Add(20 * time.Second); ; {
+		id, err = Submit(ctx, coord, "test.echo", &fabricv0.Envelope{Id: "big", Payload: payload})
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	out, err := Await[*fabricv0.Envelope](ctx, coord, id)
+	if err != nil {
+		t.Fatalf("await: %v", err)
+	}
+	if !bytes.Equal(out.GetPayload(), payload) {
+		t.Fatalf("round trip returned %d bytes, want %d", len(out.GetPayload()), len(payload))
+	}
+
+	row, err := coord.st.Get(string(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !object.Valid(row.RequestRef) || !object.Valid(row.ResultRef) {
+		t.Fatalf("row refs = %q / %q; want two addresses", row.RequestRef, row.ResultRef)
+	}
+	// The worker's own CAS holds the request: it was not handed the bytes, it
+	// fetched them from FABRIC_OBJECTS and cached them (§11's "local CAS first,
+	// then the bus").
+	if !node.obj.Has(row.RequestRef) {
+		t.Error("the worker never pulled the request object; the reference did not travel")
+	}
+	if got := coord.coord.BytesIn() - before; got >= object.MaxInline {
+		t.Errorf("the coordinator accepted %d bytes for a 4 MiB task across two nodes", got)
+	}
+}

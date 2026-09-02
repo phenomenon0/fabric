@@ -14,6 +14,7 @@ import (
 
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/internal/res"
+	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
 )
@@ -265,9 +266,7 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 	if cd.cp.GetAttrs()["loaded"] == "true" {
 		s += 50
 	}
-	// ponytail: §8's locality term (30 * fraction of inputs already on w) is 0
-	// until object/ exists in phase 3 — there is no index yet of which worker
-	// holds which blob, and guessing would be worse than not scoring it.
+	s += 30 * localFrac(t.Inputs, w.Advert.GetCasBloom())
 	if t.Scope != "" && strings.HasPrefix(t.Scope, w.Node) {
 		s += 20
 	}
@@ -280,6 +279,27 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 		s -= 25 * price(cd.cp) / maxCost
 	}
 	return s
+}
+
+// localFrac is §8's locality term: the fraction of a task's inputs the
+// candidate already holds, read off the CAS summary in its advert (§11).
+//
+// A worker that publishes no summary scores 0 rather than 1: an old or
+// object-less worker must not outrank one that actually holds the blobs. The
+// filter's false positives cost one fetch and its guarantee is the one that
+// matters — it never says no about something held — so a wrong answer here
+// misplaces a task, it does not lose one.
+func localFrac(inputs []string, bloom []byte) float64 {
+	if len(inputs) == 0 || len(bloom) == 0 {
+		return 0
+	}
+	var have int
+	for _, a := range inputs {
+		if object.BloomHas(bloom, a) {
+			have++
+		}
+	}
+	return float64(have) / float64(len(inputs))
 }
 
 // price is the candidate's advertised cost for this call, in micro-USD.

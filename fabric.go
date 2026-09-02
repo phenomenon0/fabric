@@ -18,6 +18,7 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
 	"github.com/phenomenon0/fabric/internal/fp"
+	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
@@ -33,6 +34,10 @@ type Config struct {
 	Store          string
 	Resources      Resources
 	MaxConcurrency int
+
+	// Objects is this node's CAS directory (§4: every node). Empty means
+	// DefaultObjectDir.
+	Objects string
 
 	// Bus is the transport. nil means a private in-process bus, which is
 	// Invariant VII: local execution is always available, same API.
@@ -51,6 +56,7 @@ type Fabric struct {
 	cfg   Config
 	bus   bus.Bus
 	st    *store.Store
+	obj   *object.Store
 	coord *sched.Coordinator
 	w     *worker.Worker
 
@@ -83,8 +89,22 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		cfg.MaxConcurrency = 8
 	}
 
+	if cfg.Objects == "" {
+		cfg.Objects = DefaultObjectDir()
+	}
+
 	f := &Fabric{cfg: cfg, bus: cfg.Bus, caps: map[string]Capability{}}
 	f.ctx, f.cancel = context.WithCancel(ctx)
+
+	// The CAS is opened before anything can be submitted or placed: §11's
+	// spill rule runs on the Submit path, and a node whose object store failed
+	// to open would truncate a large payload into a task row rather than fail.
+	obj, err := object.Open(cfg.Objects, f.bus)
+	if err != nil {
+		f.cancel()
+		return nil, err
+	}
+	f.obj = obj
 
 	if cfg.Store != "" {
 		st, err := store.Open(cfg.Store)
@@ -111,7 +131,7 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	boot := store.NewID(cfg.Now())
 	f.w = worker.New(worker.Config{
 		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node + "/" + boot, Node: cfg.Node,
-		BootID: boot, Total: cfg.Resources,
+		BootID: boot, Total: cfg.Resources, Objects: obj,
 		MaxConcurrency: uint32(cfg.MaxConcurrency),
 		Interval:       worker.RenewEvery, Now: cfg.Now, Log: cfg.Log,
 	})
@@ -144,7 +164,28 @@ func (f *Fabric) Close() error {
 func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.Context, in I) (O, error)) error {
 	var zi I
 	var zo O
-	pc := &fabricv0.Capability{
+	pc := capProto(cap, zi, zo)
+	if err := f.w.Register(pc, func(ctx context.Context, req []byte) ([]byte, error) {
+		in := zi.ProtoReflect().New().Interface().(I)
+		if err := proto.Unmarshal(req, in); err != nil {
+			return nil, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
+		}
+		out, err := h(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		return proto.Marshal(out)
+	}); err != nil {
+		return err
+	}
+	return f.advertise(cap)
+}
+
+// capProto is the advert form of a Capability. Provide and ProvideStream both
+// build it, and a second copy would be a second place for the fingerprints to
+// stop matching what the handler actually decodes (§10).
+func capProto(cap Capability, zi, zo proto.Message) *fabricv0.Capability {
+	return &fabricv0.Capability{
 		Name:       cap.Name,
 		Attrs:      cap.Attrs,
 		Requires:   &fabricv0.Resources{Units: cap.Requires},
@@ -160,25 +201,15 @@ func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.C
 			Unit:         cap.Cost.Unit,
 		},
 	}
-	if err := f.w.Register(pc, func(ctx context.Context, req []byte) ([]byte, error) {
-		in := zi.ProtoReflect().New().Interface().(I)
-		if err := proto.Unmarshal(req, in); err != nil {
-			return nil, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
-		}
-		out, err := h(ctx, in)
-		if err != nil {
-			return nil, err
-		}
-		return proto.Marshal(out)
-	}); err != nil {
-		return err
-	}
+}
+
+// advertise records the capability locally and heartbeats immediately: a
+// Submit on the next line has to be able to find it, and waiting for the
+// heartbeat tick would make that a race that only shows up on a fast machine.
+func (f *Fabric) advertise(cap Capability) error {
 	f.mu.Lock()
 	f.caps[cap.Name] = cap
 	f.mu.Unlock()
-	// Advertise immediately: a Submit on the next line has to be able to find
-	// this capability, and waiting for the heartbeat tick would make that a
-	// race that only shows up on a fast machine.
 	return f.w.Heartbeat(f.ctx, f.cfg.Now())
 }
 
@@ -300,7 +331,15 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	if !adv.GetIdempotent() && attempts > 1 {
 		attempts = 1
 	}
-	payload, err := proto.Marshal(in)
+	marshalled, err := proto.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	// §11's spill rule, applied before the row is written: a request over
+	// 64 KiB becomes a 68-byte reference and the bytes go to the CAS. This is
+	// where Invariant III is actually enforced — the coordinator's SQLite file
+	// never sees the payload, so a 4 GB input costs the ledger nothing.
+	payload, ref, err := f.spill(ctx, marshalled)
 	if err != nil {
 		return "", err
 	}
@@ -312,9 +351,13 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	for _, r := range spec.Inputs {
 		inputs = append(inputs, r.Hash)
 	}
+	// Counted before the row is written, so §17 row 3's byte counter measures
+	// what the coordinator actually accepted rather than what the bus carried:
+	// on a single-process fabric Submit is the coordinator's whole input.
+	f.coord.Ingest(len(payload))
 	id, _, err := f.st.Submit(f.cfg.Now(), store.Submission{
 		Queue: spec.Queue, Capability: cap, Scope: spec.Scope, Attrs: spec.Attrs,
-		Requires: requires, RequestFP: adv.GetRequestFp(), Request: payload,
+		Requires: requires, RequestFP: adv.GetRequestFp(), Request: payload, RequestRef: ref,
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),
 		Deadline: spec.Deadline, NotBefore: spec.NotBefore,
@@ -469,8 +512,15 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 		}
 		switch {
 		case t.State == StateSucceeded:
+			// A result over 64 KiB is in the CAS, not in the row (§11): the
+			// task table holds the reference and the caller fetches the bytes,
+			// which is what keeps a large reply out of the coordinator too.
+			b, err := f.unspill(ctx, t.Result, t.ResultRef)
+			if err != nil {
+				return zero, err
+			}
 			out := zero.ProtoReflect().New().Interface().(O)
-			if err := proto.Unmarshal(t.Result, out); err != nil {
+			if err := proto.Unmarshal(b, out); err != nil {
 				return zero, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
 			}
 			return out, nil
@@ -642,7 +692,18 @@ func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Me
 	for _, o := range opts {
 		o(&spec)
 	}
-	req, err := proto.Marshal(in)
+	marshalled, err := proto.Marshal(in)
+	if err != nil {
+		return zero, err
+	}
+	// §11's spill rule applies to a Command's payload too, and over NATS it is
+	// not an optimisation: the default max_payload is 1 MiB, so a Do with a
+	// large input is undeliverable unless it travels as a reference.
+	env, err := f.envelope(ctx, fabricv0.Kind_COMMAND, cap, marshalled)
+	if err != nil {
+		return zero, err
+	}
+	req, err := proto.Marshal(env)
 	if err != nil {
 		return zero, err
 	}
@@ -682,8 +743,12 @@ func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Me
 	if werr := rep.GetError(); werr != nil {
 		return zero, ErrorFromProto(werr)
 	}
+	b, err := f.unspill(ctx, rep.GetResult(), rep.GetResultRef())
+	if err != nil {
+		return zero, err
+	}
 	out := zero.ProtoReflect().New().Interface().(O)
-	if err := proto.Unmarshal(rep.GetResult(), out); err != nil {
+	if err := proto.Unmarshal(b, out); err != nil {
 		return zero, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
 	}
 	return out, nil

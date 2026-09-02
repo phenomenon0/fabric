@@ -80,6 +80,7 @@ type Bus struct {
 
 var _ bus.Bus = (*Bus)(nil)
 var _ bus.KV = (*Bus)(nil)
+var _ bus.Limits = (*Bus)(nil)
 
 // Open dials (or starts) the bus and makes sure the two KV buckets §9.2 names
 // exist. Both are created here rather than on first use because they are the
@@ -314,8 +315,55 @@ func (b *Bus) DurablePublish(ctx context.Context, subject string, data []byte) e
 	if _, err := b.stream(ctx, subject); err != nil {
 		return err
 	}
-	_, err := b.js.Publish(ctx, subject, data)
-	return err
+	if _, err := b.js.Publish(ctx, subject, data); err != nil {
+		if full(err) {
+			return bus.ErrFull
+		}
+		return err
+	}
+	return nil
+}
+
+// full recognises the server's refusal to store a message on a stream that is
+// at its bound with Discard: New. It is matched on the description because the
+// API code it arrives under (10077, JSStreamStoreFailedF) is the generic
+// "store said no" and covers real IO failures too — which must stay errors,
+// not backpressure a producer would sit and retry forever against.
+func full(err error) bool {
+	var api *jetstream.APIError
+	if !errors.As(err, &api) {
+		return false
+	}
+	return strings.Contains(api.Description, "maximum messages exceeded") ||
+		strings.Contains(api.Description, "maximum bytes exceeded")
+}
+
+// LimitStream is bus.Limits: it (re)declares subject as a bounded work queue.
+//
+// WorkQueuePolicy so an acknowledged message leaves the stream — the bound has
+// to measure how far the consumer is behind, not how much has ever been sent —
+// and Discard: New so the *producer* is refused rather than the oldest frame
+// being dropped, which is the difference between Reliable/Block and
+// BestEffort/DropOldest (§12).
+func (b *Bus) LimitStream(ctx context.Context, subject string, maxMsgs int) error {
+	if maxMsgs <= 0 {
+		return nil
+	}
+	s, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name: streamName(subject), Subjects: []string{subject},
+		Retention: jetstream.WorkQueuePolicy, Discard: jetstream.DiscardNew,
+		MaxMsgs: int64(maxMsgs),
+	})
+	if err != nil {
+		return err
+	}
+	// Cached under the same key stream() uses, so a DurableSubscribe on this
+	// subject binds to the bounded stream instead of racing to create an
+	// unbounded one beside it.
+	b.mu.Lock()
+	b.streams[subject] = s
+	b.mu.Unlock()
+	return nil
 }
 
 // DurableSubscribe binds a named durable consumer, so a subscriber that was

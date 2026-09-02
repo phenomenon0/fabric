@@ -262,8 +262,16 @@ type Advert struct {
 	Caps           []*Capability          `protobuf:"bytes,7,rep,name=caps" json:"caps,omitempty"`
 	MaxConcurrency uint32                 `protobuf:"varint,8,opt,name=max_concurrency,json=maxConcurrency" json:"max_concurrency,omitempty"`
 	Draining       bool                   `protobuf:"varint,9,opt,name=draining" json:"draining,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// A bloom filter over the content addresses this node's CAS already holds,
+	// read by §8's locality term (BLUEPRINT §11). Fixed 1 KiB, k=4; the geometry
+	// is object.Bloom's and a summary of any other length is not read.
+	//
+	// §11 puts it in `attrs["cas.bloom"]`, but an Advert has no attrs map — only
+	// a Capability does, and the CAS is a fact about the node, not about one
+	// capability. One typed field rather than a map plus a base64 string.
+	CasBloom      []byte `protobuf:"bytes,10,opt,name=cas_bloom,json=casBloom" json:"cas_bloom,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Advert) Reset() {
@@ -359,6 +367,13 @@ func (x *Advert) GetDraining() bool {
 	return false
 }
 
+func (x *Advert) GetCasBloom() []byte {
+	if x != nil {
+		return x.CasBloom
+	}
+	return nil
+}
+
 var File_fabric_v0_worker_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_worker_proto_rawDesc = "" +
@@ -395,7 +410,7 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\n" +
 	"AttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xae\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xcb\x02\n" +
 	"\x06Advert\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12\x12\n" +
 	"\x04node\x18\x02 \x01(\tR\x04node\x12\x17\n" +
@@ -405,7 +420,9 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\x04free\x18\x06 \x01(\v2\x14.fabric.v0.ResourcesR\x04free\x12)\n" +
 	"\x04caps\x18\a \x03(\v2\x15.fabric.v0.CapabilityR\x04caps\x12'\n" +
 	"\x0fmax_concurrency\x18\b \x01(\rR\x0emaxConcurrency\x12\x1a\n" +
-	"\bdraining\x18\t \x01(\bR\bdrainingBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+	"\bdraining\x18\t \x01(\bR\bdraining\x12\x1b\n" +
+	"\tcas_bloom\x18\n" +
+	" \x01(\fR\bcasBloomBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
 var (
 	file_fabric_v0_worker_proto_rawDescOnce sync.Once

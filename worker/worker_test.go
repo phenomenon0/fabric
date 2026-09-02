@@ -407,7 +407,16 @@ func TestCommandsAnswerWithoutReservingCapacity(t *testing.T) {
 	h.expect("cmd", false)
 	h.release("cmd")
 
-	rb, err := h.b.Request(context.Background(), bus.SubjCmd("home", "test.echo"), []byte("cmd"), time.Second)
+	// The command lane carries an Envelope, not bare payload bytes: §11's spill
+	// rule needs somewhere to put a payload_ref, and NATS's 1 MiB max_payload
+	// means a large request has no other way across.
+	req, err := proto.Marshal(&fabricv0.Envelope{
+		Kind: fabricv0.Kind_COMMAND, Capability: "test.echo", Payload: []byte("cmd"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := h.b.Request(context.Background(), bus.SubjCmd("home", "test.echo"), req, time.Second)
 	if err != nil {
 		t.Fatalf("command: %v", err)
 	}

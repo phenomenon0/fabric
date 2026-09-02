@@ -35,8 +35,15 @@ var frozen = []struct {
 	// Rotated by the owner's batch-renew break (§21, between phase 0 and phase 1):
 	// Renew's fields 1 and 2 changed meaning and LeaseRef / RenewAck were added,
 	// all in task.proto, which is the file Assign is declared in.
-	{&fabricv0.Assign{}, "ecb68c73ef4d668865f0507343c14892cef10cfb312b4be643758029af7e1ad4"},
-	{&fabricv0.Advert{}, "896c886eaf0a7253a2d4a7a9b2710c5893ca533c38ba39216798eb960de41d20"},
+	//
+	// Rotated again by phase 3: Advert gained `cas_bloom` (§11's CAS summary for
+	// placement's locality term). Assign moves with it because task.proto
+	// imports worker.proto — the fingerprint is over the transitive closure, so
+	// a field added to Advert is a schema change for every message that can
+	// reach it. That is the property Invariant IX wants: a peer that disagrees
+	// about Advert must not silently agree about Assign.
+	{&fabricv0.Assign{}, "eb18154a6512ae9cf7325afa9359febbe2c7f18af1bf4a527b8d5aebbfb87a07"},
+	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 
 // protobufVersion reports the resolved google.golang.org/protobuf, which is

@@ -7,8 +7,22 @@ package sched
 import (
 	"testing"
 
+	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
+)
+
+// holding is cand plus §11's CAS summary: the advert's bloom over the objects
+// the worker already has on disk.
+func holding(id string, addrs ...string) candidate {
+	c := cand(id, map[string]int64{"cpu_milli": 1000}, nil, 4, 0)
+	c.w.Advert.CasBloom = object.Bloom(addrs)
+	return c
+}
+
+var (
+	objA = object.Address([]byte("input A"))
+	objB = object.Address([]byte("input B"))
 )
 
 func cand(id string, total map[string]int64, attrs map[string]string, mc uint32, perCall int64) candidate {
@@ -63,6 +77,18 @@ func TestEveryScoringTermCarriesTheWeightSection8GivesIt(t *testing.T) {
 			"cost is scored relative to the priciest candidate, so free local hardware wins " +
 				"against a metered API and two free nodes tie"},
 		{"a quarter of the priciest", &store.Task{}, cand("A", cpu, nil, 4, 250), nil, nil, 1000, -6.25, ""},
+		{"both inputs already on the node", &store.Task{Inputs: []string{objA, objB}},
+			holding("A", objA, objB), nil, nil, 0, 30,
+			"locality is the second-heaviest term: moving a 4 GB input costs more than " +
+				"anything except a model swap"},
+		{"one input of two", &store.Task{Inputs: []string{objA, objB}}, holding("A", objA),
+			nil, nil, 0, 15, "the term is the fraction held, not a boolean"},
+		{"no inputs at all", &store.Task{}, holding("A", objA), nil, nil, 0, 0,
+			"a task with nothing to fetch has no locality to prefer, so every node ties"},
+		{"a worker that publishes no CAS summary", &store.Task{Inputs: []string{objA}},
+			cand("A", cpu, nil, 4, 0), nil, nil, 0, 0,
+			"an object-less or older worker scores zero, not one: it must not outrank a node " +
+				"that actually holds the blob"},
 	} {
 		if got := score(c.task, c.cd, c.reserved, c.running, c.maxCost); got != c.want {
 			t.Errorf("%s: score = %v, want %v: %s", c.name, got, c.want, c.why)

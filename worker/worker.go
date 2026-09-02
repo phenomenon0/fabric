@@ -4,6 +4,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -43,6 +45,29 @@ const (
 // Handler runs one task. ctx is cancelled when the lease is lost, which is the
 // only way the fabric can stop work that is about to be rejected anyway.
 type Handler func(ctx context.Context, req []byte) ([]byte, error)
+
+// callIDKey carries the id of the call a handler is running under. A streaming
+// capability (§4's ProvideStream) publishes on a subject derived from it, and
+// the caller — who knows the task id it submitted — subscribes to the same one.
+//
+// It travels in the context rather than in Handler's signature because it is
+// the only thing about a call that a *streaming* handler needs and an ordinary
+// one does not: widening Handler would make every adapter take an argument to
+// ignore.
+type callIDKey struct{}
+
+// CallID is the task id (task lane) or envelope id (command lane) of the call
+// ctx belongs to, or "" outside a handler.
+func CallID(ctx context.Context) string {
+	id, _ := ctx.Value(callIDKey{}).(string)
+	return id
+}
+
+// WithCallID is how a caller outside this package builds the same context a
+// handler sees. Only tests need it; the worker sets it on the two lanes below.
+func WithCallID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, callIDKey{}, id)
+}
 
 // RemoteError is a §4.2 error that came back from the coordinator. The root
 // package converts it into a *fabric.Error; here it stays in wire form because
@@ -76,6 +101,11 @@ type Config struct {
 	Build          string
 	Total          map[string]int64
 	MaxConcurrency uint32
+	// Objects is this node's CAS (§11). Without one the worker can neither
+	// read a spilled payload nor spill a result of its own, so a capability
+	// whose inputs are bulk data simply cannot run here — which is a coded
+	// refusal, not a silent truncation.
+	Objects *object.Store
 	// Interval drives heartbeats and renewals. 0 means the caller drives them
 	// with Heartbeat and RenewAll, which is how the tests expire a lease
 	// without waiting 30 real seconds.
@@ -195,6 +225,12 @@ func (w *Worker) bindCmd(name string) error {
 // §10 already froze for "a result or a §4.2 error" — a Command needs the same
 // two outcomes as a task, and inventing a second envelope would rotate every
 // fingerprint in the file for no new information.
+//
+// The request is an Envelope for the same reason the task lane's is: §11's
+// spill rule is a property of the envelope, and a lane that carried bare
+// payload bytes had nowhere to put a payload_ref. Over NATS that was not a
+// missing optimisation but a missing capability — the default max_payload is
+// 1 MiB, so a Command with a large input failed outright.
 func (w *Worker) onCmd(name string, m bus.Msg) {
 	if m.Reply == nil {
 		return
@@ -210,22 +246,32 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 	w.mu.Unlock()
 
 	rep := &fabricv0.Complete{}
-	if h == nil {
+	var env fabricv0.Envelope
+	switch {
+	case h == nil:
 		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
 			Code: "NOT_FOUND", Message: "no such capability: " + name,
 		}}
-	} else {
-		ctx := w.ctx
+	case proto.Unmarshal(m.Data, &env) != nil:
+		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
+			Code: "SCHEMA_MISMATCH", Message: "undecodable command envelope for " + name,
+		}}
+	default:
+		ctx := WithCallID(w.ctx, env.GetId())
 		if timeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, timeout)
 			defer cancel()
 		}
-		out, err := h(ctx, m.Data)
+		in, err := w.payload(ctx, &env)
+		if err == nil {
+			var out []byte
+			if out, err = h(ctx, in); err == nil {
+				err = w.setResult(ctx, rep, out)
+			}
+		}
 		if err != nil {
 			rep.Outcome = &fabricv0.Complete_Error{Error: WireErr(err)}
-		} else {
-			rep.Outcome = &fabricv0.Complete_Result{Result: out}
 		}
 	}
 	b, err := proto.Marshal(rep)
@@ -247,7 +293,71 @@ func (w *Worker) Advert() *fabricv0.Advert {
 		Free:           &fabricv0.Resources{Units: w.ledger.Free()},
 		Caps:           caps,
 		MaxConcurrency: w.cfg.MaxConcurrency,
+		CasBloom:       w.casBloom(),
 	}
+}
+
+// casBloom is §11's CAS summary, the input to §8's locality term. A read of the
+// directory per heartbeat, which is a stat walk over a few hundred names; when
+// it stops being one, §11's own upgrade is a KV index, not a cache here.
+//
+// A directory that cannot be read summarises as nothing rather than failing the
+// heartbeat: locality is a scoring hint, and the price of getting it wrong is a
+// task placed on the wrong node, not a task lost.
+func (w *Worker) casBloom() []byte {
+	if w.cfg.Objects == nil {
+		return nil
+	}
+	names, err := w.cfg.Objects.Hashes()
+	if err != nil {
+		w.log.Warn("fabric/worker: listing the CAS for the advert", "err", err)
+		return nil
+	}
+	return object.Bloom(names)
+}
+
+// payload is §11's spill rule read backwards: an envelope carrying a
+// payload_ref names its bytes instead of holding them, and the receiver Gets
+// them. The fetch is verified against the address by object.Store.Get, so a
+// handler never sees bytes that are not what the reference said.
+func (w *Worker) payload(ctx context.Context, e *fabricv0.Envelope) ([]byte, error) {
+	ref := e.GetPayloadRef()
+	if ref == "" {
+		return e.GetPayload(), nil
+	}
+	if w.cfg.Objects == nil {
+		return nil, &RemoteError{E: &fabricv0.Error{
+			Code: "SCHEMA_MISMATCH", Message: "payload_ref " + ref + " but this worker has no object store",
+			Hint: "set Config.Objects on every node (BLUEPRINT §4)",
+		}}
+	}
+	b, err := w.cfg.Objects.GetBytes(ctx, ref)
+	if err != nil {
+		return nil, &RemoteError{E: &fabricv0.Error{
+			Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "fetching payload_ref " + ref + ": " + err.Error(),
+		}}
+	}
+	return b, nil
+}
+
+// setResult fills in a Complete's success half, spilling anything over
+// object.MaxInline (§11: the coordinator stores at most 64 KiB per task row,
+// so Invariant III holds by construction rather than by convention).
+func (w *Worker) setResult(ctx context.Context, c *fabricv0.Complete, out []byte) error {
+	if len(out) <= object.MaxInline {
+		c.Outcome = &fabricv0.Complete_Result{Result: out}
+		return nil
+	}
+	if w.cfg.Objects == nil {
+		return errors.New("result exceeds 64 KiB and this worker has no object store")
+	}
+	ref, _, err := w.cfg.Objects.Put(ctx, bytes.NewReader(out))
+	if err != nil {
+		return err
+	}
+	c.Outcome = &fabricv0.Complete_ResultRef{ResultRef: ref}
+	return nil
 }
 
 // Serve subscribes and heartbeats once, then returns; it does not block. The
@@ -613,7 +723,7 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 // start registers the attempt before replying, so a renew that runs between
 // the ACK and the first line of the handler still finds the task.
 func (w *Worker) start(a *fabricv0.Assign, h Handler) {
-	ctx, cancel := context.WithCancel(w.ctx)
+	ctx, cancel := context.WithCancel(WithCallID(w.ctx, a.GetTaskId()))
 	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
 	if lu := a.GetLeaseUntil(); lu.IsValid() {
 		at.expires = lu.AsTime()
@@ -652,13 +762,24 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 		return
 	}
 
-	out, herr := h(ctx, a.GetTask().GetPayload())
+	// The input is fetched on the task's own context, not the worker's: a
+	// multi-gigabyte pull is work like any other, and a lost lease has to stop
+	// it rather than let it finish paying for a result nothing will accept.
+	in, herr := w.payload(ctx, a.GetTask())
+	var out []byte
+	if herr == nil {
+		out, herr = h(ctx, in)
+	}
 
 	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID}
+	if herr == nil {
+		// Spilled on the worker's context: the result exists, and dropping it
+		// because the lease was cancelled mid-write would report a failure for
+		// work that succeeded.
+		herr = w.setResult(w.ctx, c, out)
+	}
 	if herr != nil {
 		c.Outcome = &fabricv0.Complete_Error{Error: WireErr(herr)}
-	} else {
-		c.Outcome = &fabricv0.Complete_Result{Result: out}
 	}
 	// Sent on the worker's context, not the task's: a cancelled attempt still
 	// has to report, and reporting on a cancelled context would drop it.

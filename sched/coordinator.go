@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -89,6 +90,28 @@ type Coordinator struct {
 
 	subs []bus.Sub
 	wg   sync.WaitGroup
+
+	// bytesIn counts every byte of task data this coordinator has accepted,
+	// over the bus and through the local Submit path alike. It exists because
+	// Invariant III ("bulk data never transits the coordinator") is otherwise
+	// only a claim: §17 row 3's criterion is a number, and a spill rule that
+	// silently stopped working would still pass every functional test while a
+	// 4 GB input walked through the ledger.
+	bytesIn atomic.Uint64
+}
+
+// BytesIn is that counter. It is monotonic for the life of the process.
+func (c *Coordinator) BytesIn() uint64 { return c.bytesIn.Load() }
+
+// Ingest records n bytes that reached the coordinator without crossing the bus
+// — a Submit made through the library on the coordinator's own process. Not
+// counting them would make BytesIn measure the transport rather than the
+// coordinator, and the payload §11 is about is exactly the one that arrives
+// this way in a single-process fabric.
+func (c *Coordinator) Ingest(n int) {
+	if n > 0 {
+		c.bytesIn.Add(uint64(n))
+	}
 }
 
 func New(cfg Config) *Coordinator {
@@ -272,6 +295,7 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	} {
 		h := b.h
 		s, err := c.bus.Subscribe(b.subject, "coordinator", func(m bus.Msg) {
+			c.Ingest(len(m.Data))
 			c.reply(m, c.serial(func() error { return h(m.Data) }))
 		})
 		if err != nil {
@@ -282,7 +306,10 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// RENEW answers with a RenewAck, not with the empty "it landed" reply the
 	// other three use, so it gets its own binding rather than a branch inside
 	// reply().
-	s0, err := c.bus.Subscribe(bus.SubjRenew(c.cell), "coordinator", c.onRenew)
+	s0, err := c.bus.Subscribe(bus.SubjRenew(c.cell), "coordinator", func(m bus.Msg) {
+		c.Ingest(len(m.Data))
+		c.onRenew(m)
+	})
 	if err != nil {
 		return err
 	}
@@ -292,6 +319,7 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// running cycle would stall a worker for the length of a placement round
 	// trip to gain nothing: SQLite has one writer either way.
 	s, err := c.bus.Watch(bus.KeyWorkers(c.cell), func(key string, val []byte, gone bool) {
+		c.Ingest(len(val))
 		// A delete or purge is the prompt path: the row goes now rather than
 		// waiting out workerRetention. The key is the transport's own name for
 		// the worker, so it needs no body to trust.

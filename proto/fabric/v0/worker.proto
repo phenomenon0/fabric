@@ -50,4 +50,12 @@ message Advert {
   repeated Capability caps = 7;
   uint32 max_concurrency = 8;
   bool draining = 9;
+  // A bloom filter over the content addresses this node's CAS already holds,
+  // read by §8's locality term (BLUEPRINT §11). Fixed 1 KiB, k=4; the geometry
+  // is object.Bloom's and a summary of any other length is not read.
+  //
+  // §11 puts it in `attrs["cas.bloom"]`, but an Advert has no attrs map — only
+  // a Capability does, and the CAS is a fact about the node, not about one
+  // capability. One typed field rather than a map plus a base64 string.
+  bytes cas_bloom = 10;
 }
