@@ -1,0 +1,62 @@
+// Package bus is BLUEPRINT §9.1: the one interface every transport must
+// satisfy. v0 ships bus/inproc; bus/nats is phase 2 and Zenoh is phase 8, and
+// the table in §9 maps each method onto both.
+//
+// This is the one interface in the repo with a single implementation today,
+// and it is here because §9.1 names it: the point of writing it down now is
+// that NATS cannot quietly become the model (Invariant VII — local execution
+// is always available, same API).
+package bus
+
+import (
+	"context"
+	"errors"
+	"io"
+	"time"
+)
+
+// ErrNoResponders is what Request answers when nothing is subscribed to the
+// subject. It is the transport fact behind §4.2's NO_WORKER: NATS reports it in
+// one round trip instead of waiting out the timeout, and so does inproc.
+var ErrNoResponders = errors.New("fabric/bus: no responders")
+
+// Msg is one delivery. Reply is nil unless the message came from Request.
+type Msg struct {
+	Subject string
+	Data    []byte
+	Reply   func([]byte)
+}
+
+// Sub is a subscription; Unsubscribe is idempotent.
+type Sub interface {
+	Unsubscribe() error
+}
+
+// Bus is BLUEPRINT §9.1 verbatim.
+type Bus interface {
+	Request(ctx context.Context, subject string, data []byte, timeout time.Duration) ([]byte, error)
+	Publish(ctx context.Context, subject string, data []byte) error
+	Subscribe(subject, queueGroup string, h func(Msg)) (Sub, error)
+	DurablePublish(ctx context.Context, subject string, data []byte) error
+	DurableSubscribe(subject, consumer string, h func(Msg) error) (Sub, error)
+	Announce(ctx context.Context, key string, val []byte, ttl time.Duration) error
+	Watch(prefix string, h func(key string, val []byte, gone bool)) (Sub, error)
+	PutObject(ctx context.Context, name string, r io.Reader) error
+	GetObject(ctx context.Context, name string) (io.ReadCloser, error)
+}
+
+// The §9.2 subject layout. They are functions rather than a table because the
+// worker id is in the subject for assign and cancel — that is Invariant XIV's
+// hook (§9.4: a worker subscribes only to its own assignments), and it is the
+// one thing a permission file has to be able to name.
+func SubjAssign(cell, worker string) string { return "fabric." + cell + ".task.assign." + worker }
+func SubjCancel(cell, worker string) string { return "fabric." + cell + ".task.cancel." + worker }
+func SubjStart(cell string) string          { return "fabric." + cell + ".task.start" }
+func SubjRenew(cell string) string          { return "fabric." + cell + ".task.renew" }
+func SubjComplete(cell string) string       { return "fabric." + cell + ".task.complete" }
+func SubjProgress(cell string) string       { return "fabric." + cell + ".task.progress" }
+
+// KeyWorkers is the FABRIC_WORKERS KV prefix: workers Announce their advert
+// under it with a TTL and the coordinator Watches it (§9.2).
+func KeyWorkers(cell string) string        { return "fabric." + cell + ".worker." }
+func KeyWorker(cell, worker string) string { return KeyWorkers(cell) + worker }

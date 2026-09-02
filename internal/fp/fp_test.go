@@ -32,7 +32,10 @@ var frozen = []struct {
 	want string
 }{
 	{&fabricv0.Envelope{}, "5c29e65a0e98a60944471a6b51a38293b9206e43c50c7a879f174ff16fee198c"},
-	{&fabricv0.Assign{}, "b5a3a8d5e969e86f7fe74814b9a1d38f3eab280cea59004ee5ec99c5e6c5fc7e"},
+	// Rotated by the owner's batch-renew break (§21, between phase 0 and phase 1):
+	// Renew's fields 1 and 2 changed meaning and LeaseRef / RenewAck were added,
+	// all in task.proto, which is the file Assign is declared in.
+	{&fabricv0.Assign{}, "ecb68c73ef4d668865f0507343c14892cef10cfb312b4be643758029af7e1ad4"},
 	{&fabricv0.Advert{}, "896c886eaf0a7253a2d4a7a9b2710c5893ca533c38ba39216798eb960de41d20"},
 }
 

@@ -1,0 +1,268 @@
+package sched
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/res"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/store"
+)
+
+// place is §8: PICK (§7) → filter → score → the ACK round-trip → LEASE, one
+// task at a time. The coordinator chooses and the worker's ACK is the
+// reservation (Invariant II): a worker that self-claimed could not know about
+// residency on another node, and a coordinator that assigned without an ACK
+// could not know the worker's ledger still had room.
+func (c *Coordinator) place(ctx context.Context, now time.Time) error {
+	workers, err := c.st.Workers()
+	if err != nil {
+		return err
+	}
+	// Both maps are rebuilt here, per cycle, from leased/running rows — never
+	// carried across cycles (§8, K8s #106361).
+	reserved, err := c.st.ReservedByWorker()
+	if err != nil {
+		return err
+	}
+	running, err := c.st.RunningByWorker()
+	if err != nil {
+		return err
+	}
+
+	skip := map[string]bool{}
+	for {
+		q, err := c.st.Pick(skip)
+		if err != nil {
+			return err
+		}
+		if q == "" {
+			return nil
+		}
+		ts, err := c.st.Eligible(q, 1)
+		if err != nil {
+			return err
+		}
+		if len(ts) == 0 {
+			skip[q] = true
+			continue
+		}
+		placed, err := c.assign(ctx, now, ts[0], workers, reserved, running)
+		if err != nil {
+			return err
+		}
+		if !placed {
+			// ponytail: the queue is skipped for this cycle rather than
+			// walking its backlog. Nothing this queue holds is placeable if
+			// its head is not, unless capabilities differ within one queue;
+			// when they do, drop the skip and walk the batch.
+			skip[q] = true
+			continue
+		}
+		if err := c.st.Promote(q, 1); err != nil {
+			return err
+		}
+	}
+}
+
+type candidate struct {
+	w     *store.Worker
+	cp    *fabricv0.Capability
+	score float64
+}
+
+func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
+	workers []*store.Worker, reserved map[string]map[string]int64, running map[string]int64) (bool, error) {
+
+	var cands []candidate
+	var maxCost float64
+	for _, w := range workers {
+		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
+			continue
+		}
+		cp := capOf(w.Advert, t.Capability, t.Attrs)
+		if cp == nil {
+			continue
+		}
+		// A fingerprint mismatch is not a near miss: the two sides disagree
+		// about the shape of the request, and sending it anyway is how a
+		// silent field-number reuse becomes a wrong answer (§10).
+		if !bytes.Equal(cp.GetRequestFp(), t.RequestFP) {
+			continue
+		}
+		if !res.Fits(res.Sub(w.Total, reserved[w.ID]), t.Requires) {
+			continue
+		}
+		cands = append(cands, candidate{w: w, cp: cp})
+		if x := price(cp); x > maxCost {
+			maxCost = x
+		}
+	}
+	if len(cands) == 0 {
+		// ponytail: no NO_WORKER row is written. The task stays eligible and
+		// the next cycle retries; writing the reason every 5 s would be the
+		// journal's dominant content. Surface it when Watch needs to say why
+		// an eligible task is not moving.
+		return false, nil
+	}
+	for i := range cands {
+		cands[i].score = score(t, cands[i], reserved, running, maxCost)
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
+	// ponytail: strict best-first. Ray picks randomly among the top-k to avoid
+	// herding; add that when there are more than three interchangeable nodes.
+
+	for _, cd := range cands {
+		epoch := t.LeaseEpoch + 1
+		b, err := proto.Marshal(&fabricv0.Assign{
+			TaskId:     t.ID,
+			Epoch:      epoch,
+			LeaseUntil: timestamppb.New(now.Add(LeaseTTL)),
+			Task: &fabricv0.Envelope{
+				Id:         t.ID,
+				Kind:       fabricv0.Kind_TASK,
+				Capability: t.Capability,
+				Scope:      t.Scope,
+				SchemaFp:   t.RequestFP,
+				Payload:    t.Request,
+				PayloadRef: t.RequestRef,
+				SentAt:     timestamppb.New(now),
+			},
+			Reserve:    &fabricv0.Resources{Units: t.Requires},
+			CoordEpoch: c.epoch,
+		})
+		if err != nil {
+			return false, err
+		}
+		ackb, err := c.bus.Request(ctx, bus.SubjAssign(c.cell, cd.w.ID), b, assignTimeout)
+		if err != nil {
+			c.log.Warn("fabric/sched: assign", "task", t.ID, "worker", cd.w.ID, "err", err)
+			continue
+		}
+		var ack fabricv0.AssignAck
+		if err := proto.Unmarshal(ackb, &ack); err != nil {
+			c.log.Warn("fabric/sched: assign ack", "task", t.ID, "worker", cd.w.ID, "err", err)
+			continue
+		}
+		if !ack.GetAccepted() || ack.GetTaskId() != t.ID {
+			continue
+		}
+
+		// LEASE only after the ACK, with the epoch the worker was told (§8).
+		got, err := c.st.Lease(now, t.ID, cd.w.ID, now.Add(LeaseTTL), t.Requires)
+		if errors.Is(err, store.ErrLeaseLost) {
+			// The row moved between Eligible and here — a cancel. The worker
+			// has already reserved, so it has to be told to let go.
+			c.cancel(ctx, cd.w.ID, t.ID, epoch, "lease not granted")
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if got != epoch {
+			// Unreachable with one writer and one cycle goroutine. If it ever
+			// happens the worker is holding an epoch that fails every fenced
+			// write, so say so and let the reaper clean up in one lease.
+			c.log.Error("fabric/sched: epoch drift", "task", t.ID, "told", epoch, "granted", got)
+			c.cancel(ctx, cd.w.ID, t.ID, epoch, "epoch drift")
+		}
+		if reserved[cd.w.ID] == nil {
+			reserved[cd.w.ID] = map[string]int64{}
+		}
+		res.Add(reserved[cd.w.ID], t.Requires)
+		running[cd.w.ID]++
+		return true, nil
+	}
+	return false, nil
+}
+
+func (c *Coordinator) cancel(ctx context.Context, worker, task string, epoch uint64, reason string) {
+	b, err := proto.Marshal(&fabricv0.Cancel{
+		TaskId: task, Epoch: epoch, Reason: reason, CoordEpoch: c.epoch,
+	})
+	if err != nil {
+		return
+	}
+	if err := c.bus.Publish(ctx, bus.SubjCancel(c.cell, worker), b); err != nil {
+		c.log.Warn("fabric/sched: cancel", "task", task, "worker", worker, "err", err)
+	}
+}
+
+// score is §8's function. The terms are ordered by how much they cost when
+// they are wrong: a cold model swap on omen is 40–60 s on a 5 s call, which is
+// why residency dominates everything else put together.
+func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
+	running map[string]int64, maxCost float64) (s float64) {
+
+	w := cd.w
+	if cd.cp.GetAttrs()["loaded"] == "true" {
+		s += 50
+	}
+	// ponytail: §8's locality term (30 * fraction of inputs already on w) is 0
+	// until object/ exists in phase 3 — there is no index yet of which worker
+	// holds which blob, and guessing would be worse than not scoring it.
+	if t.Scope != "" && strings.HasPrefix(t.Scope, w.Node) {
+		s += 20
+	}
+	if mc := float64(w.Advert.GetMaxConcurrency()); mc > 0 {
+		s -= 20 * float64(running[w.ID]) / mc
+	}
+	free := res.Sub(w.Total, reserved[w.ID])
+	s -= 10 * (1 - res.Frac(free, w.Total, "vram_bytes"))
+	if maxCost > 0 {
+		s -= 25 * price(cd.cp) / maxCost
+	}
+	return s
+}
+
+// price is the candidate's advertised cost for this call, in micro-USD.
+//
+// ponytail: one call plus one unit. The task's own est_cost_micro is the same
+// number for every candidate and so cannot order them, and the term only has
+// to put free local hardware ahead of a metered API — the exact unit count
+// would change the ranking only between two paid providers.
+func price(c *fabricv0.Capability) float64 {
+	return float64(c.GetCost().GetPerCallMicro() + c.GetCost().GetPerUnitMicro())
+}
+
+// capOf is §8's w.cap: the capability with this exact name whose attributes
+// satisfy the task's constraints.
+func capOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.Capability {
+	for _, c := range ad.GetCaps() {
+		if c.GetName() == name && attrsMatch(c.GetAttrs(), want) {
+			return c
+		}
+	}
+	return nil
+}
+
+// attrsMatch is "exact or >=" (§8): a string constraint must match exactly, a
+// numeric one is a floor, which is what makes Needs("vram_gb","24") mean at
+// least 24 rather than exactly 24.
+func attrsMatch(have, want map[string]string) bool {
+	for k, v := range want {
+		h, ok := have[k]
+		if !ok {
+			return false
+		}
+		if h == v {
+			continue
+		}
+		hv, herr := strconv.ParseFloat(h, 64)
+		wv, werr := strconv.ParseFloat(v, 64)
+		if herr == nil && werr == nil && hv >= wv {
+			continue
+		}
+		return false
+	}
+	return true
+}

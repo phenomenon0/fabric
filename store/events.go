@@ -1,0 +1,122 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+)
+
+// NewID mints a task id. ULID, not AUTOINCREMENT: it is sortable by submission
+// time and can be generated off the coordinator without a round trip.
+func NewID(now time.Time) string { return ulid.MustNewDefault(now).String() }
+
+// Event is one row of the append-only journal.
+type Event struct {
+	TaskID  string
+	Seq     uint64
+	At      time.Time
+	Epoch   uint64
+	Type    string
+	Payload string
+}
+
+// appendEvent writes the next journal row for a task. seq is assigned in SQL
+// (max+1) rather than by AUTOINCREMENT so it is per task and gapless, and
+// dedupe_key makes the write idempotent under replay — the same trick as
+// agentd's idx_events_dedupe, which is what lets an approval or a completion be
+// re-delivered without doubling the journal.
+func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payload, dedupeKey string) error {
+	_, err := tx.Exec(`INSERT INTO task_events (task_id, seq, ts, epoch, type, payload_json, dedupe_key)
+		SELECT ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?, ? FROM task_events WHERE task_id=?
+		ON CONFLICT DO NOTHING`,
+		id, ms(now), epoch, typ, strOrNil(payload), strOrNil(dedupeKey), id)
+	return err
+}
+
+// Events returns a task's journal rows after seq.
+func (s *Store) Events(id string, afterSeq uint64) ([]Event, error) {
+	rows, err := s.r.Query(`SELECT task_id, seq, ts, epoch, type, COALESCE(payload_json,'')
+		FROM task_events WHERE task_id=? AND seq>? ORDER BY seq`, id, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var e Event
+		var ts int64
+		if err := rows.Scan(&e.TaskID, &e.Seq, &ts, &e.Epoch, &e.Type, &e.Payload); err != nil {
+			return nil, err
+		}
+		e.At = time.UnixMilli(ts)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Watch replays a task's journal from the beginning and then follows it until
+// ctx is done. The channel is closed when it stops.
+//
+// The subscription is registered before the first read, so an event written
+// between the read and the subscribe cannot be missed. Wakeups are a single
+// buffered slot per watcher and carry no payload: the watcher re-reads from its
+// last seq, so a coalesced wakeup loses nothing and a slow watcher can never
+// block a write (Invariant V — no unbounded buffers).
+func (s *Store) Watch(ctx context.Context, id string) <-chan Event {
+	out := make(chan Event, 16)
+	wake, unsub := s.subscribe()
+	go func() {
+		defer close(out)
+		defer unsub()
+		var last uint64
+		for {
+			evs, err := s.Events(id, last)
+			if err != nil {
+				return
+			}
+			for _, e := range evs {
+				select {
+				case out <- e:
+					last = e.Seq
+				case <-ctx.Done():
+					return
+				}
+			}
+			select {
+			case <-wake:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func (s *Store) subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	id := s.nextS
+	s.nextS++
+	s.subs[id] = ch
+	s.mu.Unlock()
+	return ch, func() {
+		s.mu.Lock()
+		delete(s.subs, id)
+		s.mu.Unlock()
+	}
+}
+
+// notify wakes every watcher after a committed write. Non-blocking: a watcher
+// that has not drained its slot already knows there is something to re-read.
+func (s *Store) notify() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ch := range s.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}

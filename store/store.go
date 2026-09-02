@@ -1,0 +1,301 @@
+// Package store is the coordinator's SQLite: BLUEPRINT §5.2's schema and
+// §5.3's seven statements, which together are the protocol. Every worker-driven
+// write carries the lease epoch and the worker id in its WHERE clause, and
+// RowsAffected() != 1 is the only signal that means LEASE_LOST (Invariant I).
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
+
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+// ErrLeaseLost is the fence firing: the row was not in the state this worker
+// and epoch were allowed to change. It is deliberately a plain sentinel rather
+// than a *fabric.Error — the root package owns that vocabulary and imports this
+// one — and the coordinator translates it to LEASE_LOST on the wire.
+var ErrLeaseLost = errors.New("fabric/store: lease lost")
+
+// ErrNotFound is §4.2's NOT_FOUND: this coordinator has no such task.
+var ErrNotFound = errors.New("fabric/store: task not found")
+
+// Store owns two pools over one file.
+//
+// w is the single writer: SetMaxOpenConns(1) plus _txlock=immediate, so a
+// transaction takes the write lock at BEGIN instead of discovering it needs one
+// halfway through (the deferred→write upgrade is the SQLITE_BUSY that no
+// busy_timeout can wait out, because the waiter already holds a read lock).
+// r is a read-only pool so Watch, Await and the HTTP surface never queue behind
+// the scheduler's writes.
+type Store struct {
+	w, r *sql.DB
+
+	// txns counts the write transactions this store has begun. It is an
+	// instrument, not bookkeeping: §5.3's whole reason for batching RENEW is
+	// one transaction per worker per tick instead of one per running task, and
+	// a claim about fsyncs that nothing measures is a claim that rots.
+	//
+	// ponytail: it counts explicit BEGINs, not SQLite's implicit
+	// one-per-statement transactions. Every multi-statement write in this
+	// package goes through begin(), which is what the batching claim is about.
+	txns atomic.Uint64
+
+	mu    sync.Mutex
+	subs  map[int]chan struct{}
+	nextS int
+}
+
+// begin starts the one writer's transaction. _txlock=immediate makes it
+// BEGIN IMMEDIATE, so it takes the write lock now rather than discovering
+// halfway through that it needs one.
+func (s *Store) begin() (*sql.Tx, error) {
+	s.txns.Add(1)
+	return s.w.Begin()
+}
+
+// Txns is the number of write transactions begun, for tests that assert the
+// batching in §5.3's RENEW.
+func (s *Store) Txns() uint64 { return s.txns.Load() }
+
+// Open opens (creating if needed) the coordinator database and seeds §7's four
+// queues on first use.
+func Open(path string) (*Store, error) {
+	w, err := sql.Open("sqlite", dsn(path, false))
+	if err != nil {
+		return nil, err
+	}
+	// One writer. Not an optimisation: SQLite has one write lock, and letting
+	// database/sql open a second connection only converts a wait into a
+	// SQLITE_BUSY error under load.
+	w.SetMaxOpenConns(1)
+	if err := migrate(w); err != nil {
+		w.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	r, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	s := &Store{w: w, r: r, subs: map[int]chan struct{}{}}
+	if err := s.seedQueues(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// dsn builds the connection string. It is built from a path this process chose,
+// never from user input: _pragma= values execute unvalidated.
+func dsn(path string, readOnly bool) string {
+	q := url.Values{}
+	q.Set("_txlock", "immediate")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	if readOnly {
+		q.Set("mode", "ro")
+	}
+	return "file:" + path + "?" + q.Encode()
+}
+
+func (s *Store) Close() error {
+	err := s.w.Close()
+	if err2 := s.r.Close(); err == nil {
+		err = err2
+	}
+	return err
+}
+
+// Queue is a row of §5.2's queues table.
+type Queue struct {
+	ID              string
+	Weight          float64
+	Pass            float64
+	MaxRunning      *int64
+	MaxPending      *int64
+	Quota           map[string]int64
+	BudgetMicro     *int64
+	BudgetWindowMS  *int64
+	SpentMicro      int64
+	WindowStartedAt *int64
+}
+
+// DefaultQueues is §7's table. Weights are the ratio the stride scheduler
+// serves them in; max_running is the local cap.
+//
+// The quota column stays NULL. §7's example quotas (24 GiB of VRAM on batch,
+// 4 CPUs on background) are facts about omen, and seeding one node's hardware
+// into every fabric's database would silently starve a queue on a machine that
+// has different hardware — the operator sets quota_json per deployment.
+var DefaultQueues = []Queue{
+	{ID: "interactive", Weight: 10, MaxRunning: ptr[int64](4)},
+	{ID: "agents", Weight: 5, MaxRunning: ptr[int64](8)},
+	{ID: "batch", Weight: 1, MaxRunning: ptr[int64](2)},
+	{ID: "background", Weight: 0.25, MaxRunning: ptr[int64](1)},
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func (s *Store) seedQueues() error {
+	for _, q := range DefaultQueues {
+		// DO NOTHING, not UPSERT: an operator who retuned a weight or a budget
+		// must not have it reset by the next process start.
+		_, err := s.w.Exec(`INSERT INTO queues (queue_id, weight, max_running) VALUES (?,?,?)
+			ON CONFLICT(queue_id) DO NOTHING`, q.ID, q.Weight, q.MaxRunning)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetQueue writes queue policy (weight, limits, quota, budget). It is the only
+// way tests and operators change a queue; DefaultQueues is just the seed.
+func (s *Store) SetQueue(q Queue) error {
+	quota, err := marshalRes(q.Quota)
+	if err != nil {
+		return err
+	}
+	var quotaArg any
+	if q.Quota != nil {
+		quotaArg = quota
+	}
+	_, err = s.w.Exec(`INSERT INTO queues
+		  (queue_id, weight, max_running, max_pending, quota_json, budget_micro, budget_window_ms)
+		VALUES (?,?,?,?,?,?,?)
+		ON CONFLICT(queue_id) DO UPDATE SET
+		  weight=excluded.weight, max_running=excluded.max_running, max_pending=excluded.max_pending,
+		  quota_json=excluded.quota_json, budget_micro=excluded.budget_micro,
+		  budget_window_ms=excluded.budget_window_ms`,
+		q.ID, q.Weight, q.MaxRunning, q.MaxPending, quotaArg, q.BudgetMicro, q.BudgetWindowMS)
+	return err
+}
+
+// Queues returns every queue, ordered by pass so the caller sees the same order
+// the stride scheduler serves them in.
+func (s *Store) Queues() ([]Queue, error) {
+	rows, err := s.r.Query(`SELECT queue_id, weight, pass, max_running, max_pending, quota_json,
+		budget_micro, budget_window_ms, spent_micro, window_started_at FROM queues ORDER BY pass, queue_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Queue
+	for rows.Next() {
+		var q Queue
+		var quota sql.NullString
+		if err := rows.Scan(&q.ID, &q.Weight, &q.Pass, &q.MaxRunning, &q.MaxPending, &quota,
+			&q.BudgetMicro, &q.BudgetWindowMS, &q.SpentMicro, &q.WindowStartedAt); err != nil {
+			return nil, err
+		}
+		if quota.Valid {
+			if q.Quota, err = unmarshalRes(quota.String); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
+// Worker is a row of §5.2's workers table: durability class C, rebuilt from
+// heartbeats, which is why nothing here is fenced.
+type Worker struct {
+	ID            string
+	Node          string
+	BootID        string
+	Advert        *fabricv0.Advert
+	Total         map[string]int64
+	LastHeartbeat time.Time
+	Draining      bool
+}
+
+// UpsertWorker records a heartbeat. The advert is stored whole so placement can
+// read capabilities, attributes and fingerprints without a second table.
+func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
+	blob, err := proto.Marshal(ad)
+	if err != nil {
+		return err
+	}
+	total, err := marshalRes(ad.GetTotal().GetUnits())
+	if err != nil {
+		return err
+	}
+	draining := 0
+	if ad.GetDraining() {
+		draining = 1
+	}
+	_, err = s.w.Exec(`INSERT INTO workers (worker_id,node,boot_id,advert,total_json,last_heartbeat_at,draining)
+		VALUES (?,?,?,?,?,?,?)
+		ON CONFLICT(worker_id) DO UPDATE SET advert=excluded.advert, total_json=excluded.total_json,
+		  last_heartbeat_at=excluded.last_heartbeat_at, draining=excluded.draining`,
+		ad.GetWorkerId(), ad.GetNode(), ad.GetBootId(), blob, total, ms(now), draining)
+	return err
+}
+
+// Workers returns every known worker; placement filters the dead ones by
+// last_heartbeat_at, so they are not deleted here.
+func (s *Store) Workers() ([]*Worker, error) {
+	rows, err := s.r.Query(`SELECT worker_id,node,boot_id,advert,total_json,last_heartbeat_at,draining FROM workers`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Worker
+	for rows.Next() {
+		var w Worker
+		var blob []byte
+		var total string
+		var hb int64
+		var draining int
+		if err := rows.Scan(&w.ID, &w.Node, &w.BootID, &blob, &total, &hb, &draining); err != nil {
+			return nil, err
+		}
+		w.Advert = &fabricv0.Advert{}
+		if err := proto.Unmarshal(blob, w.Advert); err != nil {
+			return nil, err
+		}
+		if w.Total, err = unmarshalRes(total); err != nil {
+			return nil, err
+		}
+		w.LastHeartbeat, w.Draining = time.UnixMilli(hb), draining == 1
+		out = append(out, &w)
+	}
+	return out, rows.Err()
+}
+
+func ms(t time.Time) int64 { return t.UnixMilli() }
+
+func marshalRes(r map[string]int64) (string, error) {
+	if r == nil {
+		r = map[string]int64{}
+	}
+	b, err := json.Marshal(r)
+	return string(b), err
+}
+
+func unmarshalRes(s string) (map[string]int64, error) {
+	if s == "" {
+		return map[string]int64{}, nil
+	}
+	var r map[string]int64
+	if err := json.Unmarshal([]byte(s), &r); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		r = map[string]int64{}
+	}
+	return r, nil
+}

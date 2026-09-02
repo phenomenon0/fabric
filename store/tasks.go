@@ -1,0 +1,875 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math/rand/v2"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+// Task is one row of §5.2's tasks table.
+type Task struct {
+	ID             string
+	Queue          string
+	Capability     string
+	Scope          string
+	Attrs          map[string]string
+	Requires       map[string]int64
+	RequestFP      []byte
+	Request        []byte
+	RequestRef     string
+	Inputs         []string
+	IdempotencyKey string
+	Idempotent     bool
+	Priority       int64
+	EstCostMicro   int64
+	CostMicro      *int64
+	State          string
+	BlockReason    string
+	Attempt        int64
+	MaxAttempts    int64
+	LeaseOwner     string
+	LeaseEpoch     uint64
+	LeaseUntil     time.Time
+	Reserved       map[string]int64
+	NotBefore      time.Time
+	Deadline       time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	FinalizedAt    time.Time
+	Result         []byte
+	ResultRef      string
+	Error          *fabricv0.Error
+}
+
+// Terminal is River's finalized_at invariant read in Go: exactly the three
+// states the CHECK constraint requires a finalized_at for.
+func (t *Task) Terminal() bool {
+	switch t.State {
+	case "succeeded", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+// Submission is what Submit inserts. The coordinator fills Requires, Idempotent
+// and EstCostMicro from the capability's advert before calling.
+type Submission struct {
+	Queue          string
+	Capability     string
+	Scope          string
+	Attrs          map[string]string
+	Requires       map[string]int64
+	RequestFP      []byte
+	Request        []byte
+	RequestRef     string
+	Inputs         []string
+	IdempotencyKey string
+	Idempotent     bool
+	Priority       int64
+	EstCostMicro   int64
+	MaxAttempts    int64
+	NotBefore      time.Time
+	Deadline       time.Time
+}
+
+const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request,
+	request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
+	block_reason, attempt, max_attempts, lease_owner, lease_epoch, lease_until, reserved_json, not_before,
+	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json`
+
+type scanner interface{ Scan(...any) error }
+
+func scanTask(row scanner) (*Task, error) {
+	var t Task
+	var attrs, requires, inputs string
+	var reqRef, idem, block, owner, resRef, reserved, errJSON sql.NullString
+	var leaseUntil, notBefore, deadline, finalized sql.NullInt64
+	var created, updated int64
+	var idempotent int
+	err := row.Scan(&t.ID, &t.Queue, &t.Capability, &t.Scope, &attrs, &requires, &t.RequestFP, &t.Request,
+		&reqRef, &inputs, &idem, &idempotent, &t.Priority, &t.EstCostMicro, &t.CostMicro, &t.State,
+		&block, &t.Attempt, &t.MaxAttempts, &owner, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
+		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(attrs), &t.Attrs); err != nil {
+		return nil, err
+	}
+	if t.Requires, err = unmarshalRes(requires); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(inputs), &t.Inputs); err != nil {
+		return nil, err
+	}
+	if reserved.Valid {
+		if t.Reserved, err = unmarshalRes(reserved.String); err != nil {
+			return nil, err
+		}
+	}
+	if errJSON.Valid && errJSON.String != "" {
+		t.Error = &fabricv0.Error{}
+		// DiscardUnknown: error_json is also written by REAP's set-based SQL as
+		// a json_object, and a future column there must not make a task
+		// unreadable.
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(errJSON.String), t.Error); err != nil {
+			return nil, err
+		}
+	}
+	t.RequestRef, t.IdempotencyKey, t.BlockReason = reqRef.String, idem.String, block.String
+	t.LeaseOwner, t.ResultRef, t.Idempotent = owner.String, resRef.String, idempotent == 1
+	t.LeaseUntil, t.NotBefore = tm(leaseUntil), tm(notBefore)
+	t.Deadline, t.FinalizedAt = tm(deadline), tm(finalized)
+	t.CreatedAt, t.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
+	return &t, nil
+}
+
+func tm(v sql.NullInt64) time.Time {
+	if !v.Valid {
+		return time.Time{}
+	}
+	return time.UnixMilli(v.Int64)
+}
+
+func msOrNil(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UnixMilli()
+}
+
+func strOrNil(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// Get reads one task. It uses the read pool, so Await and the HTTP surface
+// never wait on the scheduler's write transaction.
+func (s *Store) Get(id string) (*Task, error) {
+	t, err := scanTask(s.r.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE task_id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return t, err
+}
+
+// Submit inserts a task in state pending (§5.4). A duplicate idempotency key in
+// the same queue returns the existing id and existing=true: the partial unique
+// index is the whole mechanism, so two racing Submits cannot both create work.
+//
+// The stride catch-up of §7 runs first, in the same transaction: a queue that
+// had no pending or eligible work banks no credit while idle, so its pass is
+// pulled up to the minimum over the queues that were actually competing. Doing
+// it before the INSERT is what makes "had no work" true — after, the queue is
+// its own evidence of activity.
+func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool, err error) {
+	attrs, err := json.Marshal(orEmptyAttrs(sub.Attrs))
+	if err != nil {
+		return "", false, err
+	}
+	requires, err := marshalRes(sub.Requires)
+	if err != nil {
+		return "", false, err
+	}
+	inputs, err := json.Marshal(orEmptyStrings(sub.Inputs))
+	if err != nil {
+		return "", false, err
+	}
+	maxAttempts := sub.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+	idempotent := 0
+	if sub.Idempotent {
+		idempotent = 1
+	}
+	newID := NewID(now)
+
+	tx, err := s.begin()
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+
+	if _, err = tx.Exec(`UPDATE queues SET pass = MAX(pass, COALESCE((SELECT MIN(pass) FROM queues q2
+		  WHERE EXISTS (SELECT 1 FROM tasks WHERE queue_id=q2.queue_id AND state IN ('pending','eligible'))), pass))
+		WHERE queue_id=? AND NOT EXISTS (SELECT 1 FROM tasks WHERE queue_id=? AND state IN ('pending','eligible'))`,
+		sub.Queue, sub.Queue); err != nil {
+		return "", false, err
+	}
+
+	row := tx.QueryRow(`INSERT INTO tasks
+		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request, request_ref,
+		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, attempt, max_attempts,
+		   not_before, deadline, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,?,?,?,?,?)
+		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+		RETURNING task_id`,
+		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, sub.RequestFP, sub.Request,
+		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
+		sub.EstCostMicro, maxAttempts, msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now))
+	err = row.Scan(&id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// The key already exists: return the id that won.
+		if err = tx.QueryRow(`SELECT task_id FROM tasks WHERE queue_id=? AND idempotency_key=?`,
+			sub.Queue, sub.IdempotencyKey).Scan(&id); err != nil {
+			return "", false, err
+		}
+		existing = true
+	case err != nil:
+		return "", false, err
+	default:
+		if err = appendEvent(tx, id, now, 0, "SUBMITTED", "", ""); err != nil {
+			return "", false, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return "", false, err
+	}
+	s.notify()
+	return id, existing, nil
+}
+
+func orEmptyAttrs(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func orEmptyStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// ---- §5.3, the seven statements -----------------------------------------
+//
+// Each runs in its own BEGIN IMMEDIATE, `now` is always a parameter (so tests
+// are deterministic and the process clock is the DB clock), and every
+// worker-driven one carries both lease_epoch and lease_owner. RowsAffected()==1
+// is the only success signal.
+
+// Admit is pending → eligible. It clears error_json because a task that was
+// held back by a rejection (§7, §8.5) and is now admitted must not carry the
+// stale reason into its next attempt.
+func (s *Store) Admit(now time.Time, id string) error {
+	return s.fenced(now, id, 0, "ADMITTED", "", "", func(tx *sql.Tx) (sql.Result, error) {
+		return tx.Exec(`UPDATE tasks SET state='eligible', error_json=NULL, updated_at=?
+			WHERE task_id=? AND state='pending' AND (not_before IS NULL OR not_before<=?)`,
+			ms(now), id, ms(now))
+	})
+}
+
+// Lease is eligible → leased, and it is what mints the epoch. It runs only
+// after the worker ACKed the reservation (§8): the ACK is the reservation, and
+// the epoch returned here is the one the worker was told.
+func (s *Store) Lease(now time.Time, id, worker string, until time.Time, reserved map[string]int64) (uint64, error) {
+	res, err := marshalRes(reserved)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var epoch uint64
+	err = tx.QueryRow(`UPDATE tasks
+		SET state='leased', lease_owner=?, lease_epoch=lease_epoch+1, lease_until=?,
+		    attempt=attempt+1, reserved_json=?, updated_at=?
+		WHERE task_id=? AND state='eligible'
+		RETURNING lease_epoch`, worker, ms(until), res, ms(now), id).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrLeaseLost
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := appendEvent(tx, id, now, epoch, "ASSIGNED", `{"worker":"`+worker+`"}`, ""); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.notify()
+	return epoch, nil
+}
+
+// Start is leased → running, fenced. The worker sends it when the handler
+// actually begins.
+func (s *Store) Start(now time.Time, id string, epoch uint64, worker string) error {
+	return s.fenced(now, id, epoch, "STARTED", "", "", func(tx *sql.Tx) (sql.Result, error) {
+		return tx.Exec(`UPDATE tasks SET state='running', updated_at=?
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state='leased'`,
+			ms(now), id, epoch, worker)
+	})
+}
+
+// LeaseRef is one lease a worker claims to hold: §10's LeaseRef, in Go.
+type LeaseRef struct {
+	TaskID string
+	Epoch  uint64
+}
+
+// Renew is per worker, not per task (§5.3). One call carries every lease the
+// worker holds and runs the fenced UPDATE once per lease inside ONE
+// BEGIN IMMEDIATE — one fsync per worker per tick instead of one per running
+// task, which is what stops a ledger of thousands of running tasks from being
+// a write storm.
+//
+// It returns the task ids whose UPDATE hit 0 rows. Those are the leases this
+// worker has lost: it must cancel their contexts now, which is Temporal's rule
+// that the token is checked on heartbeat, so nobody finishes work that is going
+// to be rejected. A lost lease is not an error — the other leases in the same
+// batch were renewed in the same transaction and are still live.
+//
+// The RENEWED event is deduped per epoch: a 30 s lease renewed every 10 s would
+// otherwise write three journal rows a minute per running task, and the journal
+// is what Watch replays.
+func (s *Store) Renew(now time.Time, worker string, leases []LeaseRef, until time.Time) ([]string, error) {
+	if len(leases) == 0 {
+		return nil, nil
+	}
+	tx, err := s.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var lost []string
+	for _, l := range leases {
+		r, err := tx.Exec(`UPDATE tasks SET lease_until=?, updated_at=?
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
+			ms(until), ms(now), l.TaskID, l.Epoch, worker)
+		if err != nil {
+			return nil, err
+		}
+		n, err := r.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n != 1 {
+			lost = append(lost, l.TaskID)
+			continue
+		}
+		if err := appendEvent(tx, l.TaskID, now, l.Epoch, "RENEWED", "",
+			dedupe("renew", l.TaskID, l.Epoch)); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.notify()
+	return lost, nil
+}
+
+// Progress is PROGRESS's journal row under the same predicate as RENEW: an
+// unfenced progress report is a stale worker writing into a live task's journal.
+func (s *Store) Progress(now time.Time, id string, epoch uint64, worker string, payload string) error {
+	return s.fenced(now, id, epoch, "PROGRESS", payload, "", func(tx *sql.Tx) (sql.Result, error) {
+		return tx.Exec(`UPDATE tasks SET updated_at=?
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
+			ms(now), id, epoch, worker)
+	})
+}
+
+// Commit is the fenced success. Zero rows means LEASE_LOST and the result is
+// discarded — the case the red-team test exists for.
+//
+// cost is §8.5's actual: nil means the adapter reported nothing, which leaves
+// the queue's spend at the estimate rather than correcting it to zero.
+func (s *Store) Commit(now time.Time, id string, epoch uint64, worker string, result []byte, ref string, cost *int64) error {
+	return s.fenced(now, id, epoch, "COMPLETED", "", dedupe("complete", id, epoch), func(tx *sql.Tx) (sql.Result, error) {
+		r, err := tx.Exec(`UPDATE tasks
+			SET state='succeeded', finalized_at=?, result=?, result_ref=?, cost_micro=?,
+			    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
+			ms(now), result, strOrNil(ref), cost, ms(now), id, epoch, worker)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := r.RowsAffected(); n == 1 && cost != nil {
+			// Correct the window counter from the actual (§8.5). The estimate
+			// was added at admission; only the difference moves.
+			if _, err := tx.Exec(`UPDATE queues SET spent_micro = MAX(0, spent_micro + ? -
+				  (SELECT est_cost_micro FROM tasks WHERE task_id=?))
+				WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?)`, *cost, id, id); err != nil {
+				return nil, err
+			}
+		}
+		return r, nil
+	})
+}
+
+// Fail is the fenced failure. retry is computed by the caller from
+// Error.Retryable; a retry re-enters through pending so backoff and admission
+// both apply again (§5.1), and a bare requeue is a crash loop with a 5 s period.
+func (s *Store) Fail(now time.Time, id string, epoch uint64, worker string, werr *fabricv0.Error, retry bool, backoff time.Duration) error {
+	js, err := errJSON(werr)
+	if err != nil {
+		return err
+	}
+	typ := "FAILED"
+	return s.fenced(now, id, epoch, typ, "", dedupe("fail", id, epoch), func(tx *sql.Tx) (sql.Result, error) {
+		return tx.Exec(`UPDATE tasks
+			SET state        = CASE WHEN ?1 AND attempt < max_attempts THEN 'pending' ELSE 'failed' END,
+			    not_before   = CASE WHEN ?1 AND attempt < max_attempts THEN ?2 + ?3 END,
+			    finalized_at = CASE WHEN ?1 AND attempt < max_attempts THEN NULL ELSE ?2 END,
+			    error_json=?4, lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?2
+			WHERE task_id=?5 AND lease_epoch=?6 AND lease_owner=?7 AND state IN ('leased','running')`,
+			retry, ms(now), backoff.Milliseconds(), js, id, epoch, worker)
+	})
+}
+
+// Backoff is River's curve: attempt⁴ seconds ± 10 %. The jitter is what keeps a
+// batch of tasks that failed together from retrying together.
+func Backoff(attempt int64) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	base := float64(attempt*attempt*attempt*attempt) * float64(time.Second)
+	return time.Duration(base * (0.9 + 0.2*rand.Float64()))
+}
+
+// Reaped is one task the reaper acted on, so the caller can log or trace it.
+type Reaped struct {
+	ID      string
+	Epoch   uint64
+	State   string
+	Attempt int64
+}
+
+// Reap is §5.3's set-based expiry, run every 5 s. The epoch is NOT reset, so a
+// late COMMIT from the dead owner still fails the fence — that is the whole
+// point of the statement. A non-idempotent capability goes to blocked, never
+// back to pending: agentd's needs_review rule, and what makes crash-resume safe
+// for system.reboot and social.post (Invariant XII).
+func (s *Store) Reap(now time.Time) ([]Reaped, error) {
+	tx, err := s.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT task_id, lease_epoch, idempotent, attempt, max_attempts FROM tasks
+		WHERE state IN ('leased','running') AND lease_until < ?`, ms(now))
+	if err != nil {
+		return nil, err
+	}
+	var expired []Reaped
+	for rows.Next() {
+		var r Reaped
+		var idempotent int
+		var maxAttempts int64
+		if err := rows.Scan(&r.ID, &r.Epoch, &idempotent, &r.Attempt, &maxAttempts); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		switch {
+		case idempotent == 0:
+			r.State = "blocked"
+		case r.Attempt >= maxAttempts:
+			r.State = "failed"
+		default:
+			r.State = "pending"
+		}
+		expired = append(expired, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(expired) == 0 {
+		return nil, nil
+	}
+
+	if _, err := tx.Exec(`UPDATE tasks
+		SET state = CASE
+		      WHEN idempotent=0            THEN 'blocked'
+		      WHEN attempt >= max_attempts THEN 'failed'
+		      ELSE 'pending' END,
+		    not_before   = CASE WHEN idempotent=1 AND attempt < max_attempts
+		                        THEN ?1 + attempt*attempt*attempt*attempt*1000 END,
+		    finalized_at = CASE WHEN idempotent=1 AND attempt >= max_attempts THEN ?1 END,
+		    block_reason = CASE WHEN idempotent=0 THEN 'INTERRUPTED_NON_IDEMPOTENT' END,
+		    -- json('false'), not the literal 0 §5.3 writes: json_object would
+		    -- store the number 0, which protojson rejects as a bool, and the
+		    -- row would be unreadable on exactly the branch that has to tell a
+		    -- client not to resubmit.
+		    error_json   = CASE WHEN idempotent=1 AND attempt >= max_attempts
+		                        THEN json_object('code','WORKER_LOST','retryable',json('false'),'message','lease expired after max attempts')
+		                        END,
+		    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?1
+		WHERE state IN ('leased','running') AND lease_until < ?1`, ms(now)); err != nil {
+		return nil, err
+	}
+
+	for _, r := range expired {
+		if err := appendEvent(tx, r.ID, now, r.Epoch, "LEASE_EXPIRED", "", dedupe("expired", r.ID, r.Epoch)); err != nil {
+			return nil, err
+		}
+		switch r.State {
+		case "blocked":
+			if err := appendEvent(tx, r.ID, now, r.Epoch, "BLOCKED",
+				`{"reason":"INTERRUPTED_NON_IDEMPOTENT"}`, dedupe("blocked", r.ID, r.Epoch)); err != nil {
+				return nil, err
+			}
+		case "failed":
+			if err := appendEvent(tx, r.ID, now, r.Epoch, "FAILED",
+				`{"code":"WORKER_LOST"}`, dedupe("fail", r.ID, r.Epoch)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.notify()
+	return expired, nil
+}
+
+// Cancel is authoritative in the store and best-effort at the worker (§5.1).
+// It is not fenced on the epoch: the caller is the human or the API, not the
+// lease holder, and cancelling exactly the attempt that happens to be current
+// would leave a task running after a cancel that reported success.
+func (s *Store) Cancel(now time.Time, id, reason string) error {
+	js, err := errJSON(&fabricv0.Error{Code: "CANCELLED", Message: reason})
+	if err != nil {
+		return err
+	}
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var epoch uint64
+	err = tx.QueryRow(`UPDATE tasks
+		SET state='cancelled', finalized_at=?, error_json=?, lease_owner=NULL, lease_until=NULL,
+		    reserved_json=NULL, updated_at=?
+		WHERE task_id=? AND state NOT IN ('succeeded','failed','cancelled')
+		RETURNING lease_epoch`, ms(now), js, ms(now), id).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Either unknown or already terminal; the caller distinguishes with Get.
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := appendEvent(tx, id, now, epoch, "CANCELLED", "", dedupe("cancel", id, epoch)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
+}
+
+// Reject records an admission refusal on a task that stays pending (§7, §8.5).
+// It is Invariant VIII on the admission path: the reason is on the row, so
+// Watch and Get show why a task is not moving instead of it silently sitting
+// there. It is not a task_event because §5.2's twelve types have no rejection
+// member and a thirteenth would be a wire vocabulary change; error_json is
+// cleared by ADMIT when the task finally goes through.
+func (s *Store) Reject(now time.Time, id string, werr *fabricv0.Error) error {
+	js, err := errJSON(werr)
+	if err != nil {
+		return err
+	}
+	_, err = s.w.Exec(`UPDATE tasks SET error_json=?, updated_at=? WHERE task_id=? AND state='pending'`,
+		js, ms(now), id)
+	return err
+}
+
+// ---- §7 queue mechanics --------------------------------------------------
+
+// stride is Temporal's constant; pass advances by stride*cost/weight per
+// dispatch, so the queue with the lowest pass is the one least served relative
+// to its weight.
+const stride = 1 << 20
+
+// Pick is the live, under-limit queue with the smallest pass. It returns "" when
+// nothing is dispatchable.
+//
+// "Under limit" is max_running counted over leased+running, evaluated in SQL so
+// the count and the choice cannot disagree. The quota check is the caller's
+// (§8's cycle derives free capacity from reserved_json), because a Resources
+// comparison is not expressible here.
+func (s *Store) Pick(skip map[string]bool) (string, error) {
+	rows, err := s.w.Query(`SELECT queue_id FROM queues q
+		WHERE EXISTS (SELECT 1 FROM tasks WHERE queue_id=q.queue_id AND state='eligible')
+		  AND (q.max_running IS NULL OR
+		       (SELECT COUNT(*) FROM tasks WHERE queue_id=q.queue_id AND state IN ('leased','running')) < q.max_running)
+		ORDER BY pass, queue_id`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", err
+		}
+		if !skip[id] {
+			return id, nil
+		}
+	}
+	return "", rows.Err()
+}
+
+// Promote advances a queue's pass after a dispatch.
+//
+// ponytail: cost = 1 (count-weighted), per §7. Set cost = reserved vram_bytes /
+// GiB when batch starves agents off the GPU; that is dominant-resource fairness
+// with no new column.
+func (s *Store) Promote(queue string, cost float64) error {
+	_, err := s.w.Exec(`UPDATE queues SET pass = pass + (?*?)/weight WHERE queue_id=?`, float64(stride), cost, queue)
+	return err
+}
+
+// Counts returns leased+running, eligible and pending for one queue (§7).
+//
+// eligible is counted because admission has to charge it against max_running:
+// an already-eligible task is a dispatch the very next cycle will make, and
+// admitting against running alone would move the whole backlog to eligible on
+// the first cycle and make the quota and budget checks meaningless.
+func (s *Store) Counts(queue string) (active, eligible, pending int64, err error) {
+	err = s.r.QueryRow(`SELECT
+		  (SELECT COUNT(*) FROM tasks WHERE queue_id=?1 AND state IN ('leased','running')),
+		  (SELECT COUNT(*) FROM tasks WHERE queue_id=?1 AND state='eligible'),
+		  (SELECT COUNT(*) FROM tasks WHERE queue_id=?1 AND state='pending')`, queue).Scan(&active, &eligible, &pending)
+	return
+}
+
+// RunningByWorker counts leased+running tasks per worker, for §8's load term.
+func (s *Store) RunningByWorker() (map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT lease_owner, COUNT(*) FROM tasks
+		WHERE state IN ('leased','running') AND lease_owner IS NOT NULL GROUP BY lease_owner`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var w string
+		var n int64
+		if err := rows.Scan(&w, &n); err != nil {
+			return nil, err
+		}
+		out[w] = n
+	}
+	return out, rows.Err()
+}
+
+// ReservedByQueue sums reserved_json over a queue's leased/running tasks. It is
+// recomputed every cycle and never cached: an in-memory "assumed" reservation
+// with its own expiry is the Kubernetes bug (#106361) that double-booked nodes.
+func (s *Store) ReservedByQueue(queue string) (map[string]int64, error) {
+	return s.sumReserved(`WHERE queue_id=? AND state IN ('leased','running') AND reserved_json IS NOT NULL`, queue)
+}
+
+// ReservedByWorker is the same sum per worker: the coordinator's view of what
+// each worker's ledger holds. The worker's own ledger is still authoritative
+// (§8.3) — this may be one heartbeat stale, which is why the ACK is the
+// reservation and not this.
+func (s *Store) ReservedByWorker() (map[string]map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT lease_owner, reserved_json FROM tasks
+		WHERE state IN ('leased','running') AND lease_owner IS NOT NULL AND reserved_json IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[string]int64{}
+	for rows.Next() {
+		var owner, js string
+		if err := rows.Scan(&owner, &js); err != nil {
+			return nil, err
+		}
+		r, err := unmarshalRes(js)
+		if err != nil {
+			return nil, err
+		}
+		if out[owner] == nil {
+			out[owner] = map[string]int64{}
+		}
+		for k, v := range r {
+			out[owner][k] += v
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) sumReserved(where string, args ...any) (map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT reserved_json FROM tasks `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var js string
+		if err := rows.Scan(&js); err != nil {
+			return nil, err
+		}
+		r, err := unmarshalRes(js)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range r {
+			out[k] += v
+		}
+	}
+	return out, rows.Err()
+}
+
+// Spend is §8.5's budget window: it rolls the window when it has elapsed, then
+// admits the estimate if it fits. ok=false leaves the counter untouched and
+// reports how long until the window resets, which is BUDGET_EXCEEDED's
+// RetryAfter.
+func (s *Store) Spend(now time.Time, queue string, micro int64) (ok bool, retryAfter time.Duration, err error) {
+	tx, err := s.begin()
+	if err != nil {
+		return false, 0, err
+	}
+	defer tx.Rollback()
+	var budget, window, started sql.NullInt64
+	var spent int64
+	if err = tx.QueryRow(`SELECT budget_micro, budget_window_ms, spent_micro, window_started_at
+		FROM queues WHERE queue_id=?`, queue).Scan(&budget, &window, &spent, &started); err != nil {
+		return false, 0, err
+	}
+	if !budget.Valid {
+		return true, 0, tx.Commit() // NULL = unbounded
+	}
+	// Roll the window. ponytail: one counter per queue, reset when the window
+	// elapses. A sliding window is for the day a burst at the window edge shows
+	// up in the bill.
+	if window.Valid && (!started.Valid || ms(now)-started.Int64 >= window.Int64) {
+		spent, started = 0, sql.NullInt64{Int64: ms(now), Valid: true}
+	}
+	if spent+micro > budget.Int64 {
+		if window.Valid && started.Valid {
+			retryAfter = time.Duration(started.Int64+window.Int64-ms(now)) * time.Millisecond
+			if retryAfter < 0 {
+				retryAfter = 0
+			}
+		}
+		// The roll still commits: the window moved even though this task did
+		// not fit, and losing that would restart the window on the next call.
+		if _, err = tx.Exec(`UPDATE queues SET spent_micro=?, window_started_at=? WHERE queue_id=?`,
+			spent, started, queue); err != nil {
+			return false, 0, err
+		}
+		return false, retryAfter, tx.Commit()
+	}
+	if _, err = tx.Exec(`UPDATE queues SET spent_micro=?, window_started_at=? WHERE queue_id=?`,
+		spent+micro, started, queue); err != nil {
+		return false, 0, err
+	}
+	return true, 0, tx.Commit()
+}
+
+// ---- selection -----------------------------------------------------------
+
+// Pending returns admission candidates for a queue, in §7's order:
+// priority DESC, not_before, created_at — strict priority tiers first.
+func (s *Store) Pending(now time.Time, queue string, limit int) ([]*Task, error) {
+	return s.list(`WHERE state='pending' AND queue_id=? AND (not_before IS NULL OR not_before<=?)
+		ORDER BY priority DESC, not_before, created_at LIMIT ?`, queue, ms(now), limit)
+}
+
+// Eligible returns placement candidates for a queue, same order.
+func (s *Store) Eligible(queue string, limit int) ([]*Task, error) {
+	return s.list(`WHERE state='eligible' AND queue_id=? ORDER BY priority DESC, not_before, created_at LIMIT ?`,
+		queue, limit)
+}
+
+func (s *Store) list(where string, args ...any) ([]*Task, error) {
+	rows, err := s.r.Query(`SELECT `+taskCols+` FROM tasks `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ---- plumbing ------------------------------------------------------------
+
+// fenced runs one of §5.3's UPDATEs plus its journal row in a single
+// transaction, and turns "not exactly one row" into ErrLeaseLost. Nothing else
+// in this package decides what the fence means.
+func (s *Store) fenced(now time.Time, id string, epoch uint64, evType, payload, dedupeKey string,
+	stmt func(*sql.Tx) (sql.Result, error)) error {
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	r, err := stmt(tx)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrLeaseLost
+	}
+	if err := appendEvent(tx, id, now, epoch, evType, payload, dedupeKey); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
+}
+
+func errJSON(e *fabricv0.Error) (any, error) {
+	if e == nil {
+		return nil, nil
+	}
+	b, err := protojson.Marshal(e)
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+func dedupe(kind, id string, epoch uint64) string {
+	return kind + ":" + id + ":" + itoa(epoch)
+}
+
+func itoa(v uint64) string {
+	if v == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(b[i:])
+}

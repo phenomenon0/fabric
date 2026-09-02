@@ -53,10 +53,28 @@ message Start {
   string worker_id = 3;
 }
 
-message Renew {
+message LeaseRef {
   string task_id = 1;
   uint64 epoch = 2;
-  string worker_id = 3;
+}
+
+// Renew is per worker, not per task (§5.3): every 10 s a worker sends ONE Renew
+// covering every lease it holds, and the coordinator runs the fenced UPDATE once
+// per lease inside a single BEGIN IMMEDIATE — one fsync per worker per tick
+// instead of one per running task, which is what caps a ledger at ~20k running
+// tasks. Field numbers 1 and 2 changed meaning here; that is the wire break the
+// owner authorised between phase 0 and phase 1, before anything shipped.
+message Renew {
+  string worker_id = 1;
+  repeated LeaseRef leases = 2;
+}
+
+// RenewAck names the leases whose UPDATE hit 0 rows. The reply has to exist
+// because "0 rows" is per lease: the worker cancels exactly those attempts'
+// contexts now (Temporal's rule that the token is checked on heartbeat) and
+// carries on with the rest.
+message RenewAck {
+  repeated string lost = 1;
 }
 
 message Complete {

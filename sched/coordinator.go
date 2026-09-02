@@ -1,0 +1,367 @@
+// Package sched is the coordinator's one goroutine: BLUEPRINT §7's admission,
+// §8's placement and §5.3's reaper, run serially in a single cycle.
+//
+// Serial is the design, not an implementation detail. Kubernetes runs its
+// scheduling cycles one at a time and Nomad funnels every plan through one
+// leader applier for the same reason: the moment two cycles overlap, both read
+// the same free capacity and both spend it.
+package sched
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/bus"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/store"
+)
+
+// Lease timings, §16's v0 numbers. They are constants because they are a
+// protocol agreement between coordinator and worker, not a tuning knob: the
+// worker renews at a third of the lease so two renewals can be lost before the
+// reaper acts.
+const (
+	LeaseTTL        = 30 * time.Second
+	CycleEvery      = 5 * time.Second
+	WorkerDeadAfter = 15 * time.Second
+	assignTimeout   = 2 * time.Second
+)
+
+// Config is everything the coordinator needs. Now is injectable so the tests
+// can expire a lease without sleeping for 30 seconds; Interval of 0 means the
+// caller drives every cycle with CycleNow, which is how the red-team tests get
+// a deterministic order of events.
+type Config struct {
+	Store      *store.Store
+	Bus        bus.Bus
+	Cell       string
+	Now        func() time.Time
+	Interval   time.Duration
+	CoordEpoch uint64
+	Log        *slog.Logger
+}
+
+type Coordinator struct {
+	st    *store.Store
+	bus   bus.Bus
+	cell  string
+	now   func() time.Time
+	every time.Duration
+	epoch uint64
+	log   *slog.Logger
+
+	// inbound serialises every worker-originated write onto the cycle
+	// goroutine. It is what makes "the worker's START cannot overtake the
+	// LEASE it is fenced against" an ordering rather than a race: a message
+	// that arrives while a cycle is running is run after it, not during.
+	inbound chan func()
+	cycles  chan chan struct{}
+	stopped chan struct{}
+
+	subs []bus.Sub
+	wg   sync.WaitGroup
+}
+
+func New(cfg Config) *Coordinator {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Cell == "" {
+		cfg.Cell = "home"
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	return &Coordinator{
+		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
+		every: cfg.Interval, epoch: cfg.CoordEpoch, log: cfg.Log,
+		inbound: make(chan func()),
+		cycles:  make(chan chan struct{}),
+		stopped: make(chan struct{}),
+	}
+}
+
+// Start subscribes and then owns the coordinator's state on its own goroutine
+// until ctx is done. Subscribing happens on the caller's goroutine so that a
+// worker started after Start cannot heartbeat into a coordinator that is not
+// listening yet.
+func (c *Coordinator) Start(ctx context.Context) error {
+	if err := c.subscribe(ctx); err != nil {
+		return err
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.run(ctx)
+	}()
+	return nil
+}
+
+// Close waits for the cycle goroutine to stop. The context passed to Start is
+// what stops it.
+func (c *Coordinator) Close() { c.wg.Wait() }
+
+func (c *Coordinator) run(ctx context.Context) {
+	defer func() {
+		for _, s := range c.subs {
+			s.Unsubscribe()
+		}
+		close(c.stopped)
+	}()
+
+	var tick <-chan time.Time
+	if c.every > 0 {
+		t := time.NewTicker(c.every)
+		defer t.Stop()
+		tick = t.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case f := <-c.inbound:
+			f()
+		case done := <-c.cycles:
+			c.cycle(ctx)
+			close(done)
+		case <-tick:
+			c.cycle(ctx)
+		}
+	}
+}
+
+// CycleNow runs one cycle on the coordinator's goroutine and waits for it.
+func (c *Coordinator) CycleNow(ctx context.Context) error {
+	done := make(chan struct{})
+	select {
+	case c.cycles <- done:
+	case <-c.stopped:
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// cycle is the whole scheduler: expire, admit, place. Reaping runs first so a
+// task whose worker died is a placement candidate in the same cycle.
+func (c *Coordinator) cycle(ctx context.Context) {
+	now := c.now()
+	if reaped, err := c.reap(now); err != nil {
+		c.log.Error("fabric/sched: reap", "err", err)
+	} else if len(reaped) > 0 {
+		c.log.Info("fabric/sched: reaped", "n", len(reaped))
+	}
+	if err := c.admit(now); err != nil {
+		c.log.Error("fabric/sched: admit", "err", err)
+	}
+	if err := c.place(ctx, now); err != nil {
+		c.log.Error("fabric/sched: place", "err", err)
+	}
+}
+
+// ---- bus -----------------------------------------------------------------
+
+func (c *Coordinator) subscribe(ctx context.Context) error {
+	type binding struct {
+		subject string
+		h       func([]byte) error
+	}
+	for _, b := range []binding{
+		{bus.SubjStart(c.cell), c.onStart},
+		{bus.SubjComplete(c.cell), c.onComplete},
+		{bus.SubjProgress(c.cell), c.onProgress},
+	} {
+		h := b.h
+		s, err := c.bus.Subscribe(b.subject, "coordinator", func(m bus.Msg) {
+			c.reply(m, c.serial(func() error { return h(m.Data) }))
+		})
+		if err != nil {
+			return err
+		}
+		c.subs = append(c.subs, s)
+	}
+	// RENEW answers with a RenewAck, not with the empty "it landed" reply the
+	// other three use, so it gets its own binding rather than a branch inside
+	// reply().
+	s0, err := c.bus.Subscribe(bus.SubjRenew(c.cell), "coordinator", c.onRenew)
+	if err != nil {
+		return err
+	}
+	c.subs = append(c.subs, s0)
+	// Adverts are durability class C — rebuilt from heartbeats — so this write
+	// does not go through the cycle goroutine. Making the heartbeat wait for a
+	// running cycle would stall a worker for the length of a placement round
+	// trip to gain nothing: SQLite has one writer either way.
+	s, err := c.bus.Watch(bus.KeyWorkers(c.cell), func(key string, val []byte, gone bool) {
+		if gone {
+			return
+		}
+		var ad fabricv0.Advert
+		if err := proto.Unmarshal(val, &ad); err != nil {
+			c.log.Error("fabric/sched: advert", "key", key, "err", err)
+			return
+		}
+		if err := c.st.UpsertWorker(c.now(), &ad); err != nil {
+			c.log.Error("fabric/sched: upsert worker", "worker", ad.GetWorkerId(), "err", err)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	c.subs = append(c.subs, s)
+	return nil
+}
+
+// errStopped is the coordinator being gone; it reaches a worker as TIMEOUT.
+var errStopped = errors.New("fabric/sched: coordinator stopped")
+
+// serial runs fn on the cycle goroutine and returns its error.
+func (c *Coordinator) serial(fn func() error) error {
+	var err error
+	done := make(chan struct{})
+	select {
+	case c.inbound <- func() { err = fn(); close(done) }:
+	case <-c.stopped:
+		return errStopped
+	}
+	<-done
+	return err
+}
+
+// reply encodes the answer to a fenced statement: empty means it landed,
+// anything else is a marshalled §4.2 error. An empty reply is unambiguous
+// because every Error the coordinator sends carries a Code, and a message with
+// a Code is never zero bytes on the wire.
+func (c *Coordinator) reply(m bus.Msg, err error) {
+	if m.Reply == nil {
+		return
+	}
+	if err == nil {
+		m.Reply(nil)
+		return
+	}
+	b, merr := proto.Marshal(c.wireError(err))
+	if merr != nil {
+		c.log.Error("fabric/sched: marshal error reply", "err", merr)
+		return
+	}
+	m.Reply(b)
+}
+
+// wireError translates the store's plain sentinels into §4.2's vocabulary.
+func (c *Coordinator) wireError(err error) *fabricv0.Error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, store.ErrLeaseLost):
+		return &fabricv0.Error{Code: "LEASE_LOST", Message: err.Error()}
+	case errors.Is(err, store.ErrNotFound):
+		return &fabricv0.Error{Code: "NOT_FOUND", Message: err.Error()}
+	}
+	// A store failure the worker cannot classify. TIMEOUT because from the
+	// worker's side "the coordinator did not answer usefully" is exactly that,
+	// and it is retryable: the next renew or complete may well land.
+	return &fabricv0.Error{Code: "TIMEOUT", Retryable: true, Message: "coordinator: " + err.Error()}
+}
+
+func (c *Coordinator) onStart(data []byte) error {
+	var m fabricv0.Start
+	if err := proto.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	return c.st.Start(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId())
+}
+
+// onRenew is §5.3's per-worker RENEW: one message covering every lease the
+// worker holds, one BEGIN IMMEDIATE, one RenewAck naming the leases whose
+// fenced UPDATE hit 0 rows.
+//
+// A store failure is answered with an empty ack and logged, not turned into a
+// list of lost leases: the worker must not abort live handlers because the
+// coordinator's disk hiccuped. The leases then simply stop being extended, and
+// the reaper — which reads the table, not this message — is the backstop.
+func (c *Coordinator) onRenew(m bus.Msg) {
+	var msg fabricv0.Renew
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
+		c.log.Error("fabric/sched: renew decode", "err", err)
+		c.replyAck(m, nil)
+		return
+	}
+	var lost []string
+	err := c.serial(func() error {
+		leases := make([]store.LeaseRef, 0, len(msg.GetLeases()))
+		for _, l := range msg.GetLeases() {
+			leases = append(leases, store.LeaseRef{TaskID: l.GetTaskId(), Epoch: l.GetEpoch()})
+		}
+		now := c.now()
+		var err error
+		lost, err = c.st.Renew(now, msg.GetWorkerId(), leases, now.Add(LeaseTTL))
+		return err
+	})
+	if err != nil {
+		c.log.Error("fabric/sched: renew", "worker", msg.GetWorkerId(), "err", err)
+		lost = nil
+	}
+	c.replyAck(m, lost)
+}
+
+func (c *Coordinator) replyAck(m bus.Msg, lost []string) {
+	if m.Reply == nil {
+		return
+	}
+	b, err := proto.Marshal(&fabricv0.RenewAck{Lost: lost})
+	if err != nil {
+		c.log.Error("fabric/sched: marshal renew ack", "err", err)
+		return
+	}
+	m.Reply(b)
+}
+
+func (c *Coordinator) onProgress(data []byte) error {
+	var m fabricv0.Progress
+	if err := proto.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	payload, err := protojson.Marshal(&m)
+	if err != nil {
+		return err
+	}
+	return c.st.Progress(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(), string(payload))
+}
+
+// onComplete is the fenced terminal write. A worker reporting a retryable
+// failure sends the error, not the decision: whether there is an attempt left
+// is the coordinator's to know, because only it has max_attempts.
+func (c *Coordinator) onComplete(data []byte) error {
+	var m fabricv0.Complete
+	if err := proto.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	now := c.now()
+	if werr := m.GetError(); werr != nil {
+		t, err := c.st.Get(m.GetTaskId())
+		if err != nil {
+			return err
+		}
+		return c.st.Fail(now, m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(), werr,
+			werr.GetRetryable(), store.Backoff(t.Attempt))
+	}
+	// CostMicro is read as a pointer, not through GetCostMicro: explicit
+	// presence (§8.5) is the whole point of the field, and an adapter that
+	// reported nothing must leave the queue's spend at the estimate rather
+	// than correct it to zero.
+	return c.st.Commit(now, m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(),
+		m.GetResult(), m.GetResultRef(), m.CostMicro)
+}

@@ -1,0 +1,528 @@
+// Package sched_test is BLUEPRINT §17 row 1's red-team suite: two workers, one
+// coordinator, one in-process bus, and a clock the test owns.
+//
+// Nothing here sleeps. Every lease expiry, backoff and renew is a clock
+// advance plus an explicit cycle, so a 30 s lease costs nothing and the order
+// of events is a total order rather than a race. That is the same reason §5.3
+// makes `now` a parameter of all seven statements.
+package sched_test
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/phenomenon0/fabric/bus/inproc"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/sched"
+	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/worker"
+)
+
+var t0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+
+// oneCPU is the whole of a test worker's capacity, so a worker holding one task
+// has no room for a second. That is what makes the reservation ledger (§8.3)
+// decide placement instead of the coordinator's stale view of it.
+var oneCPU = map[string]int64{"cpu_milli": 1000}
+
+// clock is the injectable now of §5.3.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *clock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func quiet() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+type fx struct {
+	t   *testing.T
+	clk *clock
+	st  *store.Store
+	bus *inproc.Bus
+	co  *sched.Coordinator
+	ctx context.Context
+}
+
+func newFx(t *testing.T) *fx {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	clk := &clock{now: t0}
+	b := inproc.New()
+	co := sched.New(sched.Config{Store: st, Bus: b, Cell: "home", Now: clk.Now, Log: quiet()})
+	if err := co.Start(ctx); err != nil {
+		t.Fatalf("coordinator: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		co.Close()
+		st.Close()
+	})
+	return &fx{t: t, clk: clk, st: st, bus: b, co: co, ctx: ctx}
+}
+
+// cycle runs one whole scheduler cycle (reap → admit → place) and waits for it.
+func (f *fx) cycle() {
+	f.t.Helper()
+	if err := f.co.CycleNow(f.ctx); err != nil {
+		f.t.Fatalf("cycle: %v", err)
+	}
+}
+
+// submit enqueues one task whose payload is its own label, so a handler can say
+// which task it is running without the test having to guess an id.
+func (f *fx) submit(label string, idempotent bool, maxAttempts int64) string {
+	f.t.Helper()
+	id, _, err := f.st.Submit(f.clk.Now(), store.Submission{
+		Queue: "batch", Capability: "test.echo", RequestFP: []byte("fp"),
+		Request: []byte(label), Requires: oneCPU, Idempotent: idempotent,
+		MaxAttempts: maxAttempts,
+	})
+	if err != nil {
+		f.t.Fatalf("submit %s: %v", label, err)
+	}
+	return id
+}
+
+func (f *fx) get(id string) *store.Task {
+	f.t.Helper()
+	t, err := f.st.Get(id)
+	if err != nil {
+		f.t.Fatalf("get %s: %v", id, err)
+	}
+	return t
+}
+
+func (f *fx) countEvents(id, typ string) int {
+	f.t.Helper()
+	evs, err := f.st.Events(id, 0)
+	if err != nil {
+		f.t.Fatalf("events: %v", err)
+	}
+	n := 0
+	for _, e := range evs {
+		if e.Type == typ {
+			n++
+		}
+	}
+	return n
+}
+
+// tw is a worker plus the two things a test needs to see: when a handler runs
+// (and under which context, so cancellation is observable) and what the
+// coordinator answered its Complete with.
+type tw struct {
+	f    *fx
+	w    *worker.Worker
+	id   string
+	ran  chan string
+	done chan doneMsg
+
+	mu       sync.Mutex
+	ctxs     map[string]context.Context
+	starts   map[string]int
+	release  chan struct{}
+	blocking bool
+}
+
+type doneMsg struct {
+	task string
+	err  error
+}
+
+// addWorker registers one capability on a new worker. total is its advertised
+// capacity; attrs go on the capability, so a test can make one worker win
+// placement by advertising loaded=true (§8's residency term) instead of
+// depending on which row SQLite returns first.
+//
+// blocking handlers stay in the handler until release() is called, which is how
+// a worker is "stalled past its lease" without stopping a real process.
+func (f *fx) addWorker(id string, total map[string]int64, attrs map[string]string, idempotent, blocking bool) *tw {
+	f.t.Helper()
+	w := &tw{
+		f: f, id: id, ran: make(chan string, 8), done: make(chan doneMsg, 8),
+		ctxs: map[string]context.Context{}, starts: map[string]int{},
+		release: make(chan struct{}), blocking: blocking,
+	}
+	if !blocking {
+		close(w.release)
+	}
+	w.w = worker.New(worker.Config{
+		Bus: f.bus, Cell: "home", ID: id, Node: id, BootID: "boot", Total: total,
+		MaxConcurrency: 4, Now: f.clk.Now, Log: quiet(),
+		OnDone: func(task string, err error) { w.done <- doneMsg{task, err} },
+	})
+	w.w.Register(&fabricv0.Capability{
+		Name: "test.echo", Attrs: attrs, Requires: &fabricv0.Resources{Units: oneCPU},
+		Idempotent: idempotent, RequestFp: []byte("fp"),
+	}, w.handle)
+	if err := w.w.Serve(f.ctx); err != nil {
+		f.t.Fatalf("serve %s: %v", id, err)
+	}
+	f.t.Cleanup(func() {
+		w.releaseAll()
+		w.w.Close()
+	})
+	return w
+}
+
+func (w *tw) handle(ctx context.Context, req []byte) ([]byte, error) {
+	label := string(req)
+	w.mu.Lock()
+	w.ctxs[label] = ctx
+	w.starts[label]++
+	release := w.release
+	w.mu.Unlock()
+	w.ran <- label
+	select {
+	case <-release:
+	case <-ctx.Done():
+		// A lost lease cancels the handler; reporting the cancellation is what
+		// the coordinator then rejects on the fence.
+		return nil, ctx.Err()
+	}
+	return []byte("done:" + label), nil
+}
+
+func (w *tw) releaseAll() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.blocking {
+		close(w.release)
+		w.blocking = false
+	}
+}
+
+// waitRan blocks until a handler on this worker has entered for label. The
+// deadline is a test timeout, not simulated time: nothing in the fabric is
+// waiting on it.
+func (w *tw) waitRan(label string) {
+	w.f.t.Helper()
+	for {
+		select {
+		case got := <-w.ran:
+			if got == label {
+				return
+			}
+		case <-time.After(5 * time.Second):
+			w.f.t.Fatalf("worker %s never ran %s", w.id, label)
+		}
+	}
+}
+
+func (w *tw) waitDone() doneMsg {
+	w.f.t.Helper()
+	select {
+	case d := <-w.done:
+		return d
+	case <-time.After(5 * time.Second):
+		w.f.t.Fatalf("worker %s never completed anything", w.id)
+		return doneMsg{}
+	}
+}
+
+func (w *tw) heartbeat() {
+	w.f.t.Helper()
+	if err := w.w.Heartbeat(w.f.ctx, w.f.clk.Now()); err != nil {
+		w.f.t.Fatalf("heartbeat %s: %v", w.id, err)
+	}
+}
+
+func (w *tw) taskCtx(label string) context.Context {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ctxs[label]
+}
+
+func (w *tw) runsOf(label string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.starts[label]
+}
+
+// §17 row 1's headline: A takes the task and stalls past its 30 s lease, the
+// reaper requeues it, B runs it to completion, and A's late Complete is refused
+// by the fence. Without the epoch and owner predicates A would overwrite the
+// result B produced, and the caller would receive an answer computed from a
+// state that was abandoned.
+func TestStalledWorkerLosesTheRaceAndItsCommit(t *testing.T) {
+	f := newFx(t)
+	// A advertises loaded=true, so §8's residency term picks it first, both now
+	// and after the reap — which is what makes the second placement prove the
+	// ledger refuses rather than the sort order avoiding A.
+	a := f.addWorker("A", oneCPU, map[string]string{"loaded": "true"}, true, true)
+	b := f.addWorker("B", oneCPU, nil, true, false)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 1 {
+		t.Fatalf("after placement owner=%q epoch=%d, want A at epoch 1", got.LeaseOwner, got.LeaseEpoch)
+	}
+
+	// A stalls. Its lease expires on the coordinator's clock; A never learns,
+	// because it is not renewing.
+	f.clk.Advance(31 * time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle()
+	if got := f.get(id); got.State != "pending" {
+		t.Fatalf("after the lease expired state=%q, want pending (§5.3 REAP)", got.State)
+	}
+
+	// Past the attempt¹ backoff, so admission lets it through again.
+	f.clk.Advance(2 * time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle()
+	b.waitRan("job")
+	if d := b.waitDone(); d.err != nil {
+		t.Fatalf("B's Complete: %v", d.err)
+	}
+
+	// A wakes up and reports. Its epoch is one behind and it is no longer the
+	// owner, so the fence refuses it.
+	a.releaseAll()
+	d := a.waitDone()
+	if worker.Code(d.err) != "LEASE_LOST" {
+		t.Errorf("A's Complete after the reap = %v (code %q), want LEASE_LOST", d.err, worker.Code(d.err))
+	}
+
+	got := f.get(id)
+	if got.State != "succeeded" {
+		t.Fatalf("state = %q, want succeeded", got.State)
+	}
+	if got.LeaseEpoch != 2 {
+		t.Errorf("lease_epoch = %d, want 2 (B's attempt)", got.LeaseEpoch)
+	}
+	if string(got.Result) != "done:job" {
+		t.Errorf("result = %q, want B's", got.Result)
+	}
+	if n := f.countEvents(id, "COMPLETED"); n != 1 {
+		t.Errorf("COMPLETED events = %d, want exactly 1; a second one means both workers were believed", n)
+	}
+}
+
+// A worker that stops renewing is a crash. §5.3 requires the task to be
+// re-eligible within one lease plus one reap (≤35 s) and to re-enter through
+// pending with not_before = now + attempt⁴ s, because a bare requeue is a crash
+// loop with a 5 s period.
+func TestCrashedWorkerReleasesItsTaskWithinThirtyFiveSeconds(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, true, true)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+
+	// The process is gone: no heartbeat, no renew, from here on.
+	f.clk.Advance(31 * time.Second)
+	reapedAt := f.clk.Now()
+	f.cycle()
+	got := f.get(id)
+	if got.State != "pending" {
+		t.Fatalf("state = %q, want pending", got.State)
+	}
+	if want := reapedAt.Add(time.Second); !got.NotBefore.Equal(want) {
+		t.Errorf("not_before = %v, want %v (attempt¹ = 1 s)", got.NotBefore, want)
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
+		t.Errorf("the reaper left owner=%q until=%v; the lease must be released", got.LeaseOwner, got.LeaseUntil)
+	}
+
+	f.clk.Advance(4 * time.Second) // t0+35s
+	f.cycle()
+	if elapsed := f.clk.Now().Sub(t0); elapsed > 35*time.Second {
+		t.Fatalf("took %v of simulated time, want ≤35s", elapsed)
+	}
+	if got := f.get(id); got.State != "eligible" {
+		t.Errorf("state = %q at t0+35s, want eligible; the dead worker is filtered out of "+
+			"placement by the 15 s heartbeat rule, so it stays eligible until a live one appears", got.State)
+	}
+}
+
+// §5.1's blocked state: a non-idempotent capability whose lease expired is
+// agentd's needs_review rule. Re-running it is what turns one system.reboot
+// into two (Invariant XII), so the reaper must park it for a human and never
+// hand it out again.
+func TestNonIdempotentTaskBlocksInsteadOfRerunning(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, false, true)
+
+	id := f.submit("reboot", false, 1)
+	f.cycle()
+	a.waitRan("reboot")
+
+	f.clk.Advance(31 * time.Second)
+	a.heartbeat()
+	f.cycle()
+
+	got := f.get(id)
+	if got.State != "blocked" {
+		t.Fatalf("state = %q, want blocked", got.State)
+	}
+	if got.BlockReason != "INTERRUPTED_NON_IDEMPOTENT" {
+		t.Errorf("block_reason = %q, want INTERRUPTED_NON_IDEMPOTENT", got.BlockReason)
+	}
+	if got.FinalizedAt.IsZero() == false {
+		t.Errorf("finalized_at = %v; blocked is not terminal, a human can still resume it", got.FinalizedAt)
+	}
+
+	// Several more cycles: it must not come back on its own.
+	for i := 0; i < 3; i++ {
+		f.clk.Advance(10 * time.Second)
+		a.heartbeat()
+		f.cycle()
+	}
+	if got := f.get(id); got.State != "blocked" {
+		t.Errorf("state = %q after three more cycles, want blocked", got.State)
+	}
+	if n := a.runsOf("reboot"); n != 1 {
+		t.Errorf("the handler ran %d times, want exactly 1", n)
+	}
+}
+
+// §5.3's batched RENEW and §17 row 1's last clause: one Renew per worker
+// covering every lease it holds, one transaction, and a RenewAck naming only
+// the lease that was reaped and re-leased — while the other's lease_until
+// advances inside that same transaction.
+func TestBatchedRenewLosesOnlyTheReassignedLease(t *testing.T) {
+	f := newFx(t)
+	// A has room for two tasks; B for one.
+	a := f.addWorker("A", map[string]int64{"cpu_milli": 2000}, map[string]string{"loaded": "true"}, true, true)
+	// B blocks too, so `first` is genuinely live under B's lease while A renews
+	// it — the case the ack has to distinguish, not a finished task.
+	b := f.addWorker("B", oneCPU, nil, true, true)
+
+	// first is leased at t0 (until t0+30s); second twenty seconds later (until
+	// t0+50s), so one lease can expire without the other.
+	first := f.submit("first", true, 3)
+	f.cycle()
+	a.waitRan("first")
+
+	f.clk.Advance(20 * time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	second := f.submit("second", true, 3)
+	f.cycle()
+	a.waitRan("second")
+	if got := f.get(second); got.LeaseOwner != "A" {
+		t.Fatalf("second landed on %q, want A", got.LeaseOwner)
+	}
+
+	// `first` expired at t0+30; `second` runs until t0+50.
+	f.clk.Advance(11 * time.Second) // t0+31
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle()                      // reap `first`, not_before = t0+32
+	f.clk.Advance(2 * time.Second) // t0+33, past the attempt¹ backoff
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle() // admit and re-lease it to B (A's ledger still holds both)
+	b.waitRan("first")
+	if got := f.get(first); got.LeaseOwner != "B" || got.LeaseEpoch != 2 {
+		t.Fatalf("first re-leased to %q at epoch %d, want B at epoch 2", got.LeaseOwner, got.LeaseEpoch)
+	}
+
+	// One Renew for both leases.
+	before := f.st.Txns()
+	a.w.RenewAll(f.ctx, f.clk.Now())
+	if n := f.st.Txns() - before; n != 1 {
+		t.Errorf("a Renew covering two leases took %d write transactions, want 1; "+
+			"per-task renew is one fsync per running task per tick (§5.3)", n)
+	}
+
+	// The lost one is cancelled locally; the kept one is not, and its lease is
+	// extended — both decided in the one transaction.
+	if ctx := a.taskCtx("first"); ctx.Err() == nil {
+		t.Error("A kept running `first` after RenewAck named it lost")
+	}
+	if ctx := a.taskCtx("second"); ctx.Err() != nil {
+		t.Errorf("A cancelled `second` too: %v; RenewAck.lost must name only the lease that went", ctx.Err())
+	}
+	if want := f.clk.Now().Add(sched.LeaseTTL); !f.get(second).LeaseUntil.Equal(want) {
+		t.Errorf("second lease_until = %v, want %v (renewed in the same transaction)",
+			f.get(second).LeaseUntil, want)
+	}
+	if f.get(first).LeaseOwner != "B" {
+		t.Error("A's renew moved a lease it no longer owns")
+	}
+
+	// A's cancelled attempt still reports, and the fence refuses it.
+	d := a.waitDone()
+	if worker.Code(d.err) != "LEASE_LOST" {
+		t.Errorf("A's report for the lost lease = %v (code %q), want LEASE_LOST", d.err, worker.Code(d.err))
+	}
+}
+
+// §8.5: the budget is admission, not a scheduler of its own. Two tasks
+// estimated at 60 do not both fit a 100 budget, and the one that does not stays
+// pending with BUDGET_EXCEEDED on the row (Invariant VIII) until the window
+// rolls — it is not failed, and it is not silently stuck.
+func TestBudgetHoldsTheSecondTaskUntilTheWindowRolls(t *testing.T) {
+	f := newFx(t)
+	if err := f.st.SetQueue(store.Queue{ID: "batch", Weight: 1, MaxRunning: ptrInt64(2),
+		BudgetMicro: ptrInt64(100), BudgetWindowMS: ptrInt64(60_000)}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	first := f.submitCost("first", 60)
+	second := f.submitCost("second", 60)
+
+	f.cycle()
+	if got := f.get(first); got.State != "eligible" {
+		t.Fatalf("first state = %q, want eligible", got.State)
+	}
+	got := f.get(second)
+	if got.State != "pending" {
+		t.Fatalf("second state = %q, want pending", got.State)
+	}
+	if got.Error.GetCode() != "BUDGET_EXCEEDED" {
+		t.Errorf("second error = %v, want BUDGET_EXCEEDED on the row", got.Error)
+	}
+	if got.Error.GetRetryAfterMs() == 0 {
+		t.Error("BUDGET_EXCEEDED carries no retry_after; §8.5 makes it the window reset")
+	}
+
+	f.clk.Advance(61 * time.Second)
+	f.cycle()
+	if got := f.get(second); got.State != "eligible" {
+		t.Errorf("second state = %q after the window rolled, want eligible", got.State)
+	} else if got.Error != nil {
+		t.Errorf("ADMIT left the stale rejection %v on an admitted task", got.Error)
+	}
+}
+
+func (f *fx) submitCost(label string, est int64) string {
+	f.t.Helper()
+	id, _, err := f.st.Submit(f.clk.Now(), store.Submission{
+		Queue: "batch", Capability: "test.echo", RequestFP: []byte("fp"), Request: []byte(label),
+		Requires: oneCPU, Idempotent: true, EstCostMicro: est, MaxAttempts: 3,
+	})
+	if err != nil {
+		f.t.Fatalf("submit %s: %v", label, err)
+	}
+	return id
+}
+
+func ptrInt64(v int64) *int64 { return &v }

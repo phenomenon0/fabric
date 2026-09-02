@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/internal/res"
 )
 
 // Well-known Resources keys (BLUEPRINT §4.1). Anything else is a custom unit;
@@ -28,28 +30,12 @@ type Resources map[string]int64
 // in[k] <= r[k]. A key r does not advertise reads 0, so asking for a resource
 // this node never declared always fails — that is the point, an undeclared
 // exclusive unit ("radio.ibss") must not be silently available.
-func (r Resources) Fits(in Resources) bool {
-	for k, v := range in {
-		if v > r[k] {
-			return false
-		}
-	}
-	return true
-}
+func (r Resources) Fits(in Resources) bool { return res.Fits(r, in) }
 
 // Sub returns r - o over the union of both key sets. Keys present only in o
 // go negative rather than vanishing, so an over-subscription is visible to the
 // caller instead of rounding away to zero.
-func (r Resources) Sub(o Resources) Resources {
-	out := make(Resources, len(r)+len(o))
-	for k, v := range r {
-		out[k] = v
-	}
-	for k, v := range o {
-		out[k] = out[k] - v
-	}
-	return out
-}
+func (r Resources) Sub(o Resources) Resources { return res.Sub(r, o) }
 
 // Frac is r[k] as a fraction of total[k], for scoring in placement (§8).
 //
@@ -63,13 +49,7 @@ func (r Resources) Sub(o Resources) Resources {
 //
 // ponytail: the whole of nothing is available. If a caller ever needs "fraction
 // *used*" instead, it wants 1-Frac, not a second sense of this function.
-func (r Resources) Frac(total Resources, k string) float64 {
-	t := total[k]
-	if t == 0 {
-		return 1
-	}
-	return float64(r[k]) / float64(t)
-}
+func (r Resources) Frac(total Resources, k string) float64 { return res.Frac(r, total, k) }
 
 // Cost is what a metered capability charges, in micro-USD (BLUEPRINT §8.5).
 // Zero for local hardware.
