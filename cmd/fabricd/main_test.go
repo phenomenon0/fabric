@@ -35,9 +35,14 @@ func TestLosingLeadershipExitsTheProcess(t *testing.T) {
 	go func() {
 		exit <- serve(ctx, stop, config{
 			db: filepath.Join(dir, "fabric.db"), host: "127.0.0.1", port: port, cell: "home",
-			// A renewal every 20 ms: the takeover below is noticed in
-			// milliseconds instead of a third of a 30 s lease.
-			renew: 20 * time.Millisecond,
+			// A renewal every 200 ms: the takeover below is still noticed in
+			// milliseconds instead of a third of a 30 s lease, but the CAS
+			// window between two renewals is wide enough that a Get→Update
+			// round trip fits inside it. At 20 ms it did not, under -race with
+			// every other package building in parallel: the revision moved
+			// under every attempt for the whole 15 s and the suite went red on
+			// a coordinator that was behaving perfectly.
+			renew: 200 * time.Millisecond,
 		}, quiet())
 	}()
 
@@ -53,10 +58,14 @@ func TestLosingLeadershipExitsTheProcess(t *testing.T) {
 	// the revision moves under us and losing the race means trying the next one.
 	deadline := time.Now().Add(15 * time.Second)
 	var took bool
+	var tries int
+	var lastErr error // the last Get or Update failure, so a deadline can say which it lost to
 	for !took && time.Now().Before(deadline) {
+		tries++
 		e, err := b.Get(ctx, key)
 		if err != nil {
 			// Not there yet: the coordinator has not claimed it.
+			lastErr = err
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
@@ -71,10 +80,17 @@ func TestLosingLeadershipExitsTheProcess(t *testing.T) {
 			took = true
 		} else if !errors.Is(err, bus.ErrConflict) {
 			t.Fatal(err)
+		} else {
+			lastErr = err
 		}
 	}
 	if !took {
-		t.Fatal("never got coord.home away from the running coordinator")
+		// Naming the count and the last error is the difference between a
+		// future flake that can be chased and one that cannot: "the key never
+		// appeared" and "every CAS lost to the renewal" are different bugs and
+		// the bare message told them apart in neither direction.
+		t.Fatalf("never got coord.home away from the running coordinator in %d attempts; last failure: %v",
+			tries, lastErr)
 	}
 
 	select {

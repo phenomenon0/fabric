@@ -57,17 +57,44 @@ const (
 	// maxTokens keeps one generation to about a second on either node. §17
 	// row 2 asks for tok/s and exactly-once, not for long answers.
 	maxTokens = 32
+
+	// injectTokens is what the crash and stall batches ask for instead.
+	//
+	// Those two sub-tests have to land a signal *while* an attempt is holding a
+	// lease, and the signal costs an ssh round trip to a machine over Tailscale
+	// — a couple of hundred milliseconds that nothing in the test controls.
+	// Under maxTokens the depths-mac model answers `prompt` in about a dozen
+	// tokens and is done inside a second, so whether the kill or the freeze hit
+	// anything at all was a coin toss, and a miss was reported as the fabric
+	// failing an invariant rather than as this suite losing a race with itself.
+	// At the ~93 tok/s that node measures single-stream, 512 tokens is about
+	// 5.5 s: an order of magnitude more window than the round trip.
+	injectTokens = 512
 )
 
 // prompt is deliberately trivial and identical for every task: what is being
 // measured is placement and throughput, not the model.
 const prompt = "Reply with one short sentence about the sea."
 
+// longPrompt is prompt's opposite, and it is what makes injectTokens mean
+// anything: max_tokens is a ceiling, not a target, and under the short prompt
+// depths-mac's model said what it had to say in about a dozen tokens and
+// stopped — raising the ceiling bought no extra window at all, which is
+// exactly how the first run of this suite came back with "nothing was in
+// flight when the signal landed". This one is answered until it is cut off.
+const longPrompt = "Write a long, detailed description of the sea. Do not stop early."
+
 type fleet struct {
 	f       *fabric.Fabric
 	db      *sql.DB // read-only pool over the coordinator's ledger
 	mac     Host
 	macArgs []string
+	// omenLog is where the local worker's output goes. Kept on the struct
+	// because the half of the setup most likely to fail — llama-swap not
+	// answering, a -resources typo, a worker that exits at startup — is omen's,
+	// and a failure about omen that prints the Mac's log names the wrong
+	// machine.
+	omenLog string
 
 	macModel, omenModel string
 }
@@ -99,12 +126,27 @@ func setup(t *testing.T) *fleet {
 	} else {
 		ln.Close()
 	}
-	if out, err := exec.Command("curl", "-sf", "--max-time", "5", swapURL+"/running").CombinedOutput(); err != nil {
+	out, err := exec.Command("curl", "-sf", "--max-time", "5", swapURL+"/running").CombinedOutput()
+	if err != nil {
 		t.Fatalf("omen: curl -sf %s/running: %v: %s", swapURL, err, out)
+	}
+	// An idle llama-swap answers 200 with an empty list, and everything below
+	// depends on it holding something: advertised() only accepts a capability
+	// with loaded=true, so an unwarmed proxy fails 15 s later as "omen never
+	// advertised a loaded model" — a true statement about a precondition the
+	// suite neither establishes nor names, and one an operator can fix in five
+	// seconds if told which one it is.
+	if !hasReadyModel(out) {
+		t.Fatalf("omen: llama-swap at %s holds no model in state \"ready\", so this node can advertise "+
+			"no loaded llm.generate and half of the placement batch has nowhere to land.\n"+
+			"GET /running said: %s\nwarm it first, e.g.:\n"+
+			"  curl -s %s/v1/chat/completions -H 'content-type: application/json' "+
+			`-d '{"model":"lfm2.5-2.6b","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'`,
+			swapURL, strings.TrimSpace(string(out)), swapURL)
 	}
 	mac := Host{Addr: macAddr}
 	mac.Run(t, "curl -sf --max-time 5 "+mlxURL+"/v1/models > /dev/null")
-	mac.Idle(t)
+	mac.MustIdle(t)
 
 	// One binary per node, built here. CGO_ENABLED=0 is not a preference: the
 	// Mac has no Go toolchain, so the only way a darwin/arm64 worker exists is
@@ -140,12 +182,24 @@ func setup(t *testing.T) *fleet {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	fl := &fleet{f: f, db: db, mac: mac}
+	fl := &fleet{f: f, db: db, mac: mac, omenLog: filepath.Join(dir, "omen-worker.log")}
+
+	// The same cleanliness assertion depths-mac gets, for omen. Registered
+	// before startLocal so it runs after startLocal's own SIGTERM: a worker
+	// that ignored the signal would hold a llama-swap slot and answer for node
+	// omen in the next run, where the port-4222 preflight still passes because
+	// the coordinator is the process that went away.
+	t.Cleanup(func() {
+		out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput()
+		if strings.TrimSpace(string(out)) != "" {
+			t.Errorf("omen still runs a worker this suite started:\n%s", out)
+		}
+	})
 
 	// omen's worker: llama-swap owns this GPU, so the node declares the VRAM
 	// the adapter is allowed to book against it (§8.3 — capacity a node does
 	// not declare is capacity placement refuses to use).
-	startLocal(t, omenBin, filepath.Join(dir, "omen-worker.log"),
+	startLocal(t, omenBin, fl.omenLog,
 		"-nats", "nats://"+omenAddr+":4222", "-cell", liveCell, "-node", "omen",
 		"-adapters", "llamaswap", "-resources", "vram_bytes=24GiB")
 
@@ -158,13 +212,17 @@ func setup(t *testing.T) *fleet {
 	t.Cleanup(func() { mac.Stop(t); mac.Idle(t) })
 	mac.Start(t, fl.macArgs...)
 
-	// 15 s of real time for both adverts. Nothing below can be interpreted
-	// without them: which model each node holds is read from the advert, never
-	// hardcoded, because the whole placement assertion is "the node that ran it
-	// is the node that said it could".
-	deadline := time.Now().Add(15 * time.Second)
-	fl.macModel = fl.advertised(t, "depths-mac", deadline)
-	fl.omenModel = fl.advertised(t, "omen", deadline)
+	// 15 s of real time each. Nothing below can be interpreted without them:
+	// which model each node holds is read from the advert, never hardcoded,
+	// because the whole placement assertion is "the node that ran it is the
+	// node that said it could".
+	//
+	// A budget per node, not one deadline shared by both: the Mac may need most
+	// of its 15 s (cold ssh, a wifi wake — the reason sshTimeout is 30 s), and
+	// under a shared deadline that left omen a second to appear and failed the
+	// suite on omen for a delay that was the Mac's.
+	fl.macModel = fl.advertised(t, "depths-mac", 15*time.Second, func() string { return fl.mac.Log(t) })
+	fl.omenModel = fl.advertised(t, "omen", 15*time.Second, fl.omenWorkerLog)
 	if fl.macModel == fl.omenModel {
 		t.Fatalf("both nodes advertise %q; the placement assertion cannot tell them apart", fl.macModel)
 	}
@@ -183,7 +241,7 @@ func (fl *fleet) placement(t *testing.T) {
 	want := map[string]string{}
 	var ids []fabric.TaskID
 	for _, m := range []struct{ model, node string }{{fl.macModel, "depths-mac"}, {fl.omenModel, "omen"}} {
-		for _, id := range fl.submit(t, m.model, per) {
+		for _, id := range fl.submit(t, m.model, per, maxTokens, prompt) {
 			want[string(id)] = m.node
 			ids = append(ids, id)
 		}
@@ -205,6 +263,19 @@ func (fl *fleet) placement(t *testing.T) {
 		if o.node != want[string(id)] {
 			t.Errorf("task %s asked for model %s and ran on %s, not %s: placement ignored the constraint",
 				id, fl.modelOf(want[string(id)]), o.node, want[string(id)])
+		}
+		// Nothing is being killed or frozen in this sub-test, so a reap or a
+		// second assignment here is not resilience — it is the fabric paying
+		// twice for one answer on a healthy fleet, and §17 row 2's "re-placed
+		// exactly once" is only meaningful if zero is the undisturbed number.
+		if o.expired != 0 {
+			t.Errorf("task %s lost %d lease(s) with both nodes healthy; nothing in this sub-test "+
+				"interrupted a worker, so the lease was reaped from one that was still running it",
+				id, o.expired)
+		}
+		if o.attempts != 1 {
+			t.Errorf("task %s was assigned %d times on an undisturbed fleet; every attempt past the "+
+				"first is a generation the fabric ran and threw away", id, o.attempts)
 		}
 		a := by[o.node]
 		if a == nil {
@@ -228,9 +299,15 @@ func (fl *fleet) placement(t *testing.T) {
 		// tok/s over the node's own busy seconds, not over wall time: the two
 		// nodes run concurrently, so wall-clock throughput would be a fact
 		// about the queue's max_running and not about the hardware.
-		t.Logf("placement: node=%s completed=%d wall=%.1fs busy=%.1fs completion_tokens=%d tok/s=%.1f",
-			node, a.done, float64(a.last-a.first)/1000, float64(a.runMS)/1000,
-			a.tokens, float64(a.tokens)/(float64(a.runMS)/1000))
+		//
+		// busy/wall is what makes the two numbers readable side by side: it is
+		// how much of the node's window it spent generating, so a low tok/s
+		// that is really "this node was starved by the queue's max_running"
+		// can be told from one that is really "this node is slow".
+		wall := float64(a.last-a.first) / 1000
+		busy := float64(a.runMS) / 1000
+		t.Logf("placement: node=%s completed=%d wall=%.1fs busy=%.1fs busy/wall=%.0f%% completion_tokens=%d tok/s=%.1f",
+			node, a.done, wall, busy, 100*busy/wall, a.tokens, float64(a.tokens)/busy)
 		if a.tokens == 0 {
 			t.Errorf("%s reported no completion tokens at all; the usage §8.5 prices work with is missing", node)
 		}
@@ -246,20 +323,38 @@ func (fl *fleet) placement(t *testing.T) {
 // same prompt being billed, run and committed twice.
 func (fl *fleet) crash(t *testing.T) {
 	const n = 20
-	ids := fl.submit(t, fl.macModel, n)
+	ids := fl.submit(t, fl.macModel, n, injectTokens, longPrompt)
 	fl.awaitRunning(t, ids, 3, 90*time.Second)
 
 	pid := fl.mac.Pid(t)
-	killed := time.Now()
+	// The ids in flight at the instant of the kill, so a batch that finished
+	// during the ssh round trip is reported as this test missing its window
+	// rather than as the coordinator failing to reap.
+	inflight := fl.runningIDs(t, ids)
+	t0 := time.Now()
 	fl.mac.Signal(t, "KILL")
-	t.Logf("crash: sent kill -9 to depths-mac worker pid %d", pid)
+	// killed is when the signal had certainly landed, not when it was sent:
+	// the reap floor below is compared against it, and dating the kill from
+	// before an ssh round trip over Tailscale would make every reap look that
+	// much faster than it was — in the direction that turns a healthy fabric
+	// into a floor violation.
+	killed := time.Now()
+	t.Logf("crash: sent kill -9 to depths-mac worker pid %d over ssh in %.1fs, %d task(s) in flight: %v",
+		pid, killed.Sub(t0).Seconds(), len(inflight), inflight)
+	if len(inflight) == 0 {
+		t.Fatalf("nothing was running on depths-mac when the kill landed, so this run interrupted "+
+			"no attempt and proves nothing; the batch of %d had already drained", n)
+	}
 	// Watched from the moment of the kill, in parallel with the reap below:
 	// the two deadlines are both measured from the kill and the reap is the
 	// longer of them, so waiting for one before starting to watch for the
 	// other would report the sum and call §6's 15 s a 33 s failure.
 	dead := fl.watchDead("depths-mac", 60*time.Second)
 
-	reapAt := fl.awaitEvent(t, ids, "LEASE_EXPIRED", sched.LeaseTTL+2*sched.CycleEvery+30*time.Second)
+	// Watched over the tasks that were actually in flight: a LEASE_EXPIRED
+	// somewhere else in the batch would be a different event with a different
+	// clock, and this measurement is "how long after this kill".
+	reapAt := fl.awaitEvent(t, inflight, "LEASE_EXPIRED", sched.LeaseTTL+2*sched.CycleEvery+30*time.Second)
 	reap := reapAt.Sub(killed)
 	t.Logf("crash: first lease reaped %.1fs after the kill (LeaseTTL %s, cycle %s)",
 		reap.Seconds(), sched.LeaseTTL, sched.CycleEvery)
@@ -294,7 +389,11 @@ func (fl *fleet) crash(t *testing.T) {
 	fl.mac.Start(t, fl.macArgs...)
 	fl.awaitAll(t, ids, 10*time.Minute)
 
-	reaped := 0
+	reaped, inflightReaped := 0, 0
+	was := map[fabric.TaskID]bool{}
+	for _, id := range inflight {
+		was[id] = true
+	}
 	for _, id := range ids {
 		o := fl.outcome(t, id)
 		if o.node != "depths-mac" {
@@ -305,12 +404,24 @@ func (fl *fleet) crash(t *testing.T) {
 				id, o.expired)
 		}
 		reaped += o.expired
+		if was[id] && o.expired > 0 {
+			inflightReaped++
+		}
 	}
-	t.Logf("crash: %d/%d tasks survived the kill, %d attempts reaped, one COMPLETED each",
-		len(ids), n, reaped)
-	if reaped == 0 {
-		t.Error("no attempt was reaped at all, so the kill landed after every task had committed " +
-			"and this run proved nothing about re-placement")
+	t.Logf("crash: %d/%d tasks survived the kill, %d attempts reaped (%d of the %d in flight), "+
+		"one COMPLETED each", len(ids), n, reaped, inflightReaped, len(inflight))
+	// Over the in-flight set rather than the batch, because a reap somewhere
+	// else in the batch would not be evidence that *this* kill was recovered
+	// from. Not over all of it: the snapshot is one SQL read older than the
+	// signal, so an attempt that committed inside the ssh round trip is
+	// correctly not reaped, and demanding len(inflight) would fail the fabric
+	// for finishing work fast. One is the claim §17 row 2 makes — a killed
+	// lease is reaped and re-placed exactly once — and `o.expired > 1` above is
+	// the other half of it, over every task.
+	if inflightReaped == 0 {
+		t.Errorf("none of the %d attempts in flight when the worker was killed recorded a "+
+			"LEASE_EXPIRED; they committed with no reap at all, which is a result from a dead "+
+			"process winning: %v", len(inflight), inflight)
 	}
 }
 
@@ -328,19 +439,31 @@ func (fl *fleet) crash(t *testing.T) {
 // machine or a paused VM actually does.
 func (fl *fleet) stall(t *testing.T) {
 	const n = 5
-	ids := fl.submit(t, fl.macModel, n)
+	ids := fl.submit(t, fl.macModel, n, injectTokens, longPrompt)
 	fl.awaitRunning(t, ids, 1, 90*time.Second)
 
-	before := len(fl.mac.Log(t))
+	// The offset is taken from the file's size on the host, not from the
+	// length of a copy pulled back here: the crash sub-test restarted this
+	// worker with >> so the log is append-only across both, and slicing a
+	// re-read string by a stale length silently reads the wrong window if
+	// anything was written between the two reads.
+	before := fl.mac.LogSize(t)
+	inflight := fl.runningIDs(t, ids)
 	fl.mac.Signal(t, "STOP")
 	frozen := sched.LeaseTTL + sched.CycleEvery + 5*time.Second
-	t.Logf("stall: SIGSTOP sent to the depths-mac worker; holding it for %s", frozen)
+	t.Logf("stall: SIGSTOP sent to the depths-mac worker, %d task(s) in flight: %v; holding it for %s",
+		len(inflight), inflight, frozen)
+	if len(inflight) == 0 {
+		t.Fatalf("nothing was running on depths-mac when the freeze landed, so no attempt was "+
+			"holding a lease to lose and the late-Complete path was never entered; the batch of "+
+			"%d had already drained", n)
+	}
 	time.Sleep(frozen)
 	fl.mac.Signal(t, "CONT")
 
 	fl.awaitAll(t, ids, 10*time.Minute)
 
-	tail := fl.mac.Log(t)[before:]
+	tail := fl.mac.LogFrom(t, before)
 	stalled := 0
 	for _, id := range ids {
 		o := fl.outcome(t, id)
@@ -362,7 +485,9 @@ func (fl *fleet) stall(t *testing.T) {
 		}
 	}
 	if stalled == 0 {
-		t.Fatal("no attempt lost its lease during the freeze, so nothing about the late Complete was tested")
+		t.Fatalf("none of the %d attempts in flight when the worker froze lost its lease, so the late "+
+			"Complete this sub-test exists to refuse was never attempted; the frozen tasks were %v "+
+			"and the worker's log for the freeze was:\n%s", len(inflight), inflight, tail)
 	}
 	t.Logf("stall: %d/%d tasks lost an attempt to the freeze; every one committed at a later epoch, "+
 		"exactly one COMPLETED each", stalled, n)
@@ -390,6 +515,40 @@ func leaseLost(log, id string) bool {
 
 // ---- fleet helpers -------------------------------------------------------
 
+// omenWorkerLog is the local worker's log, read the same way Host.Log reads a
+// remote one: best effort, because it is only ever used to explain a failure
+// that has already happened.
+func (fl *fleet) omenWorkerLog() string {
+	b, err := os.ReadFile(fl.omenLog)
+	if err != nil {
+		return "(no log at " + fl.omenLog + ": " + err.Error() + ")"
+	}
+	return string(b)
+}
+
+// hasReadyModel reads llama-swap's GET /running for a model it is actually
+// holding. "running" is the endpoint's name for its whole table, including
+// models it is still loading or has stopped, so the state is the field that
+// matters — a `starting` entry is exactly the case this preflight exists to
+// catch, since it advertises nothing yet.
+func hasReadyModel(body []byte) bool {
+	var out struct {
+		Running []struct {
+			Model string `json:"model"`
+			State string `json:"state"`
+		} `json:"running"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return false
+	}
+	for _, m := range out.Running {
+		if m.Model != "" && m.State == "ready" {
+			return true
+		}
+	}
+	return false
+}
+
 func (fl *fleet) modelOf(node string) string {
 	if node == "omen" {
 		return fl.omenModel
@@ -399,16 +558,18 @@ func (fl *fleet) modelOf(node string) string {
 
 // submit enqueues n identical generations constrained to one model. The
 // constraint is the only thing that differs between the two halves of the
-// placement batch.
-func (fl *fleet) submit(t *testing.T, model string, n int) []fabric.TaskID {
+// placement batch; ask and tokens together are how long each one runs for,
+// which is what differs between placement and the two injected-failure
+// batches.
+func (fl *fleet) submit(t *testing.T, model string, n, tokens int, ask string) []fabric.TaskID {
 	t.Helper()
 	ids := make([]fabric.TaskID, 0, n)
 	for i := 0; i < n; i++ {
 		id, err := fabric.Submit(context.Background(), fl.f, "llm.generate",
 			&fabricv0.GenerateRequest{
-				Messages:  []*fabricv0.ChatMessage{{Role: "user", Content: prompt}},
+				Messages:  []*fabricv0.ChatMessage{{Role: "user", Content: ask}},
 				Model:     model,
-				MaxTokens: maxTokens,
+				MaxTokens: uint32(tokens),
 			},
 			fabric.Queue(liveQueue), fabric.Attr("model", model))
 		if err != nil {
@@ -423,8 +584,9 @@ func (fl *fleet) submit(t *testing.T, model string, n int) []fabric.TaskID {
 // the ledger. Polled rather than assumed: a worker's first heartbeat is a
 // round trip away, and hardcoding the name would make the placement assertion
 // a tautology.
-func (fl *fleet) advertised(t *testing.T, node string, deadline time.Time) string {
+func (fl *fleet) advertised(t *testing.T, node string, budget time.Duration, logs func() string) string {
 	t.Helper()
+	deadline := time.Now().Add(budget)
 	for {
 		var blob []byte
 		err := fl.db.QueryRow(
@@ -444,8 +606,12 @@ func (fl *fleet) advertised(t *testing.T, node string, deadline time.Time) strin
 			t.Fatalf("reading %s's advert: %v", node, err)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s never advertised a loaded llm.generate model; its worker log:\n%s",
-				node, fl.mac.Log(t))
+			// This node's log, not a fixed one: the two workers fail for
+			// different reasons (the Mac's mlx server, omen's llama-swap) and a
+			// timeout on omen that printed the Mac's log named the wrong
+			// machine and hid the only evidence there was.
+			t.Fatalf("%s never advertised a loaded llm.generate model within %s; its worker log:\n%s",
+				node, budget, logs())
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
@@ -459,6 +625,12 @@ type outcome struct {
 	runMS                   int64
 	tokens                  uint32
 	expired                 int
+	// attempts is how many times the task was handed to a worker. It is not
+	// derivable from expired: a task can be re-assigned without a lease ever
+	// expiring (a worker that returns a retryable error gives it straight
+	// back), and on the undisturbed placement batch anything but 1 is work the
+	// fleet did twice for one result.
+	attempts int
 }
 
 // outcome reconstructs a task's history from the journal, and it is where
@@ -484,7 +656,8 @@ func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 		t.Fatalf("task %s ended %s: %s", id, state, errJSON.String)
 	}
 	if ref.Valid && ref.String != "" {
-		t.Fatalf("task %s spilled its result to the CAS; a %d-token reply should be inline", id, maxTokens)
+		t.Fatalf("task %s spilled its result to the CAS; a reply of at most %d tokens should be inline",
+			id, injectTokens)
 	}
 
 	rows, err := fl.db.Query(`SELECT type, ts, epoch, payload_json FROM task_events WHERE task_id=? ORDER BY seq`,
@@ -516,6 +689,7 @@ func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 				worker string
 				ts     int64
 			}{p.Worker, ts}
+			o.attempts++
 		case "STARTED":
 			started[epoch] = ts
 		case "LEASE_EXPIRED":
@@ -591,6 +765,31 @@ func (fl *fleet) awaitRunning(t *testing.T, ids []fabric.TaskID, n int, budget t
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// runningIDs is the subset of ids the ledger currently has executing on a
+// worker. The injected-failure sub-tests read it immediately before they send
+// their signal so they can say afterwards *which* attempts were in flight: an
+// assertion over the whole batch cannot tell "the fabric failed to reap a
+// killed lease" from "the kill arrived after everything had committed", and
+// the second one is this suite losing a race with itself.
+func (fl *fleet) runningIDs(t *testing.T, ids []fabric.TaskID) []fabric.TaskID {
+	t.Helper()
+	in, args := inClause(ids)
+	rows, err := fl.db.Query(`SELECT task_id FROM tasks WHERE task_id IN `+in+` AND state='running'`, args...)
+	if err != nil {
+		t.Fatalf("listing running tasks: %v", err)
+	}
+	defer rows.Close()
+	var out []fabric.TaskID
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("listing running tasks: %v", err)
+		}
+		out = append(out, fabric.TaskID(id))
+	}
+	return out
 }
 
 // awaitEvent returns when one of the tasks first records an event of the given

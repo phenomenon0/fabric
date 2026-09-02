@@ -75,7 +75,10 @@ func (h Host) Run(t *testing.T, script string) string {
 // Send copies a locally built binary into ~/fabric and makes it executable.
 func (h Host) Send(t *testing.T, local string) {
 	t.Helper()
-	h.Run(t, "mkdir -p ~/"+remoteDir)
+	// The log is truncated here and appended by every Start after it, so each
+	// run's file is exactly that run's evidence while a restart inside a test
+	// still keeps what the first worker wrote.
+	h.Run(t, "mkdir -p ~/"+remoteDir+" && : > ~/"+remoteDir+"/worker.log")
 	ctx, cancel := context.WithTimeout(context.Background(), copyTimeout)
 	defer cancel()
 	dst := h.Addr + ":" + remoteDir + "/" + remoteBin
@@ -118,10 +121,31 @@ func (h Host) Pid(t *testing.T) int {
 	return n
 }
 
+// killScript signals the recorded pid, but only after checking it still names a
+// fabric-worker.
+//
+// The pid file outlives the run: a cleanup that fires before Start ever wrote
+// one — a failed scp, a preflight that fatals — would otherwise signal a number
+// an earlier run left behind, and on a machine that has been up for weeks that
+// number may have been recycled to a process this suite did not start. The
+// brief's rule is that we touch only what we started, and a pid alone is not
+// evidence of that.
+func killScript(sig string) string {
+	return "p=$(cat ~/" + remoteDir + "/worker.pid 2>/dev/null); " +
+		`[ -n "$p" ] && ps -p "$p" -o command= 2>/dev/null | grep -q ` + remoteBin +
+		` && kill -` + sig + ` "$p"`
+}
+
 // Signal sends one signal to the recorded pid: "KILL", "STOP", "CONT", "TERM".
+// A signal that could not be delivered is fatal — the crash and stall tests are
+// measuring what happens after it lands, and a silent miss would be scored as
+// the fabric behaving badly.
 func (h Host) Signal(t *testing.T, sig string) {
 	t.Helper()
-	h.Run(t, "kill -"+sig+" $(cat ~/"+remoteDir+"/worker.pid)")
+	if _, err := h.Try(killScript(sig)); err != nil {
+		t.Fatalf("%s: delivering SIG%s to the worker named in ~/%s/worker.pid: %v",
+			h.Addr, sig, remoteDir, err)
+	}
 }
 
 // Alive reports whether the recorded pid still exists.
@@ -131,10 +155,43 @@ func (h Host) Alive(t *testing.T) bool {
 	return strings.TrimSpace(out) == "yes"
 }
 
-// Log is everything the worker has written this run.
+// Log is everything the worker has written this run. Best-effort by design: its
+// only callers are the diagnostic interpolations inside a fatal message, where
+// a second failure would bury the first.
 func (h Host) Log(t *testing.T) string {
 	t.Helper()
 	out, _ := h.Try("cat ~/" + remoteDir + "/worker.log 2>/dev/null")
+	return out
+}
+
+// LogSize is the log's current length, the offset a later LogFrom reads from.
+func (h Host) LogSize(t *testing.T) int {
+	t.Helper()
+	out, err := h.Try("wc -c < ~/" + remoteDir + "/worker.log")
+	if err != nil {
+		t.Fatalf("%s: sizing ~/%s/worker.log: %v", h.Addr, remoteDir, err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		t.Fatalf("%s: sizing ~/%s/worker.log: %q is not a byte count", h.Addr, remoteDir, out)
+	}
+	return n
+}
+
+// LogFrom is the log from a byte offset, fatal on an ssh failure — the reader an
+// assertion uses.
+//
+// The arithmetic happens on the host on purpose. Slicing a best-effort local
+// read at an offset taken a minute earlier panics with a slice bound when the
+// second ssh comes back short, and a partial read is worse than that: it
+// silently finds none of the lines it was looking for and reports the fence as
+// broken on the strength of a dropped transport error.
+func (h Host) LogFrom(t *testing.T, off int) string {
+	t.Helper()
+	out, err := h.Try(fmt.Sprintf("tail -c +%d ~/%s/worker.log", off+1, remoteDir))
+	if err != nil {
+		t.Fatalf("%s: reading ~/%s/worker.log from byte %d: %v", h.Addr, remoteDir, off, err)
+	}
 	return out
 }
 
@@ -144,28 +201,65 @@ func (h Host) Log(t *testing.T) string {
 // second failure would bury the first one.
 func (h Host) Stop(t *testing.T) {
 	t.Helper()
-	h.Try("kill -TERM $(cat ~/" + remoteDir + "/worker.pid) 2>/dev/null")
+	h.Try(killScript("TERM"))
 	for i := 0; i < 20; i++ {
 		if !h.Alive(t) {
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	h.Try("kill -KILL $(cat ~/" + remoteDir + "/worker.pid) 2>/dev/null")
+	h.Try(killScript("KILL"))
+	// The pid file goes with the process it named, so the next run's cleanup
+	// cannot inherit a number that now belongs to somebody else.
+	h.Try("rm -f ~/" + remoteDir + "/worker.pid")
 }
 
-// Idle fatals if any worker of ours is still running. It is the brief's
-// "leave the host clean" made into an assertion, checked in the test rather
-// than by hand afterwards.
+// workers lists the fabric-workers running on the host.
 //
 // The bracket in the pattern keeps pgrep from matching the shell that carries
 // it: pgrep -f reads whole command lines, and the login shell's own argv
 // contains the pattern, so the naive form reports a running worker on a host
-// that has none.
+// that has none. The `|| true` turns pgrep's "nothing matched" exit 1 into an
+// empty answer, so a non-nil error means the ssh itself failed and is never
+// reported as a dirty host.
+func (h Host) workers() (string, error) {
+	out, err := h.Try("pgrep -fl '[f]abric-worker' || true")
+	return strings.TrimSpace(out), err
+}
+
+// Idle reports leftover workers, from t.Cleanup. It is the brief's "leave the
+// host clean" made into an assertion, checked in the test rather than by hand
+// afterwards, and it reports rather than fatals because a cleanup failure must
+// not mask the test's own.
 func (h Host) Idle(t *testing.T) {
 	t.Helper()
-	out, _ := h.Try("pgrep -fl '[f]abric-worker'")
-	if strings.TrimSpace(out) != "" {
+	out, err := h.workers()
+	if err != nil {
+		t.Errorf("%s: checking for leftover workers: %v", h.Addr, err)
+		return
+	}
+	if out != "" {
 		t.Errorf("%s still runs a worker this suite started:\n%s", h.Addr, out)
+	}
+}
+
+// MustIdle is Idle as a precondition, and it has to be fatal.
+//
+// A worker left behind by an earlier run is still dialing this cell and still
+// answering for this node. Start would overwrite worker.pid — the only handle
+// this suite has on the stranger — so it could neither be killed at cleanup nor
+// told apart from the one we started: two workers would answer for one node,
+// the crash sub-test would watch the survivor go on heartbeating for the node it
+// just killed, and the host would be left dirty.
+func (h Host) MustIdle(t *testing.T) {
+	t.Helper()
+	out, err := h.workers()
+	if err != nil {
+		t.Fatalf("%s: checking for leftover workers: %v", h.Addr, err)
+	}
+	if out != "" {
+		t.Fatalf("%s already runs a fabric-worker this suite did not start, and starting a second one "+
+			"would leave two workers answering for this node:\n%s\nkill it first: ssh %s 'kill <pid>'",
+			h.Addr, out, h.Addr)
 	}
 }

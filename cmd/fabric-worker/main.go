@@ -155,11 +155,15 @@ func run() error {
 		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
 		swapConf = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
 		oaiURL   = flag.String("openai.base", "", "OpenAI-compatible server base URL, e.g. http://127.0.0.1:8090")
-		oaiName  = flag.String("openai.server", "openai", "name that server goes by in the advert's server attr")
-		// Bytes, not a suffixed string like -resources: this is one number an
-		// operator either knows or leaves alone, and 0 means unknown (§15's mlx
-		// row runs on unified memory, where there is no separate pool to book).
-		oaiVRAM = flag.Int64("openai.vram", 0, "bytes to reserve per call; 0 = unknown (unified memory)")
+		// Empty, not "openai": openai.Register owns the fallback, and a default
+		// written in both places is one value with two definitions.
+		oaiName = flag.String("openai.server", "", "name that server goes by in the advert's server attr (default \"openai\")")
+		// Same spelling as -resources, through the same parser: this is the
+		// same quantity, and a knob that took 16GiB in one flag and raw bytes
+		// in its sibling is a parse error at best and a 1.6 GiB over-book at
+		// worst. Empty means unknown (§15's mlx row runs on unified memory,
+		// where there is no separate pool to book).
+		oaiVRAM = flag.String("openai.vram", "", "VRAM to reserve per call, e.g. 16GiB; empty = unknown (unified memory)")
 	)
 	flag.Parse()
 	log := slog.Default()
@@ -179,6 +183,15 @@ func run() error {
 	}
 	for k, v := range extra {
 		total[k] = v
+	}
+
+	var oaiBytes int64
+	if *oaiVRAM != "" {
+		r, err := parseResources("vram_bytes=" + *oaiVRAM)
+		if err != nil {
+			return fmt.Errorf("-openai.vram: %w", err)
+		}
+		oaiBytes = r["vram_bytes"]
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -205,7 +218,7 @@ func run() error {
 	defer f.Close()
 
 	o := opts{swapURL: *swapURL, swapConf: *swapConf,
-		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: *oaiVRAM}
+		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes}
 	for _, name := range chosen {
 		if err := adapters[name](ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)

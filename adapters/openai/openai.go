@@ -1,14 +1,24 @@
 // Package openai is BLUEPRINT §15's generic OpenAI-compatible adapter:
 // `llm.generate` served by any server that answers GET /v1/models and POST
-// /v1/chat/completions. §15's table names mlx (:8090 on depths-mac) and
-// llama-app as separate rows; they differ only in a base URL and a name, so
-// they are one adapter with two settings rather than two packages.
+// /v1/chat/completions. §15's table names mlx (:8090 on depths-mac) as its own
+// row; one base URL and one name is the whole difference between it and vllm,
+// so they are one adapter with two settings rather than a package each.
 //
 // It is the flat sibling of adapters/llamaswap: llama-swap owns a GPU and
-// arbitrates residency (§8.2, Invariant XI), while this one talks to a server
-// that has already loaded what it serves and swaps nothing. So there is no
-// residency ticker here — the model list is read once at Register and the
-// advert says loaded=true, because on such a server that is simply true.
+// arbitrates residency (§8.2, Invariant XI), while this one is for a server
+// that *holds every model it lists* — mlx and vllm serve what they were
+// started with and evict nothing, so `loaded=true` is the honest reading of
+// the list. A lazily-loading server that lists its whole cache is not this
+// adapter: it needs a residency probe like llamaswap's /running before any of
+// its models may claim §8.1's +50, and pointing -openai.base at one would
+// advertise N resident models and pay a real weight load per placement.
+//
+// What is re-read on a ticker here is liveness, not residency: GET /v1/models
+// on the same cadence llamaswap probes /running, and after probeGiveUp
+// consecutive failures the advert drops `loaded` to false. §21's phase-4
+// round-3 row is the reason — `loaded` is +50 in §8's score, so a claim left
+// standing by a server that stopped answering aims every llm.generate on the
+// fabric at a corpse for as long as the worker keeps heartbeating.
 package openai
 
 import (
@@ -17,6 +27,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/phenomenon0/fabric"
@@ -27,7 +40,7 @@ import (
 // server listens and what to call it in the advert.
 type Config struct {
 	URL    string // "http://127.0.0.1:8090"; no default — there is no canonical port
-	Server string // the `server` attr: "mlx", "llama-app", "vllm"
+	Server string // the `server` attr: "mlx", "vllm"; "" becomes "openai"
 	// VRAM is the per-call reservation in bytes, and 0 (the default) means
 	// unknown, which is deliberately not the same as free. The node this
 	// adapter was written for is an M3 Ultra: its GPU memory IS its system
@@ -46,15 +59,38 @@ type Config struct {
 // lease renewing against a corpse.
 const callTimeout = 2 * time.Minute
 
-// discoverTimeout bounds GET /v1/models at Register. A worker whose model
-// server is not up must fail loudly and quickly (it has nothing to advertise),
-// not hang the process start.
+// discoverTimeout bounds GET /v1/models. A worker whose model server is not up
+// must fail loudly and quickly at Register (it has nothing to advertise), and
+// on the ticker a wedged server must not hold the poll for longer than the
+// interval it polls on.
 const discoverTimeout = 5 * time.Second
 
+const (
+	// refreshEvery is llamaswap's cadence, for llamaswap's reason: §6's
+	// heartbeat period is the shortest interval at which a changed advert can
+	// reach the coordinator anyway.
+	refreshEvery = 5 * time.Second
+
+	// probeGiveUp is how many consecutive failed lists drop `loaded` to false.
+	// Three at refreshEvery is 15 s — the same window §6 gives an advert — so a
+	// restart of the model server does not cost the fleet its residency scores,
+	// while a server that stays down stops attracting work.
+	probeGiveUp = 3
+)
+
 type adapter struct {
-	cfg    Config
-	http   *http.Client
+	cfg  Config
+	f    *fabric.Fabric
+	http *http.Client
+
+	mu sync.Mutex
+	// models is the last list the server answered with; it survives a failed
+	// probe so a restarting server keeps its names. fails counts consecutive
+	// failures, and `loaded` is true exactly while it is below probeGiveUp:
+	// the zero value is therefore "listed and alive", which is what Register
+	// has just established.
 	models []string
+	fails  int
 }
 
 // Register lists the server's models and advertises one `llm.generate` per
@@ -67,6 +103,8 @@ type adapter struct {
 // from the server itself. With no list there is nothing to advertise, and a
 // worker that comes up advertising nothing heartbeats healthily forever and is
 // never placed on (§6).
+//
+// ctx is the lifetime of the liveness ticker, as it is in llamaswap.Register.
 func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	if cfg.URL == "" {
 		return fmt.Errorf("fabric/openai: no base URL; -openai.base names the server")
@@ -77,17 +115,63 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	a := &adapter{cfg: cfg, http: &http.Client{Timeout: callTimeout}}
-	models, err := a.discover(ctx)
-	if err != nil {
+	a := &adapter{cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}}
+	if _, err := a.refresh(ctx); err != nil {
 		return err
 	}
-	if len(models) == 0 {
-		return fmt.Errorf("fabric/openai: %s/v1/models lists no model", cfg.URL)
-	}
-	a.models = models
+	models, _ := a.snapshot()
 	cfg.Log.Info("fabric/openai: serving", "server", cfg.Server, "url", cfg.URL, "models", models)
-	return fabric.ProvideAll(f, a.caps(), a.generate)
+	if err := fabric.ProvideAll(f, a.caps(), a.generate); err != nil {
+		return err
+	}
+	go a.poll(ctx)
+	return nil
+}
+
+// poll re-lists the server on a ticker and republishes only when the advert
+// would change — the model set moved, or `loaded` flipped. A Provide carries
+// the whole advert, so republishing every tick would make advert traffic a
+// function of how many adapters a node loads rather than of §6's heartbeat.
+func (a *adapter) poll(ctx context.Context) {
+	t := time.NewTicker(refreshEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			changed, err := a.refresh(ctx)
+			if err != nil {
+				a.cfg.Log.Warn("fabric/openai: listing models", "url", a.cfg.URL, "err", err)
+			}
+			if !changed {
+				continue
+			}
+			if err := fabric.ProvideAll(a.f, a.caps(), a.generate); err != nil {
+				a.cfg.Log.Error("fabric/openai: re-advertise", "err", err)
+			}
+		}
+	}
+}
+
+// refresh re-reads GET /v1/models and reports whether the advert has to be
+// republished. The bool is meaningful even when the error is not nil: the
+// probeGiveUp-th consecutive failure is itself a change, because that is the
+// tick on which `loaded` stops being claimed.
+func (a *adapter) refresh(ctx context.Context) (bool, error) {
+	models, err := a.discover(ctx)
+	if err == nil && len(models) == 0 {
+		err = fmt.Errorf("fabric/openai: %s/v1/models lists no model", a.cfg.URL)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err != nil {
+		a.fails++
+		return a.fails == probeGiveUp, err
+	}
+	changed := a.fails >= probeGiveUp || !slices.Equal(models, a.models)
+	a.models, a.fails = models, 0
+	return changed, nil
 }
 
 // discover is GET /v1/models. Only the ids are read: everything else the
@@ -126,21 +210,30 @@ func (a *adapter) discover(ctx context.Context) ([]string, error) {
 	return models, nil
 }
 
+// snapshot is the advertised state under one lock: the last known model list
+// and whether the server is still answering for it.
+func (a *adapter) snapshot() ([]string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.models), a.fails < probeGiveUp
+}
+
 // caps is the advert: one entry per model, told apart by attrs, which is what
 // §8's filter matches a submit's model= constraint against.
 func (a *adapter) caps() []fabric.Capability {
-	caps := make([]fabric.Capability, 0, len(a.models))
-	for _, m := range a.models {
+	models, live := a.snapshot()
+	caps := make([]fabric.Capability, 0, len(models))
+	for _, m := range models {
 		c := fabric.Capability{
 			Name: "llm.generate",
 			Attrs: map[string]string{
 				"server": a.cfg.Server,
 				"model":  m,
-				// The server holds its models; it does not evict them to serve
-				// another. Saying loaded=true is the honest reading, and it is
-				// what §8.1's score needs to prefer this node over one that
-				// would pay a swap.
-				"loaded": "true",
+				// The server holds every model it lists; it does not evict one
+				// to serve another. So residency is liveness here: true while
+				// the server is answering, false once it has missed
+				// probeGiveUp lists in a row.
+				"loaded": strconv.FormatBool(live),
 			},
 			// Generation has no side effect to undo and a lost lease may be
 			// re-run: the same prompt costs the same electricity twice and
@@ -166,10 +259,15 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	if len(in.GetMessages()) == 0 {
 		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Message: "llm.generate: no messages"}
 	}
+	models, _ := a.snapshot()
+	if len(models) == 0 {
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+			Message: "fabric/openai: " + a.cfg.URL + " lists no model"}
+	}
 	// The fallback is the first advertised model: an unplaced `Do` that names
 	// none has to run something, and every model on this server is equally
 	// loaded, so there is no cheaper one to prefer.
-	model, err := Model(ctx, in.GetModel(), a.models[0])
+	model, err := Model(ctx, in.GetModel(), models[0])
 	if err != nil {
 		return nil, err
 	}

@@ -264,3 +264,53 @@ func TestARequestThatContradictsThePlacedModelIsRefused(t *testing.T) {
 		t.Errorf("Model(unplaced, unnamed) = %q, %v; want the adapter's own choice", got, err)
 	}
 }
+
+// A model server that stops answering must stop claiming its models are
+// resident. `loaded` is +50 in §8.1's score and that term is designed to
+// dominate, so a claim left standing by a dead server does not merely age: it
+// aims every llm.generate on the fabric at a backend that is not there, for as
+// long as the worker itself keeps heartbeating, and each task placed on it
+// burns an attempt against WORKER_LOST. §21's phase-4 round-3 row settled this
+// for adapters/llamaswap; the sibling adapter has to obey it too or the fleet
+// routes to whichever of the two lies.
+func TestADeadServerStopsClaimingItsModelsAreLoaded(t *testing.T) {
+	s := newServer(t, "qwen3.6-35b-a3b")
+	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx", Log: quiet()}, http: s.Client()}
+	if _, err := a.refresh(t.Context()); err != nil {
+		t.Fatalf("first list: %v", err)
+	}
+	if got := a.caps()[0].Attrs["loaded"]; got != "true" {
+		t.Fatalf("loaded=%s against a live server", got)
+	}
+	s.Close()
+
+	// The first failures leave the last good advert standing, for llamaswap's
+	// reason: a restart of the model server must not cost the fleet its scores.
+	for i := 1; i < probeGiveUp; i++ {
+		changed, err := a.refresh(t.Context())
+		if err == nil {
+			t.Fatalf("probe %d succeeded against a closed server", i)
+		}
+		if changed {
+			t.Fatalf("probe %d moved the advert; a %s blip would re-publish for nothing", i, refreshEvery)
+		}
+		if got := a.caps()[0].Attrs["loaded"]; got != "true" {
+			t.Fatalf("probe %d already dropped loaded", i)
+		}
+	}
+	changed, err := a.refresh(t.Context())
+	if err == nil {
+		t.Fatal("listing a closed server succeeded")
+	}
+	if !changed {
+		t.Error("the giving-up probe reported no change, so the stale advert is never republished")
+	}
+	if got := a.caps()[0].Attrs["loaded"]; got != "false" {
+		t.Errorf("loaded=%s after %d failed lists; §8 goes on scoring this node +50 for a server that is gone",
+			got, probeGiveUp)
+	}
+	if len(a.caps()) != 1 {
+		t.Errorf("the model list was dropped along with the residency claim; the names are still what the "+
+			"server serves when it comes back, got %v", a.caps())
+	}
+}
