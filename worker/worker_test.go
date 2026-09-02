@@ -45,7 +45,8 @@ type harness struct {
 	closed   map[string]bool
 	lost     []string
 
-	done chan string
+	done      chan string
+	completes chan *fabricv0.Complete
 }
 
 func newHarness(t *testing.T, total map[string]int64) *harness {
@@ -54,7 +55,7 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 		t: t, b: inproc.New(),
 		gate: map[string]chan struct{}{}, entered: map[string]chan struct{}{},
 		ctxs: map[string]context.Context{}, stubborn: map[string]bool{}, closed: map[string]bool{},
-		done: make(chan string, 8),
+		done: make(chan string, 8), completes: make(chan *fabricv0.Complete, 8),
 	}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	// A CAS of its own: §11 says a result over 64 KiB travels as a reference,
@@ -76,11 +77,24 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 	}
 
 	// The coordinator half. START and COMPLETE land; RENEW answers with
-	// whatever the test has declared lost.
-	for _, subj := range []string{bus.SubjStart("home"), bus.SubjComplete("home")} {
-		if _, err := h.b.Subscribe(subj, "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
-			t.Fatalf("subscribe: %v", err)
+	// whatever the test has declared lost. The Complete is kept, not just
+	// acked: what a worker says when it finishes is the whole of what the
+	// coordinator gets to act on.
+	if _, err := h.b.Subscribe(bus.SubjStart("home"), "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if _, err := h.b.Subscribe(bus.SubjComplete("home"), "coordinator", func(m bus.Msg) {
+		var c fabricv0.Complete
+		if err := proto.Unmarshal(m.Data, &c); err != nil {
+			t.Errorf("complete: %v", err)
 		}
+		select {
+		case h.completes <- &c:
+		default:
+		}
+		m.Reply(nil)
+	}); err != nil {
+		t.Fatalf("subscribe: %v", err)
 	}
 	sub, err2 := h.b.Subscribe(bus.SubjRenew("home"), "coordinator", func(m bus.Msg) {
 		h.mu.Lock()
@@ -643,4 +657,79 @@ func TestABigResultFromALiveAttemptIsSpilled(t *testing.T) {
 	if len(names) != 1 {
 		t.Errorf("a live attempt's 64 KiB+ result produced %d objects, want 1", len(names))
 	}
+}
+
+// The other half of "a lost attempt does not spill": what it says instead. A
+// Complete carries an outcome oneof, and a worker that fills in neither branch
+// sends a message onComplete reads as a *success* with a NULL result — so a
+// task whose handler produced a real answer is committed as succeeded with a
+// zero-valued one, and Await hands the caller that. Silent data loss, on the
+// exact path the fence exists to make safe.
+//
+// The code has to be LEASE_LOST and not any failure: the coordinator branches
+// on it (the row is retried under a new epoch), while an unclassified failure
+// would burn an attempt for work nothing was wrong with.
+func TestALostLeaseCompletesWithACodeNotAnEmptySuccess(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 2000})
+	h.expect("gone", true)
+	h.assign("T", "gone", 1, 0)
+	h.waitEntered("gone")
+
+	h.setLost("T")
+	h.w.RenewAll(context.Background(), time.Now())
+	h.setLost()
+	h.release("gone")
+	h.waitDone()
+
+	var c *fabricv0.Complete
+	select {
+	case c = <-h.completes:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker never reported the attempt at all")
+	}
+	if c.GetResult() != nil || c.GetResultRef() != "" {
+		t.Fatalf("an attempt whose lease was gone reported a result (%d bytes / ref %q)",
+			len(c.GetResult()), c.GetResultRef())
+	}
+	e := c.GetError()
+	if e == nil {
+		t.Fatal("the Complete carries no outcome at all; the coordinator commits that as an empty success")
+	}
+	if e.GetCode() != "LEASE_LOST" {
+		t.Fatalf("outcome code %q, want LEASE_LOST: the coordinator retries a lost lease and burns an attempt on anything else", e.GetCode())
+	}
+}
+
+// Holds is the fence read from inside a handler, and it exists for the one
+// worker-originated write with no fenced statement behind it: the end-of-stream
+// frame a streaming capability publishes when it finishes (§12). A handler that
+// returned normally in the window between losing its lease and being cancelled
+// — or a stubborn one that never watches ctx — would otherwise tell the caller
+// a void attempt's transcript was whole, and io.EOF cannot be taken back.
+//
+// A context with no worker in it answers true: Do and a plain Broadcast are not
+// attempts at anything, and a fence that failed closed there would refuse every
+// local call.
+func TestHoldsAnswersForTheAttemptAndNotTheTask(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 2000})
+	if !Holds(context.Background()) {
+		t.Error("a context that is not an attempt has no fence to lose")
+	}
+	h.expect("fenced", true)
+	h.assign("T", "fenced", 1, 0)
+	h.waitEntered("fenced")
+
+	ctx := h.taskCtx("fenced")
+	if !Holds(ctx) {
+		t.Fatal("a running attempt does not hold its own lease")
+	}
+	h.setLost("T")
+	h.w.RenewAll(context.Background(), time.Now())
+	h.setLost()
+	if Holds(ctx) {
+		t.Error("the fence still reads true after RenewAck named the attempt lost; " +
+			"a streaming handler would publish an end-of-stream for a void attempt")
+	}
+	h.release("fenced")
+	h.waitDone()
 }

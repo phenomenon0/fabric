@@ -10,6 +10,7 @@ package sched
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -497,6 +498,15 @@ func (c *Coordinator) onComplete(data []byte) error {
 		return err
 	}
 	now := c.now()
+	// A Complete has to say what happened. Without this the success branch
+	// below treats "no outcome at all" as a zero-byte result and writes
+	// state='succeeded', result=NULL — a caller's Await gets an empty message
+	// for work whose answer was never reported, which is worse than a failure
+	// because nothing looks wrong (Invariant VIII: a remote failure is visible).
+	if m.Outcome == nil {
+		return fmt.Errorf("fabric/sched: complete for %s at epoch %d carries no outcome",
+			m.GetTaskId(), m.GetEpoch())
+	}
 	if werr := m.GetError(); werr != nil {
 		t, err := c.st.Get(m.GetTaskId())
 		if err != nil {

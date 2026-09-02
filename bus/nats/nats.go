@@ -241,6 +241,13 @@ func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout 
 
 func (b *Bus) Publish(ctx context.Context, subject string, data []byte) error {
 	if err := b.nc.Publish(subject, data); err != nil {
+		// A payload over the server's max_payload is not a slow link, and
+		// §4.2's Retryable is what a caller loops on: a BestEffort cast that
+		// retried a frame the wire can never carry would loop on one access
+		// unit forever instead of dropping it (§12).
+		if errors.Is(err, natsgo.ErrMaxPayload) {
+			return fmt.Errorf("%s: %w: %v", subject, bus.ErrTooLarge, err)
+		}
 		return err
 	}
 	// Flushed, so Publish returning means the server has the message. §4's
@@ -351,40 +358,93 @@ func full(err error) bool {
 // one. Discard: New keeps the refusal on the *producer* (Reliable/Block), which
 // is what separates it from BestEffort/DropOldest (§12).
 //
-// The bound is declared once and then only checked. Both ends call this — the
-// receiver has to, because a durable consumer on an undeclared subject would
-// create an unbounded stream beside it — and CreateOrUpdate would let whichever
-// end ran last silently rewrite the other's MaxMsgs, which makes Invariant V's
-// bound a property of goroutine ordering. A disagreement is ErrStreamBound.
+// The bound belongs to the producer. It is declared once and then only checked
+// against another *producer*: two of them on one flow have not agreed about
+// when either blocks, and CreateOrUpdate would let whichever ran last silently
+// rewrite the other's MaxMsgs, which makes Invariant V's bound a property of
+// goroutine ordering. The read end calls BindStream instead and adopts whatever
+// depth is there — a receiver's buffer is a local channel, and refusing a
+// caller that named a different StreamPolicy.Buffer killed the task on this
+// transport while the same program worked on bus/inproc (Invariant VII).
 func (b *Bus) LimitStream(ctx context.Context, subject string, maxMsgs int) error {
 	if maxMsgs <= 0 {
 		return nil
 	}
-	cfg := jetstream.StreamConfig{
-		Name: streamName(subject), Subjects: []string{subject},
-		Retention: jetstream.InterestPolicy, Discard: jetstream.DiscardNew,
-		MaxMsgs: int64(maxMsgs),
-	}
+	cfg := streamCfg(subject)
+	cfg.MaxMsgs = int64(maxMsgs)
 	s, err := b.js.CreateStream(ctx, cfg)
 	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
 		s, err = b.js.Stream(ctx, cfg.Name)
 		if err != nil {
 			return err
 		}
-		if got := s.CachedInfo().Config.MaxMsgs; got != cfg.MaxMsgs {
+		switch got := s.CachedInfo().Config.MaxMsgs; {
+		case got == cfg.MaxMsgs:
+		case got <= 0:
+			// A lane a receiver opened, with no bound claimed yet. Claiming it
+			// now is the producer arriving, not a second one disagreeing.
+			if s, err = b.js.UpdateStream(ctx, cfg); err != nil {
+				return err
+			}
+		default:
 			return fmt.Errorf("fabric/bus/nats: %s is bounded at %d, not %d: %w",
 				subject, got, cfg.MaxMsgs, bus.ErrStreamBound)
 		}
 	} else if err != nil {
 		return err
 	}
-	// Cached under the same key stream() uses, so a DurableSubscribe on this
-	// subject binds to the bounded stream instead of racing to create an
-	// unbounded one beside it.
+	b.cacheStream(subject, s)
+	return nil
+}
+
+// BindStream is bus.Limits' read half: the lane has to exist before a durable
+// consumer is bound to it, and creating it unbounded is the honest thing for an
+// end that is not the one Invariant V's bound is about. The window in which the
+// lane is unbounded has no publisher in it — a producer calls LimitStream
+// before its first frame — so nothing can outrun the bound by arriving early.
+func (b *Bus) BindStream(ctx context.Context, subject string) error {
+	cfg := streamCfg(subject)
+	cfg.MaxMsgs = -1
+	s, err := b.js.CreateStream(ctx, cfg)
+	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+		s, err = b.js.Stream(ctx, cfg.Name)
+	}
+	if err != nil {
+		return err
+	}
+	b.cacheStream(subject, s)
+	return nil
+}
+
+// StreamReaders is bus.Readers: the number of consumers bound to subject's
+// lane. Interest retention drops a frame published with none, so a producer
+// asks this before its first Send rather than emitting into the void.
+func (b *Bus) StreamReaders(ctx context.Context, subject string) (int, error) {
+	s, err := b.stream(ctx, subject)
+	if err != nil {
+		return 0, err
+	}
+	info, err := s.Info(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return info.State.Consumers, nil
+}
+
+func streamCfg(subject string) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name: streamName(subject), Subjects: []string{subject},
+		Retention: jetstream.InterestPolicy, Discard: jetstream.DiscardNew,
+	}
+}
+
+// cacheStream stores the handle under the same key stream() uses, so a
+// DurableSubscribe on this subject binds to the declared stream instead of
+// racing to create another one beside it.
+func (b *Bus) cacheStream(subject string, s jetstream.Stream) {
 	b.mu.Lock()
 	b.streams[subject] = s
 	b.mu.Unlock()
-	return nil
 }
 
 // RemoveStream deletes the durable lane for subject and forgets it, so a

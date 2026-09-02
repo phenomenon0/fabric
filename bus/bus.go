@@ -52,11 +52,20 @@ var ErrFull = errors.New("fabric/bus: durable lane is full")
 // the interface cannot keep (Invariant VII).
 type Limits interface {
 	// LimitStream bounds subject at maxMsgs undelivered messages. Publishing
-	// past the bound returns ErrFull rather than growing the queue. The bound
-	// belongs to the flow and not to the end that declared it: a second
-	// declaration at a different depth is ErrStreamBound, never a silent
-	// reconfiguration of somebody else's stream.
+	// past the bound returns ErrFull rather than growing the queue. It is the
+	// *producer's* declaration: the bound is how far ahead of its consumer the
+	// producer may run, so a second producer that names a different depth is
+	// ErrStreamBound, never a silent reconfiguration of somebody else's lane.
+	// A lane a receiver opened with BindStream carries no bound yet and takes
+	// this one.
 	LimitStream(ctx context.Context, subject string, maxMsgs int) error
+	// BindStream is the read end's half: it makes sure the durable lane exists
+	// — a durable consumer on a subject with no lane would create an unbounded
+	// one beside it — without claiming a depth. A receiver's own buffer is a
+	// local channel and needs no agreement with the server, so a caller that
+	// named a different StreamPolicy.Buffer must not be refused (§4.1) and must
+	// not silently rewrite the producer's bound either.
+	BindStream(ctx context.Context, subject string) error
 	// RemoveStream drops the durable lane for subject, with whatever it still
 	// holds. It is how a per-call stream (§12: one flow per streaming task)
 	// stops being a permanent object on the server once its call is over;
@@ -66,9 +75,32 @@ type Limits interface {
 
 // ErrStreamBound is a LimitStream that disagrees with the bound the durable
 // lane already has. Invariant V's bound is what decides when a producer blocks,
-// so two ends that name different depths have not agreed on the flow — and the
-// one that lost the race would otherwise be silently given the other's number.
+// so two producers that name different depths have not agreed on the flow — and
+// the one that lost the race would otherwise be silently given the other's
+// number.
 var ErrStreamBound = errors.New("fabric/bus: the durable lane already has a different bound")
+
+// ErrTooLarge is a message the transport will not carry at any speed: NATS
+// refuses a payload over the server's max_payload outright. It is separated
+// from every other publish failure because it is *permanent* — §4.2's Retryable
+// is what a caller loops on, and a cast that re-offered a frame the wire can
+// never take would loop forever on one access unit.
+var ErrTooLarge = errors.New("fabric/bus: message is larger than the transport can carry")
+
+// Readers answers how many receivers a stream subject currently has.
+//
+// It exists because §12's Reliable lane is interest-retained: a frame published
+// while nothing is subscribed is dropped, on both transports. The public
+// sequence §4 gives a caller is Submit then Stream[O](StreamOf(cap, id)), and
+// Submit returns before the worker is even assigned — so without this a
+// streaming handler races its own caller and the loser is the whole transcript.
+//
+// Optional, and separate from Limits, because it is a question about the read
+// end and bus/inproc can answer it (its subscriber list) while having no
+// durable lane to bound.
+type Readers interface {
+	StreamReaders(ctx context.Context, subject string) (int, error)
+}
 
 // Msg is one delivery. Reply is nil unless the message came from Request.
 //

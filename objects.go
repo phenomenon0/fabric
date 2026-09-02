@@ -2,15 +2,14 @@ package fabric
 
 import (
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
 
-	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 // DefaultObjectDir is where a Config with no Objects path puts its CAS. Every
@@ -93,29 +92,15 @@ func (f *Fabric) unspill(ctx context.Context, inline []byte, ref string) ([]byte
 	return b, nil
 }
 
-// objectError names an object fetch failure in §4.2's vocabulary. The three
-// cases are genuinely different and had all been reported as SCHEMA_MISMATCH,
-// which is the code §8's placement uses for a fingerprint disagreement: a
-// caller branching on it (which is what §4.2 exists for) would go regenerate
-// its protos over a bus hiccup.
+// objectError names an object fetch failure in §4.2's vocabulary: content that
+// is not what its address says is SCHEMA_MISMATCH and not retryable, an object
+// no store has is NOT_FOUND, and anything else is the transport.
 //
-//   - content that is not what its address says: SCHEMA_MISMATCH, and *not*
-//     retryable — re-fetching cannot change a hash.
-//   - an object no store has: NOT_FOUND, not retryable for the same reason.
-//   - anything else is the transport: TIMEOUT, retryable.
-func objectError(ref string, err error) *Error {
-	switch {
-	case errors.Is(err, object.ErrMismatch):
-		return &Error{Code: ErrSchemaMismatch.Code, Message: "fetching " + ref + ": " + err.Error(),
-			Hint: "the bytes under this address are not the bytes it names"}
-	case errors.Is(err, bus.ErrKeyNotFound), errors.Is(err, os.ErrNotExist):
-		return &Error{Code: ErrNotFound.Code, Message: "fetching " + ref + ": " + err.Error(),
-			Hint: "no node in this cell holds the object the reference names"}
-	default:
-		return &Error{Code: ErrTimeout.Code, Retryable: true,
-			Message: "fetching " + ref + ": " + err.Error(),
-			Hint:    "the object store did not answer; the attempt may be retried"}
-	}
+// The switch itself lives in worker, in wire form, because the worker classifies
+// the same failures on the same object store and two copies of one mapping is
+// two places for §4.2's vocabulary to drift.
+func objectError(ref string, err error) error {
+	return ErrorFromProto(worker.ObjectFetchError(ref, err))
 }
 
 // envelope wraps a Command's request so it can carry a payload_ref. §10 gives

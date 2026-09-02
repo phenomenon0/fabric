@@ -7,6 +7,7 @@ package fabric
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -107,6 +108,10 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	f.obj = obj
 
 	if cfg.Store != "" {
+		if err := f.refuseSecondCoordinator(ctx); err != nil {
+			f.cancel()
+			return nil, err
+		}
 		st, err := store.Open(cfg.Store)
 		if err != nil {
 			f.cancel()
@@ -140,6 +145,47 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// refuseSecondCoordinator keeps Open from starting an embedded coordinator on a
+// cell that already has one.
+//
+// Open builds sched.Config with no CoordEpoch, so its coordinator stamps
+// coord_epoch 0 on every Assign and Cancel. §13.1 allows that on the premise
+// that "Open is one process with one coordinator by construction" — which holds
+// while the bus is this process's private one and not at all when Config.Bus is
+// a nats bus dialing a cell fabricd already runs. There the zero fails open in
+// one direction (two coordinators placing tasks on one store-backed cell, and
+// Invariant XV fencing neither, because worker.onAssign refuses only a
+// coord_epoch *below* the high-water mark) and closed in the other (every
+// worker seeded from KV at fabricd's epoch refuses every Assign this
+// coordinator sends, and the tasks silently never run).
+//
+// Refusing is the cheap half. Claiming the lease is what cmd/fabricd does and
+// it cannot be done from here: package cell imports this one for §4.2's error
+// type, so this one cannot import cell.
+func (f *Fabric) refuseSecondCoordinator(ctx context.Context) error {
+	if _, private := f.bus.(*inproc.Bus); private {
+		return nil
+	}
+	kv, ok := f.bus.(bus.KV)
+	if !ok {
+		return nil
+	}
+	e, err := kv.Get(ctx, bus.KeyCoord(f.cfg.Cell))
+	if err != nil {
+		// A key nothing wrote, a key that was deleted, or a transport that
+		// cannot answer: none of them is a live coordinator, and refusing to
+		// open on a KV hiccup would be worse than the race it prevents.
+		return nil
+	}
+	var rec bus.CellRecord
+	if err := json.Unmarshal(e.Value, &rec); err != nil || !f.cfg.Now().Before(rec.Until) {
+		return nil // unreadable, or a lease whose holder is gone
+	}
+	return &Error{Code: ErrStaleCoordinator.Code,
+		Message: fmt.Sprintf("fabric: cell %s already has a coordinator (%s at epoch %d)", f.cfg.Cell, rec.Owner, rec.Epoch),
+		Hint:    "open this fabric without Config.Store to join that cell as a worker"}
 }
 
 // objectBus decides whether the CAS publishes what it stores (§11's transfer

@@ -3,11 +3,13 @@ package fabric
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,6 +263,14 @@ func TestKeepLatestDeliversOnlyTheNewestFrame(t *testing.T) {
 // whose result is a stream. The caller has to be able to name the stream from
 // what Submit gave it, because there is no second round trip in which to be
 // told the name — that is what StreamOf(cap, id) is for.
+//
+// The caller subscribes *after* Submit, with a real delay in between, because
+// that is the only order §4 gives it: Submit returns before the task is even
+// placed. A Reliable lane is interest-retained on both transports, so a frame
+// published before the read end exists is gone — and the handler has to wait
+// for its caller rather than race it. This test used to close a channel from
+// the caller's goroutine to hold the handler back, which meant the ordering the
+// API actually has was the one thing it did not exercise.
 func TestProvideStreamReachesTheCaller(t *testing.T) {
 	const segments = 5
 	for _, tp := range transports {
@@ -269,11 +279,6 @@ func TestProvideStreamReachesTheCaller(t *testing.T) {
 			defer cancel()
 			f := openStreamer(t, tp.open(t), true)
 
-			// The handler waits for the caller to subscribe. Without the gate
-			// this test would be racing the worker on the in-process bus, where
-			// a durable publish has nothing to retain it — and the race, not the
-			// API, would be what the test measured.
-			ready := make(chan struct{})
 			err := ProvideStream(f, Capability{
 				Name: "test.transcribe", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
 			}, func(ctx context.Context, in *fabricv0.Envelope, out Sender[*fabricv0.Envelope]) error {
@@ -284,7 +289,6 @@ func TestProvideStreamReachesTheCaller(t *testing.T) {
 				if worker.CallEpoch(ctx) == 0 {
 					return errors.New("the handler has no lease epoch to fence its frames with")
 				}
-				<-ready
 				for i := range segments {
 					if err := out.Send(ctx, frame(i)); err != nil {
 						return err
@@ -300,16 +304,23 @@ func TestProvideStreamReachesTheCaller(t *testing.T) {
 			if err != nil {
 				t.Fatalf("submit: %v", err)
 			}
-			// The same policy the producer uses: the bound belongs to the
-			// flow, so a caller that names a different Buffer is refused
-			// rather than silently rewriting the producer's.
+			// Long enough for the worker to have been assigned and entered the
+			// handler. Nothing here coordinates with it: the point is that a
+			// caller which is slow to subscribe still gets the whole
+			// transcript.
+			time.Sleep(200 * time.Millisecond)
+			// A buffer of the caller's own, deliberately different from the 64
+			// ProvideStream declares. §4.1 gives every caller a Buffer field
+			// and the read end's is a local channel — a receiver that had to
+			// agree with the producer about a number would fail here with
+			// ErrStreamBound on NATS and succeed on inproc, which is Invariant
+			// VII broken in the direction hardest to debug.
 			rx, err := Stream[*fabricv0.Envelope](ctx, f, StreamOf("test.transcribe", string(id)),
-				StreamPolicy{Reliability: Reliable, Backpressure: Block})
+				StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 8})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer rx.Close()
-			close(ready)
 
 			for i := range segments {
 				v, err := rx.Recv(ctx)
@@ -339,51 +350,68 @@ func TestProvideStreamReachesTheCaller(t *testing.T) {
 // message usually succeeds and produces a plausible-looking value, so without
 // the fingerprint check on every frame the type argument to Stream[T] would be
 // a hope: a receiver would hand its caller silent nonsense instead of an error.
+//
+// And the refusal has to reach the caller. A frame this receiver will not
+// decode was previously refused to the *transport* and nowhere else — NATS
+// naked it five times and dropped it, inproc logged it — so the caller read a
+// hole in a Reliable transcript with no error at all. The disagreement is
+// permanent (a publisher's type does not change on redelivery), so it ends the
+// stream rather than being retried.
 func TestAStreamRefusesFramesOfAnotherType(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	f := openStreamer(t, inproc.New(), false)
 	pol := StreamPolicy{Reliability: BestEffort, Backpressure: DropOldest, Buffer: 4}
+	for _, tc := range []struct {
+		name    string
+		publish func(t *testing.T, ctx context.Context, f *Fabric, stream string)
+	}{
+		{"another message type", func(t *testing.T, ctx context.Context, f *Fabric, stream string) {
+			wrong, err := Broadcast[*fabricv0.Assign](f, stream, pol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wrong.Send(ctx, &fabricv0.Assign{TaskId: "T"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		// A publisher that cannot say what it is sending is not speaking this
+		// protocol, and accepting it would leave the type argument to Stream[T]
+		// unchecked for exactly the peer most likely to be wrong about it.
+		{"no schema at all", func(t *testing.T, ctx context.Context, f *Fabric, stream string) {
+			nameless, err := proto.Marshal(&fabricv0.Envelope{
+				Kind: fabricv0.Kind_STREAM, Capability: stream, Payload: []byte("\x0a\x02no"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.bus.Publish(ctx, bus.SubjStream(f.cfg.Cell, stream), nameless); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			f := openStreamer(t, inproc.New(), false)
 
-	rx, err := Stream[*fabricv0.Envelope](ctx, f, "mixed", pol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rx.Close()
-	wrong, err := Broadcast[*fabricv0.Assign](f, "mixed", pol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := wrong.Send(ctx, &fabricv0.Assign{TaskId: "T"}); err != nil {
-		t.Fatal(err)
-	}
-	// And a frame that names no schema at all. A publisher that cannot say
-	// what it is sending is not speaking this protocol, and accepting it would
-	// leave the type argument to Stream[T] unchecked for exactly the peer most
-	// likely to be wrong about it.
-	nameless, err := proto.Marshal(&fabricv0.Envelope{
-		Kind: fabricv0.Kind_STREAM, Capability: "mixed", Payload: []byte("\x0a\x02no"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.bus.Publish(ctx, bus.SubjStream(f.cfg.Cell, "mixed"), nameless); err != nil {
-		t.Fatal(err)
-	}
+			rx, err := Stream[*fabricv0.Envelope](ctx, f, "mixed", pol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rx.Close()
+			tc.publish(t, ctx, f, "mixed")
 
-	right, err := Broadcast[*fabricv0.Envelope](f, "mixed", pol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := right.Send(ctx, frame(7)); err != nil {
-		t.Fatal(err)
-	}
-	v, err := rx.Recv(ctx)
-	if err != nil {
-		t.Fatalf("recv: %v", err)
-	}
-	if got := seq(t, v); got != 7 {
-		t.Fatalf("first frame is %d; the Assign was decoded as an Envelope instead of refused", got)
+			v, err := rx.Recv(ctx)
+			if err == nil {
+				t.Fatalf("the receiver decoded the frame as an Envelope (%v) instead of refusing it", v)
+			}
+			var fe *Error
+			if !errors.As(err, &fe) || fe.Code != ErrSchemaMismatch.Code {
+				t.Fatalf("Recv = %v, want %s: a frame this receiver will not decode is a hole in the "+
+					"transcript, and the caller has to be told about it", err, ErrSchemaMismatch.Code)
+			}
+			if fe.Retryable {
+				t.Error("a schema disagreement is permanent; a retryable code makes the caller re-open forever")
+			}
+		})
 	}
 }
 
@@ -449,6 +477,11 @@ func TestTwoNodesEachReadEveryFrame(t *testing.T) {
 // level down). Without the epoch on the frame the caller reads the two attempts
 // concatenated and cannot tell: a transcript that is silently part of one run
 // and part of another is worse than a failed one.
+//
+// The three cases are the three positions a consumer can be in when the fence
+// fires, and they need different answers: nothing read yet (drop the loser's
+// frames quietly), something already read (there is nothing to drop, so say so
+// out loud), and the loser still publishing after the winner (drop again).
 func TestARetriedAttemptSupersedesTheFramesItReplaced(t *testing.T) {
 	for _, tp := range transports {
 		t.Run(tp.name, func(t *testing.T) {
@@ -457,62 +490,187 @@ func TestARetriedAttemptSupersedesTheFramesItReplaced(t *testing.T) {
 			f := openStreamer(t, tp.open(t), false)
 			pol := StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 8}
 
-			rx, err := Stream[*fabricv0.Envelope](ctx, f, "transcript", pol)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rx.Close()
-
-			// Attempt 1 emits two segments and then loses its lease: it never
-			// closes the stream, because a failed attempt's frames are void.
-			lost, err := broadcast[*fabricv0.Envelope](f, "transcript", pol, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i := range 2 {
-				if err := lost.Send(ctx, frame(i)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := lost.discard(); err != nil {
-				t.Fatal(err)
-			}
-			// Attempt 2 runs the same task from the top.
-			won, err := broadcast[*fabricv0.Envelope](f, "transcript", pol, 2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := won.Send(ctx, frame(100)); err != nil {
-				t.Fatal(err)
-			}
-			if err := won.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			// Wait for the winner's end-of-stream to be processed: everything
-			// attempt 1 published is behind it on the same ordered lane, so
-			// this is the point at which the fence has had its chance to act.
-			r := rx.(*receiver[*fabricv0.Envelope])
-			select {
-			case <-r.done:
-			case <-ctx.Done():
-				t.Fatal("the winning attempt's close never arrived")
-			}
-			var got []int
-			for {
-				v, err := rx.Recv(ctx)
-				if errors.Is(err, io.EOF) {
-					break
-				}
+			// A consumer that had not read yet reads the winner's transcript
+			// and only that: the loser's frames were still in the buffer when
+			// the fence fired, so they can be thrown away silently.
+			t.Run("a consumer behind the fence", func(t *testing.T) {
+				rx, err := Stream[*fabricv0.Envelope](ctx, f, "behind", pol)
 				if err != nil {
 					t.Fatal(err)
 				}
-				got = append(got, seq(t, v))
-			}
-			if len(got) != 1 || got[0] != 100 {
-				t.Fatalf("the caller read %v; want only the winning attempt's [100] — "+
-					"a superseded attempt's frames reached the caller", got)
-			}
+				defer rx.Close()
+
+				// Attempt 1 emits two segments and then loses its lease: it
+				// never closes the stream, because a failed attempt's frames
+				// are void.
+				lost, err := broadcast[*fabricv0.Envelope](f, "behind", pol, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range 2 {
+					if err := lost.Send(ctx, frame(i)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := lost.discard(); err != nil {
+					t.Fatal(err)
+				}
+				// Attempt 2 runs the same task from the top.
+				won, err := broadcast[*fabricv0.Envelope](f, "behind", pol, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := won.Send(ctx, frame(100)); err != nil {
+					t.Fatal(err)
+				}
+				if err := won.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				// Wait for the winner's end-of-stream to be processed:
+				// everything attempt 1 published is behind it on the same
+				// ordered lane, so this is the point at which the fence has had
+				// its chance to act.
+				r := rx.(*receiver[*fabricv0.Envelope])
+				select {
+				case <-r.done:
+				case <-ctx.Done():
+					t.Fatal("the winning attempt's close never arrived")
+				}
+				var got []int
+				for {
+					v, err := rx.Recv(ctx)
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, seq(t, v))
+				}
+				if len(got) != 1 || got[0] != 100 {
+					t.Fatalf("the caller read %v; want only the winning attempt's [100] — "+
+						"a superseded attempt's frames reached the caller", got)
+				}
+			})
+
+			// The case the drain cannot cover, and the one a token stream is
+			// always in: the consumer keeps up, so by the time the fence fires
+			// the buffer is empty and there is nothing left to void. Dropping
+			// the loser's frames then leaves the caller holding a prefix of a
+			// dead attempt followed by a whole live one — the two attempts
+			// concatenated, which is the exact corruption the epoch is on the
+			// frame to prevent. So it is said out loud: the prefix is void and
+			// this stream is over.
+			t.Run("a consumer that kept up", func(t *testing.T) {
+				rx, err := Stream[*fabricv0.Envelope](ctx, f, "keepup", pol)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rx.Close()
+				lost, err := broadcast[*fabricv0.Envelope](f, "keepup", pol, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range 2 {
+					if err := lost.Send(ctx, frame(i)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := range 2 {
+					v, err := rx.Recv(ctx)
+					if err != nil {
+						t.Fatalf("segment %d: %v", i, err)
+					}
+					if got := seq(t, v); got != i {
+						t.Fatalf("segment %d is %d", i, got)
+					}
+				}
+				if err := lost.discard(); err != nil {
+					t.Fatal(err)
+				}
+
+				won, err := broadcast[*fabricv0.Envelope](f, "keepup", pol, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := won.Send(ctx, frame(100)); err != nil {
+					t.Fatal(err)
+				}
+				v, err := rx.Recv(ctx)
+				if err == nil {
+					t.Fatalf("the caller read frame %d straight after a superseded prefix; "+
+						"the two attempts were concatenated with nothing said", seq(t, v))
+				}
+				var fe *Error
+				if !errors.As(err, &fe) || fe.Code != ErrLeaseLost.Code {
+					t.Fatalf("Recv after the fence = %v, want %s", err, ErrLeaseLost.Code)
+				}
+				if !fe.Retryable {
+					t.Error("a superseded stream is retryable: the winning attempt is running and its transcript can be re-read")
+				}
+			})
+
+			// And the live half of the fence: the loser is still publishing
+			// after the winner's first frame has been read. Nothing is buffered
+			// to drain here — the frame arrives at a receiver already past it —
+			// so only the epoch comparison keeps it out of the transcript.
+			t.Run("a loser still publishing", func(t *testing.T) {
+				rx, err := Stream[*fabricv0.Envelope](ctx, f, "straggler", pol)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rx.Close()
+				won, err := broadcast[*fabricv0.Envelope](f, "straggler", pol, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := won.Send(ctx, frame(100)); err != nil {
+					t.Fatal(err)
+				}
+				v, err := rx.Recv(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := seq(t, v); got != 100 {
+					t.Fatalf("first frame is %d, want the winner's 100", got)
+				}
+				// The abandoned attempt has not noticed yet: it emits again
+				// and then finishes, which publishes an end-of-stream. That
+				// terminator is the dangerous one — a receiver that honoured
+				// it would hand the caller io.EOF for a transcript that is
+				// still being written, and io.EOF cannot be taken back. It
+				// carries the loser's epoch for exactly that reason.
+				lost, err := broadcast[*fabricv0.Envelope](f, "straggler", pol, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := lost.Send(ctx, frame(500)); err != nil {
+					t.Fatal(err)
+				}
+				if err := lost.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := won.Send(ctx, frame(101)); err != nil {
+					t.Fatal(err)
+				}
+				if err := won.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// The lane is ordered, so the straggler and its terminator are
+				// both ahead of the winner's next frame: if either were going
+				// to reach the caller it would reach it before 101 does.
+				v, err = rx.Recv(ctx)
+				if err != nil {
+					t.Fatalf("Recv = %v; the loser's end-of-stream closed a live transcript", err)
+				}
+				if got := seq(t, v); got != 101 {
+					t.Fatalf("second frame is %d, want the winner's 101 — a superseded attempt appended to a live transcript", got)
+				}
+				if _, err := rx.Recv(ctx); !errors.Is(err, io.EOF) {
+					t.Fatalf("after the winner closed, Recv = %v, want io.EOF", err)
+				}
+			})
 		})
 	}
 }
@@ -643,5 +801,264 @@ func TestRecvTellsACancelledCallerFromALateOne(t *testing.T) {
 	defer done()
 	if _, err := rx.Recv(dctx); !errors.As(err, &fe) || fe.Code != ErrTimeout.Code || !fe.Retryable {
 		t.Fatalf("a Recv that ran out of time = %v, want a retryable %s", err, ErrTimeout.Code)
+	}
+}
+
+// §12's BestEffort lane does not spill (the test above), so a frame bigger than
+// the transport's own maximum payload is simply refused — and what the refusal
+// says decides what a cast does with it. Every unclassified transport failure
+// used to become a retryable TIMEOUT, so halgw would re-offer one oversized
+// access unit forever instead of dropping it and sending the next: the one
+// stream whose frames are worthless a moment later, wedged on the worst of
+// them. §4.2's Retryable is what a caller loops on, so a permanent refusal has
+// to be permanent here.
+func TestAFrameTheWireCannotCarryIsRefusedPermanently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	f := openStreamer(t, b, false)
+
+	tx, err := Broadcast[*fabricv0.Envelope](f, "cast", StreamPolicy{
+		Reliability: BestEffort, Backpressure: KeepLatest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Over the server's 1 MiB default max_payload, and nothing in a BestEffort
+	// frame's path will turn it into a reference.
+	err = tx.Send(ctx, &fabricv0.Envelope{Id: "0", Payload: bytes.Repeat([]byte("f"), 2<<20)})
+	if err == nil {
+		t.Fatal("a frame over the transport's maximum payload was accepted")
+	}
+	var fe *Error
+	if !errors.As(err, &fe) {
+		t.Fatalf("Send = %v, want a coded *Error (Invariant VIII)", err)
+	}
+	if fe.Retryable {
+		t.Errorf("%s is retryable; re-sending cannot make a frame smaller, and a cast that "+
+			"loops on it stops delivering the frames that would have fit", fe.Code)
+	}
+}
+
+// A frame the receiver could not fetch or decode ends the stream. Naking it
+// instead loses the Reliable lane's two promises at once: r.seq only moves on
+// success, so by the time the transport re-offered this frame the frames behind
+// it would have been accepted and it would be discarded as a duplicate — a
+// frame lost *and* the rest delivered out of order, silently, on the lane whose
+// whole point is that neither happens.
+func TestAFrameThatCannotBeFetchedEndsTheStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f := openStreamer(t, inproc.New(), false)
+
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, "transcript",
+		StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	r := rx.(*receiver[*fabricv0.Envelope])
+
+	// A well-formed frame that names an object no CAS on this node holds: the
+	// shape a spilled frame has when its object never arrived.
+	missing := object.Address([]byte("never stored"))
+	env, err := proto.Marshal(&fabricv0.Envelope{
+		Kind: fabricv0.Kind_STREAM, Capability: "transcript", SchemaFp: r.fp, PayloadRef: missing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.deliver(bus.Msg{Data: env, Seq: 1}); err != nil {
+		t.Fatalf("deliver returned %v; naking a frame that will never resolve stalls the lane", err)
+	}
+	if _, err := rx.Recv(ctx); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("Recv = %v; a frame the receiver dropped was reported as a clean end of stream", err)
+	}
+}
+
+// limitedBus is the in-process bus with §12's durable-lane admin bolted on: it
+// answers bus.Limits so the fabric takes the same code path it takes on
+// JetStream, and records what it was asked to delete. The declarations
+// themselves are no-ops because inproc has no queue to bound — a DurablePublish
+// there is handed straight to the subscriber.
+type limitedBus struct {
+	*inproc.Bus
+	removed chan string
+}
+
+func (b *limitedBus) LimitStream(context.Context, string, int) error { return nil }
+func (b *limitedBus) BindStream(context.Context, string) error       { return nil }
+func (b *limitedBus) RemoveStream(_ context.Context, subject string) error {
+	select {
+	case b.removed <- subject:
+	default:
+	}
+	return nil
+}
+
+// A per-call stream is named after the task, so a fabric that never deletes one
+// accumulates a durable lane and a durable consumer for every streaming task it
+// has ever run — the server's disk decides when it stops accepting work, and
+// nothing in a functional test of the stream can see it. The teardown is what
+// keeps §12's Reliable row usable for more than one call.
+func TestAFinishedStreamIsDeletedFromTheTransport(t *testing.T) {
+	restore := streamTeardown
+	streamTeardown = 20 * time.Millisecond
+	t.Cleanup(func() { streamTeardown = restore })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 4)}
+	f := openStreamer(t, b, true)
+
+	if err := ProvideStream(f, Capability{
+		Name: "test.transcribe", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope, out Sender[*fabricv0.Envelope]) error {
+		return out.Send(ctx, frame(0))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := Submit(ctx, f, "test.transcribe", &fabricv0.Envelope{Id: "audio"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	name := StreamOf("test.transcribe", string(id))
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	if _, err := rx.Recv(ctx); err != nil {
+		t.Fatalf("segment: %v", err)
+	}
+
+	want := bus.SubjStream(f.cfg.Cell, name)
+	select {
+	case got := <-b.removed:
+		if got != want {
+			t.Fatalf("the fabric deleted %q; the finished call's stream is %q", got, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the finished call's stream was never deleted; a streaming fabric leaks one lane per task")
+	}
+}
+
+// Open with a Store starts a coordinator, and that coordinator stamps
+// coord_epoch 0 on every Assign because Open has no lease to take an epoch
+// from. §13.1 allows the zero on the premise that "Open is one process with one
+// coordinator by construction", which stops being true the moment Config.Bus is
+// a shared transport: two coordinators then place onto one cell and Invariant
+// XV fences neither, because a worker refuses only an epoch *below* its
+// high-water mark. Refusing to open is the honest half of the fix — claiming
+// the lease is what cmd/fabricd is for.
+func TestOpenRefusesToBeASecondCoordinator(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// Not *inproc.Bus: a private in-process bus has no other coordinator on it
+	// by construction, and that is the case Open is allowed to assume.
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 1)}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	now := time.Now()
+	rec, err := json.Marshal(bus.CellRecord{Owner: "fabricd", Epoch: 7, Until: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Create(ctx, bus.KeyCoord("home"), rec); err != nil {
+		t.Fatal(err)
+	}
+	open := func(t *testing.T) error {
+		dir := t.TempDir()
+		f, err := Open(ctx, Config{
+			Node: "omen", Bus: b, Store: filepath.Join(dir, "fabric.db"),
+			Objects: filepath.Join(dir, "objects"), Log: quiet,
+			Now: func() time.Time { return now },
+		})
+		if f != nil {
+			t.Cleanup(func() { f.Close() })
+		}
+		return err
+	}
+	err = open(t)
+	var fe *Error
+	if !errors.As(err, &fe) || fe.Code != ErrStaleCoordinator.Code {
+		t.Fatalf("Open onto a cell fabricd already leads = %v, want %s", err, ErrStaleCoordinator.Code)
+	}
+
+	// And the other half, so the refusal cannot be "Open never works on a
+	// shared bus": a lease whose holder is gone is not a coordinator.
+	dead, err := json.Marshal(bus.CellRecord{Owner: "fabricd", Epoch: 7, Until: now.Add(-time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := b.Get(ctx, bus.KeyCoord("home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Update(ctx, bus.KeyCoord("home"), dead, e.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(t); err != nil {
+		t.Fatalf("Open onto a cell whose coordinator's lease expired = %v, want success", err)
+	}
+}
+
+// A receiver that closed itself must not report io.EOF. End-of-stream is the
+// *producer* saying the transcript is whole — that is what stream_end was added
+// to the wire for — and a reader that gave up on its own deadline would
+// otherwise record a truncated transcript as a complete one, which is the
+// failure the Reliable lane exists to rule out.
+func TestClosingAReceiverIsNotEndOfStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f := openStreamer(t, inproc.New(), false)
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, "quiet",
+		StreamPolicy{Reliability: BestEffort, Backpressure: DropOldest, Buffer: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rx.Recv(ctx)
+	if errors.Is(err, io.EOF) {
+		t.Fatal("Recv after the reader's own Close = io.EOF; a caller cannot tell its own teardown " +
+			"from the producer finishing")
+	}
+	var fe *Error
+	if !errors.As(err, &fe) || fe.Code != ErrCancelled.Code {
+		t.Fatalf("Recv = %v, want %s", err, ErrCancelled.Code)
+	}
+}
+
+// A durable cursor's identity is (node, stream), and NATS allows no '.', '*',
+// '>' or '/' in a durable name. Punching those through a character filter is
+// not injective: node "a_b" + stream "c" and node "a" + stream "b_c" both
+// became "s_a_b_c", which is two nodes silently sharing one cursor and each
+// seeing half the frames — the exact fan-out failure
+// TestTwoNodesEachReadEveryFrame exists to prevent, reappearing only for names
+// no test happens to use.
+func TestTwoStreamsNeverShareADurableCursor(t *testing.T) {
+	seen := map[string][2]string{}
+	for _, p := range [][2]string{
+		{"a_b", "c"}, {"a", "b_c"}, {"a", "b.c"}, {"a.b", "c"}, {"", "a_b_c"},
+	} {
+		n := consumerName(p[0], p[1])
+		if strings.ContainsAny(n, ".*>/ ") {
+			t.Fatalf("consumer name %q for (%q, %q) is not a legal durable name", n, p[0], p[1])
+		}
+		if prev, dup := seen[n]; dup {
+			t.Fatalf("(%q, %q) and (%q, %q) share the cursor %q; one of the two nodes reads half the stream",
+				prev[0], prev[1], p[0], p[1], n)
+		}
+		seen[n] = p
 	}
 }

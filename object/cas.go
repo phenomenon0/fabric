@@ -231,6 +231,24 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	return &verifier{f: f, h: sha256.New(), want: addr}, nil
 }
 
+// maxBytes is the ceiling on GetBytes. An address proves what the bytes are,
+// not how many there are, and §4.1's ObjectRef.Size has nowhere to travel on an
+// Envelope's payload_ref (§10) — so until §9.4's principal auth lands, any
+// publisher can name a multi-gigabyte object in a 68-byte message and OOM every
+// worker that unspills it. Streaming callers use Get and are not bounded here:
+// a 4 GB input (§17 row 3) is meant to be read a chunk at a time.
+//
+// ponytail: one number for every lane, rather than the expected size carried
+// beside the reference. That is a field on Envelope, which is frozen (§10) —
+// a v1 change, not a v0 one.
+//
+// A var so a test can lower it; nothing writes to it outside one.
+var maxBytes int64 = 256 << 20
+
+// ErrTooLarge is a GetBytes over maxBytes. Not retryable: re-fetching cannot
+// make an object smaller.
+var ErrTooLarge = errors.New("fabric/object: object is larger than a message may carry")
+
 // GetBytes is Get read to the end, which is also where verification happens.
 func (s *Store) GetBytes(ctx context.Context, addr string) ([]byte, error) {
 	rc, err := s.Get(ctx, addr)
@@ -238,7 +256,16 @@ func (s *Store) GetBytes(ctx context.Context, addr string) ([]byte, error) {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	// One byte past the ceiling, so "exactly at the limit" is still a clean
+	// read that reaches EOF and therefore gets verified.
+	b, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("fabric/object: %s: %w (over %d bytes)", addr, ErrTooLarge, maxBytes)
+	}
+	return b, nil
 }
 
 // verifier is the "verify on read" half of §11. It hashes everything that

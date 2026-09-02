@@ -344,3 +344,108 @@ func TestABigInputCrossesNodesAsAReference(t *testing.T) {
 		t.Errorf("the coordinator accepted %d bytes for a 4 MiB task across two nodes", got)
 	}
 }
+
+// §8's locality term is why the CAS summary is on the advert at all, and the
+// summary is why two frozen fingerprints were rotated (§21). None of that had a
+// test that could fail: score_test builds an advert by hand, so the whole path
+// from "this node has the blob" through the heartbeat to "the task goes there"
+// was never exercised, and casBloom() returning nil would have cost nothing but
+// every large input crossing the network on every call.
+//
+// The two nodes are the point. A 4 GB input already on depths-mac is 4 GB not
+// moved; placed on omen it is 4 GB pulled out of the object store before the
+// handler starts. That is the difference §17 row 3 is about, and it is entirely
+// invisible to a correctness assertion.
+func TestATaskGoesToTheNodeThatAlreadyHoldsItsInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	// The blob is written into the second node's CAS before its fabric opens,
+	// with no bus attached: nothing publishes it, so the only node that holds
+	// it is the one whose directory it is in.
+	coordDir, holderDir := t.TempDir(), t.TempDir()
+	holderObjects := filepath.Join(holderDir, "objects")
+	seed, err := object.Open(holderObjects, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, size, err := seed.PutBytes(ctx, bytes.Repeat([]byte("local bytes "), 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Identical in every term §8 scores except the one under test: same
+	// resources, same capability, same cost, neither preferred by scope.
+	nodes := map[string]*Fabric{}
+	cfgs := []Config{
+		{Node: "omen", Bus: b, Store: filepath.Join(coordDir, "fabric.db"),
+			Objects: filepath.Join(coordDir, "objects"), Resources: Resources{"cpu_milli": 4000}, Log: quiet},
+		{Node: "depths-mac", Bus: b, Objects: holderObjects,
+			Resources: Resources{"cpu_milli": 4000}, Log: quiet},
+	}
+	for _, cfg := range cfgs {
+		f, err := Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		node := cfg.Node
+		if err := Provide(f, Capability{
+			Name: "test.transcribe", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+		}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+			return &fabricv0.Envelope{Id: node}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		nodes[node] = f
+	}
+	coord := nodes["omen"]
+
+	// Wait for the input placement actually reads: both workers known, and the
+	// holder's advert carrying a summary. Submitting before that is a test of
+	// which heartbeat landed first.
+	var ready bool
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		ws, err := coord.st.Workers()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var holder, all int
+		for _, w := range ws {
+			all++
+			if w.Node == "depths-mac" && len(w.Advert.GetCasBloom()) > 0 {
+				holder++
+			}
+		}
+		if all == 2 && holder == 1 {
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("the holder's CAS summary never reached the coordinator; §8 has no locality input at all")
+	}
+
+	id, err := Submit(ctx, coord, "test.transcribe", &fabricv0.Envelope{Id: "job"},
+		Inputs(ObjectRef{Hash: addr, Size: size}))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	out, err := Await[*fabricv0.Envelope](ctx, coord, id)
+	if err != nil {
+		t.Fatalf("await: %v", err)
+	}
+	if out.GetId() != "depths-mac" {
+		t.Fatalf("the task ran on %q; want depths-mac, the only node holding its input — "+
+			"the advert's CAS summary is not reaching §8's locality term", out.GetId())
+	}
+}

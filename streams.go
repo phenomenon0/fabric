@@ -3,12 +3,14 @@ package fabric
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/zeebo/blake3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
@@ -77,7 +79,16 @@ func streamErr(name string, err error) error {
 	if errors.Is(err, bus.ErrStreamBound) {
 		return &Error{Code: ErrSchemaMismatch.Code,
 			Message: "fabric: stream " + name + ": " + err.Error(),
-			Hint:    "both ends of a stream must name the same StreamPolicy.Buffer; the bound belongs to the flow"}
+			Hint:    "two producers on one flow named different StreamPolicy.Buffer values; the bound belongs to the flow"}
+	}
+	// A payload the wire cannot carry is permanent, and §4.2's Retryable is
+	// what a caller loops on: reported as a retryable timeout, a halgw cast
+	// would re-offer one oversized access unit forever instead of dropping it,
+	// which is what §12's BestEffort rows are for.
+	if errors.Is(err, bus.ErrTooLarge) {
+		return &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: stream " + name + ": " + err.Error(),
+			Hint:    "the frame is over the transport's maximum payload; a BestEffort frame is not spilled to the CAS (§12)"}
 	}
 	return &Error{Code: ErrTimeout.Code, Retryable: true,
 		Message: "fabric: stream " + name + ": " + err.Error()}
@@ -114,11 +125,10 @@ func broadcast[T proto.Message](f *Fabric, name string, pol StreamPolicy, epoch 
 // straight to the subscriber — so its bound is the receiver's buffer and there
 // is nothing to declare (bus.Limits).
 //
-// Both ends call it, because a receiver that bound a durable consumer to an
-// undeclared subject would get an unbounded stream instead. The bound itself is
-// declared once and then only compared: the transport answers ErrStreamBound
-// rather than letting whichever end opened last silently rewrite the other's
-// depth, which would make Invariant V's bound a property of goroutine ordering.
+// It is the *producer's* call. Invariant V's bound is how far ahead of its
+// consumer the producer may run, and only the producer can be blocked by it; a
+// second producer that names a different depth is ErrStreamBound. The read end
+// calls bind instead.
 func limit(ctx context.Context, b bus.Bus, subject string, pol StreamPolicy) error {
 	if pol.Reliability != Reliable {
 		return nil
@@ -128,6 +138,28 @@ func limit(ctx context.Context, b bus.Bus, subject string, pol StreamPolicy) err
 		return nil
 	}
 	return l.LimitStream(ctx, subject, pol.depth())
+}
+
+// bind is the read end's half: the durable lane has to exist before a consumer
+// is bound to it, but the receiver claims no depth.
+//
+// It used to call limit, which made a caller's StreamPolicy.Buffer a
+// declaration about somebody else's flow: ProvideStream hard-codes the default
+// 64, so a caller that opened the read end with Buffer: 8 — a field §4.1 gives
+// it — got ErrStreamBound, the handler's Broadcast failed and the task died
+// with zero frames delivered. On bus/inproc the same program worked, because
+// there is nothing to declare there. That is Invariant VII broken in the
+// direction that is hardest to debug: the receiver's buffer is a local channel
+// and needs no agreement with a server.
+func bind(ctx context.Context, b bus.Bus, subject string, pol StreamPolicy) error {
+	if pol.Reliability != Reliable {
+		return nil
+	}
+	l, ok := b.(bus.Limits)
+	if !ok {
+		return nil
+	}
+	return l.BindStream(ctx, subject)
 }
 
 type sender[T proto.Message] struct {
@@ -177,6 +209,14 @@ func (s *sender[T]) Send(ctx context.Context, v T) error {
 		// produced by the one stream whose frames are worthless a moment
 		// later. A frame the transport cannot carry is a frame to drop, and
 		// the transport says so with a coded error.
+		//
+		// ponytail: a spilled Reliable frame is a permanent CAS file too — the
+		// difference is that it is worth keeping until its task is finished,
+		// not that it is bounded. Nothing evicts it either (object/cas.go has
+		// no Delete), and removeStreamLater deletes the lane and not the
+		// objects its frames pointed at. The sweep is by task state and belongs
+		// with the §5.2 retention prune, which is where the BestEffort case
+		// above is already recorded.
 		payload, ref, err = s.f.spill(ctx, b)
 		if err != nil {
 			return err
@@ -260,7 +300,7 @@ func Stream[T proto.Message](ctx context.Context, f *Fabric, name string, pol St
 	// that is being pulled out of the CAS. It was context.Background(), which
 	// nothing could interrupt.
 	r.ctx, r.cancel = context.WithCancel(f.ctx)
-	if err := limit(ctx, f.bus, subject, pol); err != nil {
+	if err := bind(ctx, f.bus, subject, pol); err != nil {
 		r.cancel()
 		return nil, streamErr(name, err)
 	}
@@ -289,11 +329,15 @@ func Stream[T proto.Message](ctx context.Context, f *Fabric, name string, pol St
 // of every frame (bus/nats declares the lane with interest retention, not as a
 // work queue, so a named flow has any number of receivers — §4).
 //
-// ponytail: NATS allows no '.', '*', '>' or '/' in a durable name, and every
-// other character in a node or stream name here is already legal.
+// A hash of the pair rather than the two names punched through a character
+// filter: NATS allows no '.', '*', '>' or '/' in a durable name, and replacing
+// each with '_' is not injective — node "a_b" + stream "c" and node "a" +
+// stream "b_c" both became "s_a_b_c", which is two nodes silently sharing one
+// cursor and each seeing half the frames. That is the exact fan-out bug
+// TestTwoNodesEachReadEveryFrame exists to prevent.
 func consumerName(node, stream string) string {
-	r := strings.NewReplacer(".", "_", "*", "_", ">", "_", "/", "_", " ", "_")
-	return "s_" + r.Replace(node) + "_" + r.Replace(stream)
+	sum := blake3.Sum256([]byte(node + "\x00" + stream))
+	return "s_" + hex.EncodeToString(sum[:16])
 }
 
 type receiver[T proto.Message] struct {
@@ -308,6 +352,22 @@ type receiver[T proto.Message] struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	once   sync.Once
+
+	// handed records that at least one frame has been given to the caller. It
+	// is what makes an epoch bump unrecoverable: a drained buffer can be
+	// silently replaced, a frame the caller already read cannot.
+	handed atomic.Bool
+
+	// emu guards err, and is deliberately not dmu: deliver holds dmu while it
+	// blocks in push, and Close has to be able to end the stream from under it.
+	emu sync.Mutex
+	// err is the receiver's terminal failure, or nil when the producer simply
+	// finished. Recv has three outcomes — a value, its own ctx, io.EOF — so
+	// without this every frame the receiver refused (a schema mismatch, an
+	// unfetchable payload_ref) went to the transport and nowhere else: NATS
+	// naked it five times and dropped it, inproc discarded it, and the caller
+	// read a hole in a Reliable transcript with no error at all.
+	err error
 
 	// dmu serialises deliver: bus/inproc runs a handler on the publisher's own
 	// goroutine, so two producers deliver concurrently there, and epoch and seq
@@ -346,8 +406,16 @@ func (r *receiver[T]) deliver(m bus.Msg) error {
 	// refused for the same reason §10 refuses a codeless error: a publisher
 	// that cannot say what it is sending is not speaking this protocol.
 	if !bytes.Equal(env.GetSchemaFp(), r.fp) {
-		return &Error{Code: ErrSchemaMismatch.Code,
-			Message: "fabric: stream " + r.name + " carries " + env.GetTypeName()}
+		// Latched and acked, not naked: the publisher's type is not going to
+		// change on a redelivery, so naking makes a permanent disagreement into
+		// ~15 s of backoff and then a silent drop. The caller learns about it
+		// from the next Recv, which is what §10 makes the type argument on
+		// Stream[T] a check rather than a hope for.
+		r.fail(&Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: stream " + r.name + " carries " + env.GetTypeName(),
+			Hint:    "the publisher and this receiver disagree about what this stream carries"})
+		r.seq = m.Seq
+		return nil
 	}
 	switch e := env.GetStreamEpoch(); {
 	case e < r.epoch:
@@ -358,10 +426,23 @@ func (r *receiver[T]) deliver(m bus.Msg) error {
 		// to the attempt that lost its lease and is void.
 		r.drain()
 		r.epoch = e
+		// Draining the buffer cannot un-deliver a frame Recv already returned,
+		// so for a consumer that keeps up — which is what a token stream *is* —
+		// the fence has nothing left to act on and the caller would read the
+		// two attempts concatenated. That is the silent data corruption the
+		// epoch is on the frame to prevent, so it is said out loud instead: the
+		// prefix already read is void and the caller has to start again.
+		if r.handed.Load() {
+			r.fail(&Error{Code: ErrLeaseLost.Code, Retryable: true,
+				Message: "fabric: stream " + r.name + " restarted at a new attempt",
+				Hint:    "the frames already read belong to an attempt that lost its lease; discard them and re-open the stream"})
+			r.seq = m.Seq
+			return nil
+		}
 	}
 	if env.GetStreamEnd() {
 		r.seq = m.Seq
-		r.once.Do(func() { close(r.done) })
+		r.fail(nil) // nil: the producer finished, which is io.EOF and not a failure
 		return nil
 	}
 	// Fetched on the callback, deliberately: pulling a spilled frame is part
@@ -370,19 +451,51 @@ func (r *receiver[T]) deliver(m bus.Msg) error {
 	// forbids — and would let frames land out of order. It is r.ctx and not
 	// the background, so Close stops a fetch that is in progress.
 	b, err := r.f.unspill(r.ctx, env.GetPayload(), env.GetPayloadRef())
-	if err != nil {
-		return err
+	if err == nil {
+		var zt T
+		v := zt.ProtoReflect().New().Interface().(T)
+		if err = proto.Unmarshal(b, v); err == nil {
+			if err := r.push(v); err != nil {
+				// The receiver is closing. This is the one error worth naking:
+				// the frame was never taken, and on a Reliable lane the
+				// transport holding on to it is the promise being kept.
+				return err
+			}
+			r.seq = m.Seq
+			return nil
+		}
 	}
-	var zt T
-	v := zt.ProtoReflect().New().Interface().(T)
-	if err := proto.Unmarshal(b, v); err != nil {
-		return err
-	}
-	if err := r.push(v); err != nil {
-		return err
-	}
+	// A frame that could not be fetched or decoded ends the stream rather than
+	// being naked. Ordering cannot survive a per-frame retry: r.seq only moves
+	// on success, so by the time a redelivery of this frame arrived the frames
+	// behind it would have been accepted and it would be discarded as a
+	// duplicate — the Reliable lane losing a frame *and* delivering out of
+	// order, which is the pair of promises the seq machinery exists to keep.
+	r.fail(err)
 	r.seq = m.Seq
 	return nil
+}
+
+// fail is the receiver's terminal state: the first error wins, and a nil error
+// means the producer's own end-of-stream. Ending the stream is the same channel
+// close either way, because a receiver that has failed has nothing more to say.
+func (r *receiver[T]) fail(err error) {
+	r.emu.Lock()
+	if r.err == nil {
+		r.err = err
+	}
+	r.emu.Unlock()
+	r.once.Do(func() { close(r.done) })
+}
+
+// failure is what Recv reports once the buffer is drained and done is closed.
+func (r *receiver[T]) failure() error {
+	r.emu.Lock()
+	defer r.emu.Unlock()
+	if r.err != nil {
+		return r.err
+	}
+	return io.EOF
 }
 
 func (r *receiver[T]) drain() {
@@ -433,11 +546,13 @@ func (r *receiver[T]) Recv(ctx context.Context) (T, error) {
 	var zero T
 	select {
 	case v := <-r.ch:
+		r.handed.Store(true)
 		return v, nil
 	default:
 	}
 	select {
 	case v := <-r.ch:
+		r.handed.Store(true)
 		return v, nil
 	case <-ctx.Done():
 		// A caller that cancelled its own context is not a stream that timed
@@ -447,13 +562,34 @@ func (r *receiver[T]) Recv(ctx context.Context) (T, error) {
 		}
 		return zero, &Error{Code: ErrTimeout.Code, Retryable: true, Message: ctx.Err().Error()}
 	case <-r.done:
-		// Drained first above, so this is genuinely the end.
-		return zero, io.EOF
+		// The buffer is checked once more here, and not only above. A frame can
+		// land between the two selects, and then both cases are ready and the
+		// runtime picks either — so "drained first, so this is the end" is only
+		// true if this goroutine is never preempted at that line. It is a
+		// narrow window and a truncated transcript is the one failure the
+		// Reliable lane exists to rule out.
+		select {
+		case v := <-r.ch:
+			r.handed.Store(true)
+			return v, nil
+		default:
+		}
+		return zero, r.failure()
 	}
 }
 
+// Close tears down the read end. A caller that closed its own receiver gets
+// CANCELLED and not io.EOF: end-of-stream is the *producer* saying the
+// transcript is whole, which is the distinction stream_end was added to the
+// wire for, and a reader that gave up must not be able to mistake its own
+// teardown for a complete answer.
 func (r *receiver[T]) Close() error {
-	r.once.Do(func() { close(r.done) })
+	select {
+	case <-r.done: // the producer already ended it, or an earlier Close did
+	default:
+		r.fail(&Error{Code: ErrCancelled.Code,
+			Message: "fabric: stream " + r.name + " was closed by its reader"})
+	}
 	r.cancel()
 	if r.sub != nil {
 		return r.sub.Unsubscribe()
@@ -475,7 +611,60 @@ func (r *receiver[T]) Close() error {
 // because the retry publishes into it, and a task whose attempts all fail
 // leaves it behind. That sweep is by task state, not by timer, and belongs with
 // the §5.2 events retention prune the same way.
-const streamTeardown = 30 * time.Second
+//
+// A var rather than a const only so a test can drive it: the alternative is a
+// test that really sleeps 30 s, which is the class of test nobody runs. Nothing
+// outside a test writes to it, and it is not on Config because §4's Config is
+// not the place for a number no caller has an opinion about.
+var streamTeardown = 30 * time.Second
+
+// streamReaderWait is how long a streaming handler waits for its caller to open
+// the read end before giving up on it.
+//
+// It is bounded and not the lease: a caller that never subscribes must not pin
+// a worker slot for the whole attempt. Its failure is retryable because the
+// stream's name is a function of the task id and survives the retry, so the
+// second attempt meets a caller that has since subscribed.
+var streamReaderWait = 30 * time.Second
+
+// readerPoll is how often the wait above asks. On JetStream each ask is an API
+// round trip, so this is not the 2 ms of fullRetry.
+const readerPoll = 20 * time.Millisecond
+
+// waitForReader blocks until somebody has the read end of name open, or until
+// streamReaderWait passes. A transport that cannot be asked (bus.Readers) is
+// not waited on: the question has no answer there, and a fixed sleep would be a
+// guess rather than a fact.
+func (f *Fabric) waitForReader(ctx context.Context, name string) error {
+	rd, ok := f.bus.(bus.Readers)
+	if !ok {
+		return nil
+	}
+	subject := bus.SubjStream(f.cfg.Cell, name)
+	deadline := f.cfg.Now().Add(streamReaderWait)
+	for {
+		n, err := rd.StreamReaders(ctx, subject)
+		if err != nil {
+			return streamErr(name, err)
+		}
+		if n > 0 {
+			return nil
+		}
+		if !f.cfg.Now().Before(deadline) {
+			return &Error{Code: ErrTimeout.Code, Retryable: true,
+				Message: "fabric: nobody opened the read end of stream " + name,
+				Hint:    "the caller reads a streaming capability with Stream[O](StreamOf(cap, id)); a Reliable flow retains frames only for the consumers that exist when they are published"}
+		}
+		select {
+		case <-ctx.Done():
+			// The attempt's own context: cancelled or out of lease. Returned
+			// bare so worker.WireErr names it CANCELLED or TIMEOUT, which is
+			// what it is — not a stream failure.
+			return ctx.Err()
+		case <-time.After(readerPoll):
+		}
+	}
+}
 
 // removeStreamLater deletes a per-call stream once its grace has passed.
 func (f *Fabric) removeStreamLater(name string) {
@@ -541,11 +730,36 @@ func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx con
 		if err != nil {
 			return nil, err
 		}
+		// Wait for the caller before the first frame. §12's Reliable lane is
+		// interest-retained on both transports, so a frame published while
+		// nothing is subscribed is gone — and the sequence §4 gives a caller is
+		// Submit then Stream[O](StreamOf(cap, id)), with Submit returning
+		// before the worker is even assigned. Without this the handler races
+		// its own caller with no primitive for either to win with, and the
+		// loser is the whole transcript: the caller sees an empty stream and
+		// its own deadline, not an error.
+		if err := f.waitForReader(ctx, name); err != nil {
+			_ = out.discard()
+			return nil, err
+		}
 		if err := h(ctx, in, out); err != nil {
 			// No end-of-stream: this attempt's frames are void, and a
 			// terminator would tell the caller a failed transcript was whole.
 			_ = out.discard()
 			return nil, err
+		}
+		// The fence, before the write and not after it. worker.run checks
+		// w.holds only once the handler has returned, so a handler that
+		// finished normally in the window between losing its lease and being
+		// cancelled — or one that never watches ctx — would publish the
+		// terminator here. A receiver turns that into io.EOF, which is
+		// irreversible: the caller drains whatever this void attempt left and
+		// takes it for a whole transcript, while the winning attempt's frames
+		// are refused by a closed receiver. Same rule as §5.3's COMMIT, on the
+		// one worker-originated write with no fenced statement behind it.
+		if !worker.Holds(ctx) {
+			_ = out.discard()
+			return nil, ctx.Err()
 		}
 		if err := out.Close(); err != nil {
 			return nil, err

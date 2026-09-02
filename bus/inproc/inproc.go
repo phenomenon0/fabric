@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -213,8 +214,25 @@ func (b *Bus) DurablePublish(ctx context.Context, subject string, data []byte) e
 	return b.Publish(ctx, subject, data)
 }
 
+// A handler that refuses a frame is logged and the frame is gone. There is
+// nothing to redeliver it from here, which is the ceiling above; bus/nats naks
+// and then gives up after five attempts, and logs the same way. Said out loud
+// on both because a frame that vanishes with no line anywhere is the failure
+// that looks like a fabric bug for a day.
 func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) (bus.Sub, error) {
-	return b.Subscribe(subject, consumer, func(m bus.Msg) { _ = h(m) })
+	return b.Subscribe(subject, consumer, func(m bus.Msg) {
+		if err := h(m); err != nil {
+			slog.Default().Warn("fabric/bus/inproc: durable handler", "subject", subject, "err", err)
+		}
+	})
+}
+
+// StreamReaders is bus.Readers: here a stream's readers are just its
+// subscribers. A Publish with none is dropped on this transport for the same
+// reason an interest-retained JetStream lane drops one, so a producer that
+// waits for a reader has to be able to ask on both (Invariant VII).
+func (b *Bus) StreamReaders(ctx context.Context, subject string) (int, error) {
+	return len(b.listeners(subject)), nil
 }
 
 // Announce writes the liveness KV and notifies watchers synchronously.
