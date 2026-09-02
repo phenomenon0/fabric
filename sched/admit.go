@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/phenomenon0/fabric/internal/res"
@@ -12,6 +13,13 @@ import (
 // cycle runs every 5 s and each admitted task still has to survive placement,
 // so a bigger batch only makes one queue's admission hold the goroutine longer.
 const admitBatch = 64
+
+// retryAfterMs is what an ADMISSION_REJECTED tells the caller to wait: one
+// admission cycle. Unlike BUDGET_EXCEEDED, whose window reset is a time the
+// store can name, "max_running" and "quota exhausted" are released by another
+// task finishing, which nothing can predict — so the honest answer is "ask
+// again when admission next runs", and admission next runs on the tick.
+const retryAfterMs = uint32(CycleEvery / time.Millisecond)
 
 // admit is §5.1's pending → eligible edge: the queue's own gate, before any
 // worker is involved. A task that does not pass keeps its reason in error_json
@@ -84,7 +92,8 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 			// pending with an empty error_json and nothing to explain them.
 			if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 				Code: "ADMISSION_REJECTED", Retryable: true,
-				Message: "queue " + q.ID + " is at max_running",
+				RetryAfterMs: retryAfterMs,
+				Message:      "queue " + q.ID + " is at max_running",
 			}); err != nil {
 				return err
 			}
@@ -97,7 +106,9 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 			if !res.Fits(q.Quota, want) {
 				if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 					Code: "ADMISSION_REJECTED", Retryable: true,
-					Message: "queue " + q.ID + " quota exhausted",
+					RetryAfterMs: retryAfterMs,
+					Message: fmt.Sprintf("queue %s quota %v leaves no room for %v (%v already reserved)",
+						q.ID, q.Quota, t.Requires, used),
 				}); err != nil {
 					return err
 				}

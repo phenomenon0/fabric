@@ -1,0 +1,396 @@
+// Package llamaswap is BLUEPRINT §15's first adapter: `llm.generate` served by
+// the llama-swap proxy that is already this machine's VRAM arbiter.
+//
+// It is the adapter §8.2 is about. The fabric does not decide which model is in
+// VRAM and never runs nvidia-smi to find out: llama-swap owns the GPU, this
+// adapter reports what llama-swap says is resident (`loaded`) and what evicting
+// it would cost (`swap_cost_s`), and §8's score does the rest. If placement
+// picks a cold model the handler simply makes the request and llama-swap swaps
+// — the cost was in the advert, so the choice was informed (Invariant XI).
+package llamaswap
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/phenomenon0/fabric"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+// Config is §15.1's second line: where llama-swap listens and where its config
+// lives. Everything else is read out of that file.
+type Config struct {
+	URL        string // "http://127.0.0.1:8080"
+	ConfigPath string // "~/.config/llama-swap/config.yaml"
+	HTTP       *http.Client
+	Log        *slog.Logger
+}
+
+const (
+	// refreshEvery is how often `loaded` is re-read. llama-swap swaps on
+	// demand, so residency changes without anyone telling the fabric; 5 s is
+	// §6's heartbeat period, which is also the shortest interval at which a
+	// changed advert can reach the coordinator anyway.
+	refreshEvery = 5 * time.Second
+
+	// callTimeout bounds one generation. A cold model is a 40-60 s swap (§8.1)
+	// before a token is produced, and the timeout has to be longer than the
+	// worst swap or every cold placement fails instead of being slow.
+	callTimeout = 10 * time.Minute
+
+	// kvBytesPerToken is §8.2's "KV estimate", one number for every model.
+	// llama.cpp's real figure is 2·n_layer·n_kv_head·head_dim·bytes_per_element
+	// and none of those are in llama-swap's config — they are in the GGUF
+	// header. 24 KiB/token is the middle of this machine's models at the q4_0
+	// KV cache the config sets.
+	//
+	// ponytail: read the GGUF header the day a model is mis-reserved badly
+	// enough to starve a real co-tenant. The reservation only has to stop the
+	// fabric from double-booking VRAM llama-swap has already spent; llama-swap
+	// remains the arbiter either way.
+	kvBytesPerToken = 24 << 10
+)
+
+type adapter struct {
+	cfg    Config
+	f      *fabric.Fabric
+	http   *http.Client
+	log    *slog.Logger
+	models []Model
+	vram   map[string]int64 // model name -> its reservation
+
+	mu     sync.Mutex
+	loaded map[string]bool
+}
+
+// Register advertises one `llm.generate` per model in llama-swap's config and
+// serves them all with one handler (§15: an adapter is one Register that calls
+// Provide a few times).
+//
+// ctx is the lifetime of the residency refresh, which §15's signature has
+// nowhere to put: an adapter that goes on polling llama-swap after its fabric
+// is closed is a goroutine leak in every test that registers one.
+func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
+	if cfg.URL == "" {
+		cfg.URL = "http://127.0.0.1:8080"
+	}
+	if cfg.ConfigPath == "" {
+		cfg.ConfigPath = filepath.Join(os.Getenv("HOME"), ".config", "llama-swap", "config.yaml")
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: callTimeout}
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	models, err := LoadConfig(cfg.ConfigPath)
+	if err != nil {
+		return err
+	}
+	a := &adapter{
+		cfg: cfg, f: f, http: cfg.HTTP, log: cfg.Log,
+		vram: map[string]int64{}, loaded: map[string]bool{},
+	}
+	for _, m := range models {
+		size, err := reserve(m)
+		if err != nil {
+			// A model whose weights cannot be sized is a model llama-swap
+			// cannot start either (the path is the one it would exec with), and
+			// advertising it with no reservation would offer the fabric VRAM
+			// that does not exist. Skipped loudly, not silently.
+			a.log.Warn("fabric/llamaswap: not advertising a model that cannot be sized",
+				"model", m.Name, "path", m.Path, "err", err)
+			continue
+		}
+		a.models = append(a.models, m)
+		a.vram[m.Name] = size
+	}
+	if len(a.models) == 0 {
+		return fmt.Errorf("fabric/llamaswap: %s names no model this node can serve", cfg.ConfigPath)
+	}
+	// A residency probe that fails is a warning, not a refusal: llama-swap is a
+	// systemd user service that may still be starting, the models are real
+	// either way, and the ticker corrects the advert within 5 s of it coming
+	// up. Everything is advertised cold until then, which is the honest
+	// reading of "nothing is resident".
+	if _, err := a.refresh(ctx); err != nil {
+		a.log.Warn("fabric/llamaswap: residency unknown at register", "url", cfg.URL, "err", err)
+	}
+	if err := a.provide(); err != nil {
+		return err
+	}
+	go a.poll(ctx)
+	return nil
+}
+
+// reserve is §8.2's rule: the model's file size plus a KV estimate.
+func reserve(m Model) (int64, error) {
+	if m.VRAM > 0 {
+		return m.VRAM, nil
+	}
+	if m.Path == "" {
+		return 0, fmt.Errorf("no -m weights file in its command")
+	}
+	st, err := os.Stat(m.Path)
+	if err != nil {
+		return 0, err
+	}
+	return st.Size() + int64(m.Ctx)*kvBytesPerToken, nil
+}
+
+// provide republishes the whole advert: one capability per model, differing in
+// attrs. §8's filter picks between them and §8.1's score prefers the resident
+// one, which is the only routing decision this adapter makes.
+func (a *adapter) provide() error {
+	return fabric.ProvideAll(a.f, a.caps(), a.generate)
+}
+
+// caps is the advert itself, split out so a test can read what this adapter
+// would publish without a bus in the way.
+func (a *adapter) caps() []fabric.Capability {
+	a.mu.Lock()
+	loaded := make(map[string]bool, len(a.loaded))
+	for k, v := range a.loaded {
+		loaded[k] = v
+	}
+	a.mu.Unlock()
+
+	caps := make([]fabric.Capability, 0, len(a.models))
+	for _, m := range a.models {
+		caps = append(caps, fabric.Capability{
+			Name: "llm.generate",
+			Attrs: map[string]string{
+				"server":      "llama-swap",
+				"model":       m.Name,
+				"loaded":      strconv.FormatBool(loaded[m.Name]),
+				"ctx":         strconv.Itoa(m.Ctx),
+				"swap_cost_s": strconv.Itoa(m.SwapCost),
+			},
+			Requires: fabric.Resources{"vram_bytes": a.vram[m.Name]},
+			// Generation has no side effect to undo and a lost lease may be
+			// re-run: the same prompt costs the same electricity twice and
+			// nothing else (§5.3's idempotence is about side effects, not about
+			// sampling being deterministic).
+			Idempotent: true,
+			Risk:       fabric.RiskReadOnly,
+			SideEffect: fabric.SideEffectNone,
+			Timeout:    callTimeout,
+			// Local hardware advertises zero; electricity is not modelled
+			// (§8.5).
+		})
+	}
+	return caps
+}
+
+// poll is the residency ticker. It republishes only when the resident set
+// changed: a Provide is a heartbeat with a full advert on it, and doing that
+// every 5 s per adapter would make the advert traffic a function of how many
+// adapters a node loads rather than of §6's heartbeat.
+func (a *adapter) poll(ctx context.Context) {
+	t := time.NewTicker(refreshEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			changed, err := a.refresh(ctx)
+			if err != nil {
+				a.log.Warn("fabric/llamaswap: residency", "url", a.cfg.URL, "err", err)
+				continue
+			}
+			if !changed {
+				continue
+			}
+			if err := a.provide(); err != nil {
+				a.log.Error("fabric/llamaswap: re-advertise", "err", err)
+			}
+		}
+	}
+}
+
+// running is llama-swap's GET /running.
+type running struct {
+	Running []struct {
+		Model string `json:"model"`
+		State string `json:"state"`
+	} `json:"running"`
+}
+
+// refresh reads which models are resident and reports whether that changed.
+func (a *adapter) refresh(ctx context.Context) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.URL+"/running", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("GET /running: %s", resp.Status)
+	}
+	var r running
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return false, err
+	}
+	now := map[string]bool{}
+	for _, e := range r.Running {
+		// "ready" is the only state that has answered a request; a model that
+		// is still loading is not residency the score should credit, because a
+		// task placed on it waits for the same load a swap would have cost.
+		if e.State == "ready" {
+			now[e.Model] = true
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	changed := len(now) != len(a.loaded)
+	for k := range now {
+		if !a.loaded[k] {
+			changed = true
+		}
+	}
+	a.loaded = now
+	return changed, nil
+}
+
+// resident is the model llama-swap currently has in VRAM, or "" for none. The
+// config on this machine says models never run concurrently, so when there is
+// more than one the first is as good an answer as any.
+func (a *adapter) resident() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, m := range a.models {
+		if a.loaded[m.Name] {
+			return m.Name
+		}
+	}
+	return ""
+}
+
+type chatRequest struct {
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	MaxTokens   uint32        `json:"max_tokens,omitempty"`
+	Temperature float32       `json:"temperature,omitempty"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// Reasoning is llama.cpp's reasoning_content, which several of this
+	// machine's models fill instead of content: a thinking model that hits
+	// max_tokens mid-thought answers with an empty content and its whole
+	// output here. Reading it is the difference between "the model said
+	// nothing" and "the model was still thinking" — and a caller handed an
+	// empty string cannot tell those apart.
+	Reasoning string `json:"reasoning_content,omitempty"`
+}
+
+type chatResponse struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		Message chatMessage `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     uint32 `json:"prompt_tokens"`
+		CompletionTokens uint32 `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+// generate is the handler for every advertised model: one OpenAI-shaped POST
+// with the model name llama-swap knows it by.
+func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
+	if len(in.GetMessages()) == 0 {
+		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+			Message: "llm.generate: no messages"}
+	}
+	model := in.GetModel()
+	if model == "" {
+		// No model named: take the resident one. That is the 40-60 s answer
+		// (§8.1), and it is the adapter's to make because only it knows what
+		// llama-swap has in VRAM right now.
+		if model = a.resident(); model == "" {
+			model = a.models[0].Name
+		}
+	}
+	body := chatRequest{
+		Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature(),
+	}
+	for _, m := range in.GetMessages() {
+		body.Messages = append(body.Messages, chatMessage{Role: m.GetRole(), Content: m.GetContent()})
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		a.cfg.URL+"/v1/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.http.Do(req)
+	if err != nil {
+		// The transport failed, which for a local proxy is llama-swap being
+		// down or the swap being killed. Retryable: the next attempt may find
+		// it back (Invariant VIII — it is a coded error either way).
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+			Message: "llama-swap: " + err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := readLimited(resp)
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code,
+			Retryable: resp.StatusCode >= 500,
+			Message:   "llama-swap " + resp.Status + ": " + msg}
+	}
+	var out chatResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+			Message: "llama-swap reply: " + err.Error()}
+	}
+	if len(out.Choices) == 0 {
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+			Message: "llama-swap returned no choices"}
+	}
+	text := out.Choices[0].Message.Content
+	if text == "" {
+		text = out.Choices[0].Message.Reasoning
+	}
+	// §8.5: local hardware is free, and saying so is not the same as saying
+	// nothing. A reported zero corrects the queue's window from the estimate;
+	// silence would leave the estimate standing.
+	fabric.ReportCost(ctx, 0)
+	answered := out.Model
+	if answered == "" {
+		answered = model
+	}
+	return &fabricv0.GenerateReply{
+		Text:  text,
+		Model: answered,
+		Usage: &fabricv0.Usage{
+			PromptTokens:     out.Usage.PromptTokens,
+			CompletionTokens: out.Usage.CompletionTokens,
+		},
+	}, nil
+}
+
+// readLimited is the first 512 bytes of an error body, so a proxy that answers
+// HTML does not put a page in the task's error_json.
+func readLimited(resp *http.Response) (string, error) {
+	var buf [512]byte
+	n, err := resp.Body.Read(buf[:])
+	return string(bytes.TrimSpace(buf[:n])), err
+}

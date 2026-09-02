@@ -314,10 +314,34 @@ func (f *Fabric) dropLease() {
 // O are advertised so the coordinator can refuse a peer that disagrees about
 // the shape of the message (§10) rather than delivering it and being wrong.
 func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.Context, in I) (O, error)) error {
+	return ProvideAll(f, []Capability{cap}, h)
+}
+
+// ProvideAll registers one handler behind several adverts of the same
+// capability name — §6's list of capabilities, which §15.1's depths-mac advert
+// uses to offer two `llm.generate` models from one node, and which
+// adapters/llamaswap uses for one entry per model in llama-swap's config.
+//
+// Every Capability must carry the same Name: they are instances of one
+// contract, told apart by attrs (§8's filter), and the handler reads which
+// instance it was called for out of the request. Calling it again with the
+// same name replaces the whole set, which is how the residency ticker
+// republishes `loaded` without the advert growing an entry per swap.
+func ProvideAll[I, O proto.Message](f *Fabric, caps []Capability, h func(ctx context.Context, in I) (O, error)) error {
+	if len(caps) == 0 {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: ProvideAll with no capabilities"}
+	}
 	var zi I
 	var zo O
-	pc := capProto(cap, zi, zo)
-	if err := f.w.Register(pc, func(ctx context.Context, req []byte) ([]byte, error) {
+	pcs := make([]*fabricv0.Capability, 0, len(caps))
+	for _, c := range caps {
+		if c.Name != caps[0].Name {
+			return &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: ProvideAll mixes capability names " + caps[0].Name + " and " + c.Name}
+		}
+		pcs = append(pcs, capProto(c, zi, zo))
+	}
+	if err := f.w.RegisterAll(caps[0].Name, pcs, func(ctx context.Context, req []byte) ([]byte, error) {
 		in := zi.ProtoReflect().New().Interface().(I)
 		if err := proto.Unmarshal(req, in); err != nil {
 			return nil, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
@@ -330,8 +354,18 @@ func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.C
 	}); err != nil {
 		return err
 	}
-	return f.advertise(cap)
+	return f.advertise(caps[0])
 }
+
+// ReportCost is §8.5's actual, from inside a handler: the micro-USD this call
+// really cost, which the worker puts on Complete.cost_micro and the coordinator
+// uses to correct the queue's window from the estimate it charged at admission.
+//
+// Reporting 0 is a statement ("this was free"), not silence. A local adapter
+// that reports it keeps a queue's budget window honest; one that reports
+// nothing leaves the estimate standing, which is why the field has explicit
+// presence.
+func ReportCost(ctx context.Context, micro int64) { worker.ReportCost(ctx, micro) }
 
 // capProto is the advert form of a Capability. Provide and ProvideStream both
 // build it, and a second copy would be a second place for the fingerprints to
@@ -503,6 +537,15 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	for _, r := range spec.Inputs {
 		inputs = append(inputs, r.Hash)
 	}
+	// §14's gate, read off the advert the capability published. A task that
+	// needs a human is written blocked, not pending: admission must not be able
+	// to place it while the question is outstanding, and the row surviving a
+	// reboot in that state is the whole reason approval is a task state rather
+	// than a broker object.
+	block := ""
+	if needsApproval(Risk(adv.GetRisk()), SideEffect(adv.GetSideEffect())) {
+		block = BlockApprovalRequired
+	}
 	// Counted before the row is written, so §17 row 3's byte counter measures
 	// what the coordinator actually accepted rather than what the bus carried:
 	// on a single-process fabric Submit is the coordinator's whole input.
@@ -512,7 +555,7 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 		Requires: requires, RequestFP: adv.GetRequestFp(), Request: payload, RequestRef: ref,
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),
-		Deadline: spec.Deadline, NotBefore: spec.NotBefore,
+		Deadline: spec.Deadline, NotBefore: spec.NotBefore, BlockReason: block,
 	})
 	if err != nil {
 		return "", err
@@ -782,6 +825,50 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 	return nil
 }
 
+// BlockApprovalRequired is the block_reason of a task §14's gate stopped at
+// Submit. It is a constant because it is what a caller in Await is handed as
+// text and what an operator's tooling branches on.
+const BlockApprovalRequired = "APPROVAL_REQUIRED"
+
+// riskRank orders §14's first axis. The two-axis model is control-deck's, and
+// the order is the one its gate uses: read_only is the only rung that is never
+// gated, dangerous is always.
+var riskRank = map[Risk]int{
+	RiskReadOnly: 0, RiskLowWrite: 1, RiskMediumWrite: 2,
+	RiskHighWrite: 3, RiskSensitive: 4, RiskDangerous: 5,
+}
+
+// needsApproval is §14's gate: Risk at or above high_write, or a side effect
+// that cannot be undone or that touches security, needs a human before the task
+// is admitted.
+//
+// Fail-closed on a value this vocabulary does not know (§14, the deck's
+// gate.ts): a newer peer advertising a risk level this build has never heard of
+// is treated as the worst case, because the alternative is that a rung added
+// precisely to be dangerous is the one that slips through.
+//
+// ponytail: a capability that declares *nothing* passes. The absence of a
+// declaration is not an unknown value — no adapter in this repo classifies
+// itself yet, and treating the empty string as dangerous would put every task
+// in the fabric behind a human. Flip it the day the adapter table (§15) is
+// complete enough that a missing classification is a bug rather than the norm.
+func needsApproval(risk Risk, se SideEffect) bool {
+	switch se {
+	case SideEffectDestructive, SideEffectSecuritySensitive:
+		return true
+	}
+	if risk == "" {
+		return false
+	}
+	rank, known := riskRank[risk]
+	return !known || rank >= riskRank[RiskHighWrite]
+}
+
+// Approve is §14's answer: the human said yes. It is Resume under the name §14
+// uses, because "approve" and "resume" are the same edge out of `blocked` and a
+// second implementation would be a second place for the dedupe key to drift.
+func Approve(ctx context.Context, f *Fabric, id TaskID) error { return Resume(ctx, f, id) }
+
 // Resume is §5.1's blocked --approve/resume--> eligible edge: the human answer
 // to a task the reaper parked because its capability is not idempotent and its
 // lease expired (Invariant XII). It is the half of §14's approval flow that
@@ -792,12 +879,12 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 // NOT_FOUND when the task is not blocked, which is also how two approvals of
 // the same task resolve: the first moves it, the second is told it did not.
 //
-// ponytail: §14's other half is deferred. There is no RequireApproval for a
-// handler to call, no RiskLevel × SideEffectKind gate and no approve endpoint;
-// the only thing that blocks a task in this stage is Invariant XII's
-// interrupted non-idempotent attempt. Add the gate when a capability catalogue
-// exists to classify — until then the two-axis model would be a table of
-// constants nothing reads.
+// ponytail: there is still no RequireApproval for a handler to call mid-run.
+// §14's gate is evaluated at Submit, off the advert's declared Risk and
+// SideEffect (needsApproval), which covers the capabilities that are dangerous
+// by nature; a handler that discovers halfway through that *this* call needs a
+// human has no way to say so. Add it when a capability's risk depends on its
+// arguments (hermes-agent's DANGEROUS_PATTERNS for tool.bash is the case).
 func Resume(ctx context.Context, f *Fabric, id TaskID) error {
 	if f.st == nil {
 		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}

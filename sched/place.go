@@ -318,13 +318,35 @@ func price(c *fabricv0.Capability) float64 {
 // model=qwen3.6 and a placer that ignores attrs would disagree about which
 // capability the task is for, and the task would be placed on a node that
 // cannot serve it.
+//
+// A worker may advertise the same name several times — §15.1's mac offers two
+// `llm.generate` models, and adapters/llamaswap offers one per model in
+// llama-swap's config — so "the capability" is a choice, and a resident one is
+// taken over a cold one. That is §8.1's rule applied where the entry is picked
+// rather than after: score() reads `loaded` off whatever CapOf returned, so
+// taking the first match made residency a function of the order the adapter
+// happened to build its advert in, and a node with a resident model could score
+// as cold and lose the placement to a node that has to swap for 40-60 s.
+//
+// ponytail: `loaded` is the only tiebreak. It is worth 50 points and every
+// other term in score() is worth 30 or less, so no second attribute can change
+// the answer; scoring every matching entry needs the reservation and locality
+// terms per entry, which is a rewrite of assign() for a case that does not
+// exist yet.
 func CapOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.Capability {
+	var found *fabricv0.Capability
 	for _, c := range ad.GetCaps() {
-		if c.GetName() == name && AttrsMatch(c.GetAttrs(), want) {
+		if c.GetName() != name || !AttrsMatch(c.GetAttrs(), want) {
+			continue
+		}
+		if c.GetAttrs()["loaded"] == "true" {
 			return c
 		}
+		if found == nil {
+			found = c
+		}
 	}
-	return nil
+	return found
 }
 
 // AttrsMatch is "exact or >=" (§8): a string constraint must match exactly, a

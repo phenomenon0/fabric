@@ -89,6 +89,37 @@ func WithCallEpoch(ctx context.Context, epoch uint64) context.Context {
 	return context.WithValue(ctx, callEpochKey{}, epoch)
 }
 
+// costKey carries §8.5's actual: the micro-USD a handler says the call really
+// cost, reported back on Complete.cost_micro so the queue's window counter can
+// be corrected from the actual instead of standing at the estimate forever.
+//
+// It travels in the context for the same reason CallID does — widening Handler
+// would make every free local adapter take an argument it ignores — and it is a
+// pointer to a sink rather than a value because the handler writes it, not the
+// caller.
+type costKey struct{}
+
+type costSink struct {
+	set   atomic.Bool
+	micro atomic.Int64
+}
+
+// ReportCost records what this call cost in micro-USD. Reporting zero is not
+// the same as reporting nothing: §8.5 gives cost_micro explicit presence
+// precisely so a free capability can say "free" and have the estimate
+// corrected, while an adapter that knows nothing leaves the estimate standing.
+//
+// A no-op outside a task attempt. A Command has no task row, so there is no
+// queue window to correct.
+func ReportCost(ctx context.Context, micro int64) {
+	s, _ := ctx.Value(costKey{}).(*costSink)
+	if s == nil {
+		return
+	}
+	s.micro.Store(micro)
+	s.set.Store(true)
+}
+
 // workerKey carries the worker running an attempt, so a handler can read the
 // fence it is running behind.
 type workerKey struct{}
@@ -229,24 +260,49 @@ func (w *Worker) Ledger() *Ledger { return w.ledger }
 // so the only thing that can answer one is a subscriber on
 // fabric.<cell>.cmd.<name>.
 func (w *Worker) Register(c *fabricv0.Capability, h Handler) error {
-	w.mu.Lock()
-	replaced := false
-	for i, existing := range w.caps {
-		if existing.GetName() == c.GetName() {
-			w.caps[i], replaced = c, true
-			break
+	return w.RegisterAll(c.GetName(), []*fabricv0.Capability{c}, h)
+}
+
+// RegisterAll advertises several instances of one capability name behind a
+// single handler, replacing every instance of that name this worker had.
+//
+// §6's advert is a list, not a map: the depths-mac example in §15.1 carries two
+// `llm.generate` entries with different attrs, and §8's filter picks between
+// them by attrs. One entry per name made that unrepresentable — the second
+// Register of `llm.generate` silently erased the first, so a node with six
+// models advertised one and placement could never see residency (§8.1) as a
+// choice.
+//
+// The handler is still per name. Which instance a call is for travels in the
+// request (the `model` field), not in the dispatch: every model behind
+// llama-swap is the same HTTP call with a different string, and a handler per
+// entry would be six closures over one function.
+//
+// Replacing the whole set rather than merging is what the 5 s residency ticker
+// needs. `loaded` is an attribute that flips, so a merge keyed on (name, attrs)
+// would append a second entry for the same model on every swap and the advert
+// would grow without bound.
+func (w *Worker) RegisterAll(name string, cs []*fabricv0.Capability, h Handler) error {
+	for _, c := range cs {
+		if c.GetName() != name {
+			return fmt.Errorf("fabric/worker: capability %q registered under name %q", c.GetName(), name)
 		}
 	}
-	if !replaced {
-		w.caps = append(w.caps, c)
+	w.mu.Lock()
+	kept := w.caps[:0:0]
+	for _, existing := range w.caps {
+		if existing.GetName() != name {
+			kept = append(kept, existing)
+		}
 	}
-	w.hs[c.GetName()] = h
-	bind := w.serving && w.cmds[c.GetName()] == nil
+	w.caps = append(kept, cs...)
+	w.hs[name] = h
+	bind := w.serving && w.cmds[name] == nil
 	w.mu.Unlock()
 	if !bind {
 		return nil
 	}
-	return w.bindCmd(c.GetName())
+	return w.bindCmd(name)
 }
 
 // bindCmd subscribes the Command lane with queue group <name>, so one Do
@@ -818,8 +874,9 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 // start registers the attempt before replying, so a renew that runs between
 // the ACK and the first line of the handler still finds the task.
 func (w *Worker) start(a *fabricv0.Assign, h Handler) {
-	ctx, cancel := context.WithCancel(context.WithValue(
-		WithCallEpoch(WithCallID(w.ctx, a.GetTaskId()), a.GetEpoch()), workerKey{}, w))
+	cost := &costSink{}
+	ctx, cancel := context.WithCancel(context.WithValue(context.WithValue(
+		WithCallEpoch(WithCallID(w.ctx, a.GetTaskId()), a.GetEpoch()), workerKey{}, w), costKey{}, cost))
 	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
 	if lu := a.GetLeaseUntil(); lu.IsValid() {
 		at.expires = lu.AsTime()
@@ -894,6 +951,13 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 			Message: "fabric/worker: " + w.cfg.ID + " finished task " + id + " after its lease at that epoch was gone",
 		}}
 	default:
+		// §8.5's actual, if the handler reported one. Only on the success
+		// branch: a failed attempt corrects nothing, because the estimate it
+		// was charged is still holding a place for the retry.
+		if s, _ := ctx.Value(costKey{}).(*costSink); s != nil && s.set.Load() {
+			micro := s.micro.Load()
+			c.CostMicro = &micro
+		}
 		// Spilled on the worker's context: the result exists, and dropping it
 		// because the lease was cancelled mid-write would report a failure for
 		// work that succeeded.

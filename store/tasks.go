@@ -67,6 +67,13 @@ type Submission struct {
 	MaxAttempts    int64
 	NotBefore      time.Time
 	Deadline       time.Time
+	// BlockReason non-empty submits the task straight into `blocked` instead
+	// of `pending`: §14's approval gate, which is a decision about the task
+	// before anything runs. It is a column and not a separate statement
+	// because the alternative — insert pending, then move it — is a window in
+	// which the admission cycle can admit and place a task a human has not
+	// approved yet.
+	BlockReason string
 }
 
 const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request,
@@ -197,16 +204,21 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 		return "", false, err
 	}
 
+	state := "pending"
+	if sub.BlockReason != "" {
+		state = "blocked"
+	}
 	row := tx.QueryRow(`INSERT INTO tasks
 		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request, request_ref,
-		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, attempt, max_attempts,
-		   not_before, deadline, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,?,?,?,?,?)
+		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, block_reason, attempt,
+		   max_attempts, not_before, deadline, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)
 		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING task_id`,
 		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, sub.RequestFP, sub.Request,
 		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
-		sub.EstCostMicro, maxAttempts, msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now))
+		sub.EstCostMicro, state, strOrNil(sub.BlockReason), maxAttempts,
+		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now))
 	err = row.Scan(&id)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -221,6 +233,15 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 	default:
 		if err = appendEvent(tx, id, now, 0, "SUBMITTED", "", ""); err != nil {
 			return "", false, err
+		}
+		if sub.BlockReason != "" {
+			// §14's key, on attempt rather than epoch: the approval is asked
+			// for once per attempt of this task, and a task blocked before it
+			// ever ran has no epoch to name.
+			if err = appendEvent(tx, id, now, 0, "BLOCKED",
+				`{"reason":"`+sub.BlockReason+`"}`, "approval-req:"+id+":0"); err != nil {
+				return "", false, err
+			}
 		}
 	}
 	if err = tx.Commit(); err != nil {
@@ -683,16 +704,26 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 // process can ever take one out again, so "a human can still resume it" was a
 // comment rather than a code path.
 //
-// It goes straight to eligible, as §5.1 draws it, not back through pending:
-// the queue admitted this task and charged its estimate already, and a human
-// saying "yes, run it" is a decision about this task, not a request to
-// re-argue the queue's admission for it.
+// A task that has already been leased goes straight to eligible, as §5.1 draws
+// it, not back through pending: the queue admitted it and charged its estimate
+// already, and a human saying "yes, run it" is a decision about this task, not
+// a request to re-argue the queue's admission for it.
+//
+// A task that has never been leased has never been through admission either —
+// that is §14's approval gate, which blocks at Submit — so it goes to pending
+// and is admitted like any other. lease_epoch is what tells the two apart: it
+// is minted by LEASE and never reset, so 0 means "no attempt of this task has
+// ever run". Sending an approval-gated task straight to eligible would let a
+// human's yes carry it past the queue's quota and its budget, which are limits
+// on the fabric's capacity, not on the human's authority.
 //
 // Not fenced on the lease: the lease that produced the block is gone by
 // definition. The state predicate is the fence — two approvals of the same
 // task move it once, and the second gets ErrNotFound.
 func (s *Store) Resume(now time.Time, id string) error {
-	return s.unblock(now, id, `UPDATE tasks SET state='eligible', block_reason=NULL, error_json=NULL, updated_at=?1
+	return s.unblock(now, id, `UPDATE tasks
+		SET state = CASE WHEN lease_epoch=0 THEN 'pending' ELSE 'eligible' END,
+		    block_reason=NULL, error_json=NULL, updated_at=?1
 		WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch`,
 		"RESUMED", "", "approval:"+id, ms(now), id)
 }

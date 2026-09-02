@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1054,5 +1055,96 @@ func TestCancelReportsTheLeaseItTookAway(t *testing.T) {
 	if owner != "omen/a" || got != epoch {
 		t.Errorf("cancel reported %q at epoch %d, want omen/a at %d: the Cancel command is "+
 			"addressed to that worker and fenced on that epoch", owner, got, epoch)
+	}
+}
+
+// dedupeKeys reads the journal's dedupe column, which Events() does not expose
+// because nothing outside the store branches on it. §14's approval flow is the
+// one place the key itself is the contract: it is what makes a decision
+// delivered twice — a retried HTTP call, a replayed queue message — apply once.
+func dedupeKeys(t *testing.T, s *Store, id string) map[string]string {
+	t.Helper()
+	rows, err := s.r.Query(`SELECT type, COALESCE(dedupe_key,'') FROM task_events WHERE task_id=?`, id)
+	if err != nil {
+		t.Fatalf("dedupe keys: %v", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var typ, key string
+		if err := rows.Scan(&typ, &key); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		out[typ] = key
+	}
+	return out
+}
+
+// §14: a task that needs a human is born blocked, not born pending. The block
+// is set inside the submitting transaction because the alternative — insert as
+// pending, then move it — leaves a window in which the admission cycle can see
+// a dangerous task as eligible and place it, which is exactly the thing the
+// approval was for.
+//
+// The two dedupe keys are the other half. `approval-req:<task>:<attempt>` is
+// per attempt, so a task blocked again after a retry asks again; `approval:<id>`
+// is per task, so the human's answer applies once no matter how many times it
+// is delivered.
+func TestAnApprovalGatedTaskIsBornBlockedAndItsDecisionIsDeduped(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true, BlockReason: "APPROVAL_REQUIRED"})
+
+	got := mustGet(t, s, id)
+	if got.State != "blocked" {
+		t.Fatalf("state = %q, want blocked: a submit that needed approval must never be "+
+			"visible to admission as pending", got.State)
+	}
+	if got.BlockReason != "APPROVAL_REQUIRED" {
+		t.Errorf("block_reason = %q, want APPROVAL_REQUIRED: the row has to say which kind "+
+			"of block this is, or Resume cannot tell an approval from a reaped lease",
+			got.BlockReason)
+	}
+	keys := dedupeKeys(t, s, id)
+	if want := "approval-req:" + id + ":0"; keys["BLOCKED"] != want {
+		t.Errorf("BLOCKED dedupe key = %q, want %q", keys["BLOCKED"], want)
+	}
+
+	if err := s.Resume(t0, id); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// Back to pending, not straight to eligible: this task was never leased, so
+	// it has never been through admission — sending it to eligible would let an
+	// approved task skip its queue's quota and budget entirely, which is the
+	// one way an approval could make a task *less* controlled than a normal one.
+	if got := mustGet(t, s, id); got.State != "pending" {
+		t.Errorf("state after approval = %q, want pending: the approval is a decision, not "+
+			"an admission", got.State)
+	}
+	if got := mustGet(t, s, id); got.BlockReason != "" {
+		t.Errorf("block_reason = %q after approval, want cleared", got.BlockReason)
+	}
+	if keys := dedupeKeys(t, s, id); keys["RESUMED"] != "approval:"+id {
+		t.Errorf("RESUMED dedupe key = %q, want %q", keys["RESUMED"], "approval:"+id)
+	}
+	// A second delivery of the same answer is refused, so an approval UI that
+	// retries cannot resurrect a task that has since moved on.
+	if err := s.Resume(t0, id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second approval = %v, want ErrNotFound", err)
+	}
+
+	// And the other answer is terminal: rejected work fails with a reason a
+	// caller in Await is actually handed.
+	other := submit(t, s, Submission{Idempotent: true, BlockReason: "APPROVAL_REQUIRED"})
+	if err := s.Reject(t0, other, "not on production"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	rejected := mustGet(t, s, other)
+	if rejected.State != "failed" {
+		t.Fatalf("state after rejection = %q, want failed", rejected.State)
+	}
+	if rejected.Error.GetCode() != "CANCELLED" ||
+		!strings.Contains(rejected.Error.GetMessage(), "not on production") {
+		t.Errorf("rejected task carries %v, want a CANCELLED naming the human's reason",
+			rejected.Error)
 	}
 }

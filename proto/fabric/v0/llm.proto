@@ -1,0 +1,53 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "google/protobuf/go_features.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
+
+// The request/reply pair of the `llm.generate` capability (BLUEPRINT §15).
+// It lives in the frozen v0 module rather than in adapters/llamaswap because
+// the capability is one contract with several backends — llama-swap on omen,
+// mlx and llama-app on depths-mac (§15's table) — and a caller that had to
+// import one adapter's package to talk to another's would make the fabric's
+// identity of a capability (Invariant VI) a Go import path.
+
+// ChatMessage is one turn. The roles are OpenAI's ("system", "user",
+// "assistant"): every backend in §15's table speaks that shape already, and
+// translating into a second vocabulary here would only mean translating back
+// in each adapter.
+message ChatMessage {
+  string role = 1;
+  string content = 2;
+}
+
+message GenerateRequest {
+  repeated ChatMessage messages = 1;
+  // model names the capability instance to run, matching the `model` attr of
+  // the advert (§8.2). Empty asks the adapter for whatever is resident, which
+  // is the cheap answer by 40-60 s (§8.1).
+  string model = 2;
+  uint32 max_tokens = 3;
+  // Zero means "the backend's own default", not "greedy": field presence is
+  // IMPLICIT in this module, so a caller that wants determinism asks for a
+  // value the backend can distinguish. temperature 0 has no separate encoding
+  // and is not offered rather than being silently rewritten.
+  float temperature = 4;
+}
+
+message Usage {
+  uint32 prompt_tokens = 1;
+  uint32 completion_tokens = 2;
+}
+
+message GenerateReply {
+  string text = 1;
+  // The model that actually answered, which is not always the one asked for:
+  // an empty request model is resolved to the resident one, and the caller has
+  // no other way to learn which.
+  string model = 2;
+  Usage usage = 3;
+}

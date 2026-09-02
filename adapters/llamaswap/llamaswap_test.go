@@ -1,0 +1,471 @@
+package llamaswap
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/phenomenon0/fabric"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/sched"
+)
+
+func quiet() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+// The config is the advert's source of truth (§15: one Provide per model in
+// config.yaml), so everything §8.2 puts in the advert has to survive this
+// parse: the name llama-swap answers to, the context it was started with, the
+// weights file the reservation is computed from, and the eviction cost the
+// score reads.
+//
+// The traps are all real ones from this machine's config: macros are used
+// before they are defined in the command, --mmproj contains "-m" and must not
+// be mistaken for the weights, a commented-out model is not a model, and
+// evict_costs is keyed by the short names in matrix.vars rather than by model.
+func TestTheConfigParseKeepsWhatTheAdvertNeeds(t *testing.T) {
+	models, err := parseConfig(strings.NewReader(`
+healthCheckTimeout: 600
+
+macros:
+  llama_server: /opt/llama-server
+  models_dir: /models
+  gpu_flags: -ngl 99 -c 262144 -fa on --cache-type-k q4_0
+
+models:
+  "qwen3.5-9b":
+    cmd: >
+      ${llama_server}
+      --port ${PORT}
+      -m ${models_dir}/Qwen3.5-9B-Q4_K_M.gguf
+      --mmproj ${models_dir}/mmproj-F16.gguf
+      ${gpu_flags}
+    proxy: http://127.0.0.1:${PORT}
+    aliases:
+      - fast
+
+  # "rocinante-12b":
+  #   cmd: >
+  #     ${llama_server} -m ${models_dir}/Rocinante.gguf -c 8192
+
+  "bonsai-27b":
+    vram: 9000000000
+    cmd: >
+      ${llama_server} --port ${PORT} -m ${models_dir}/Bonsai-27B.gguf -ngl 99 -c 16384
+
+matrix:
+  vars:
+    q9: qwen3.5-9b
+    B: bonsai-27b
+
+  evict_costs:
+    B: 10   # small, cheap to reload
+`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := []Model{
+		{Name: "qwen3.5-9b", Path: "/models/Qwen3.5-9B-Q4_K_M.gguf", Ctx: 262144},
+		{Name: "bonsai-27b", Path: "/models/Bonsai-27B.gguf", Ctx: 16384, VRAM: 9000000000, SwapCost: 10},
+	}
+	if len(models) != len(want) {
+		t.Fatalf("parsed %v, want %v: a commented-out model is not a model, and every "+
+			"advertised name is one llama-swap will actually be asked for", models, want)
+	}
+	for i := range want {
+		if models[i] != want[i] {
+			t.Errorf("model %d = %+v, want %+v", i, models[i], want[i])
+		}
+	}
+}
+
+// swap is a stand-in llama-swap: /running says what is resident and
+// /v1/chat/completions answers in the OpenAI shape. It records the request
+// bodies, because "the handler POSTs the model name" is the one thing that
+// decides which weights actually run.
+type swap struct {
+	*httptest.Server
+	mu     sync.Mutex
+	ready  []string
+	asked  []chatRequest
+	status int
+}
+
+func newSwap(t *testing.T, ready ...string) *swap {
+	s := &swap{ready: ready, status: http.StatusOK}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/running", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		type ent struct {
+			Model string `json:"model"`
+			State string `json:"state"`
+		}
+		out := struct {
+			Running []ent `json:"running"`
+		}{}
+		for _, m := range s.ready {
+			out.Running = append(out.Running, ent{Model: m, State: "ready"})
+		}
+		// A model that is still loading is in /running too, and it is not
+		// residency: a task placed on it waits for the same load a swap costs.
+		out.Running = append(out.Running, ent{Model: "still-loading", State: "starting"})
+		json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.asked = append(s.asked, req)
+		code := s.status
+		s.mu.Unlock()
+		if code != http.StatusOK {
+			http.Error(w, "model failed to start", code)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"model": req.Model,
+			"choices": []map[string]any{
+				{"message": map[string]string{"role": "assistant", "content": "hello from " + req.Model}},
+			},
+			"usage": map[string]int{"prompt_tokens": 7, "completion_tokens": 3},
+		})
+	})
+	s.Server = httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *swap) lastAsk(t *testing.T) chatRequest {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.asked) == 0 {
+		t.Fatal("llama-swap was never asked for a completion")
+	}
+	return s.asked[len(s.asked)-1]
+}
+
+// testConfig writes a config for two models whose weights files exist, so the
+// file-size half of §8.2's reservation is exercised rather than stubbed.
+func testConfig(t *testing.T, sizes map[string]int64) string {
+	t.Helper()
+	dir := t.TempDir()
+	body := "macros:\n  models_dir: " + dir + "\n\nmodels:\n"
+	for name, size := range sizes {
+		path := filepath.Join(dir, name+".gguf")
+		if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+			t.Fatalf("weights: %v", err)
+		}
+		body += "  \"" + name + "\":\n    cmd: >\n      /opt/llama-server -m ${models_dir}/" +
+			name + ".gguf -ngl 99 -c 1024\n"
+	}
+	body += "\nmatrix:\n  vars:\n    a: big\n  evict_costs:\n    a: 45\n"
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	return path
+}
+
+func openFabric(t *testing.T) *fabric.Fabric {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	f, err := fabric.Open(ctx, fabric.Config{
+		Node: "omen", Objects: t.TempDir(), Log: quiet(),
+		Resources: fabric.Resources{"vram_bytes": 24 << 30},
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { f.Close(); cancel() })
+	return f
+}
+
+// §15's line for this adapter: one Provide per model, advert carries `loaded`
+// and `swap_cost_s`, requires carries the VRAM. That advert is the whole
+// interface between llama-swap and §8 — the coordinator never asks the GPU
+// anything — so every field of it is load-bearing:
+//
+//   - `model` is what the handler will POST, so a wrong one runs other weights;
+//   - `loaded` is §8.1's residency term, worth 50 points and 40-60 seconds;
+//   - `swap_cost_s` is what makes a cold placement a priced decision;
+//   - `vram_bytes` is what stops the fabric from double-booking the card.
+func TestTheAdvertIsOnePricedEntryPerModel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	// 4 KiB of "weights" so the reservation is file size + ctx·KV and not a
+	// round number that could come from anywhere.
+	conf := testConfig(t, map[string]int64{"big": 4096, "small": 2048})
+
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	a := lastAdapter(t, ctx, f, s.URL, conf)
+
+	caps := a.caps()
+	if len(caps) != 2 {
+		t.Fatalf("advert has %d entries, want one per model in the config", len(caps))
+	}
+	byModel := map[string]fabric.Capability{}
+	for _, c := range caps {
+		if c.Name != "llm.generate" {
+			t.Errorf("capability name = %q, want llm.generate for every model", c.Name)
+		}
+		if c.Attrs["server"] != "llama-swap" {
+			t.Errorf("server attr = %q, want llama-swap", c.Attrs["server"])
+		}
+		byModel[c.Attrs["model"]] = c
+	}
+	big, ok := byModel["big"]
+	if !ok {
+		t.Fatalf("no advert for the resident model; got %v", byModel)
+	}
+	if big.Attrs["loaded"] != "true" {
+		t.Errorf("resident model advertises loaded=%q, want true: without it §8 scores a "+
+			"model that is already in VRAM the same as one that costs a 40-60 s swap",
+			big.Attrs["loaded"])
+	}
+	if byModel["small"].Attrs["loaded"] != "false" {
+		t.Errorf("cold model advertises loaded=%q, want false", byModel["small"].Attrs["loaded"])
+	}
+	if big.Attrs["swap_cost_s"] != "45" {
+		t.Errorf("swap_cost_s = %q, want 45 from matrix.evict_costs: a cold placement that "+
+			"is not priced is not a decision", big.Attrs["swap_cost_s"])
+	}
+	if big.Attrs["ctx"] != "1024" {
+		t.Errorf("ctx = %q, want 1024", big.Attrs["ctx"])
+	}
+	if got, want := big.Requires["vram_bytes"], int64(4096+1024*kvBytesPerToken); got != want {
+		t.Errorf("vram_bytes = %d, want %d (weights + ctx·KV): a model advertised with no "+
+			"reservation lets the fabric book VRAM llama-swap has already spent", got, want)
+	}
+
+	// And §8's chooser takes the resident one out of that advert. This is the
+	// placement claim the adapter exists to make: two models, same capability
+	// name, and the difference is 40-60 seconds.
+	if got := sched.CapOf(protoCaps(caps), "llm.generate", nil); got.GetAttrs()["model"] != "big" {
+		t.Errorf("placement picked %q, want big: the loaded model is the one already in VRAM",
+			got.GetAttrs()["model"])
+	}
+}
+
+// The handler is the other half: one OpenAI-shaped POST carrying the model
+// name. An unnamed model resolves to the resident one, because the caller who
+// did not care still pays the swap if the adapter picks wrong.
+func TestTheHandlerPostsTheModelAndAnswersInProto(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, map[string]int64{"big": 4096, "small": 2048})
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	out, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate",
+		&fabricv0.GenerateRequest{
+			Messages:  []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+			Model:     "small",
+			MaxTokens: 16,
+		})
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if out.GetText() != "hello from small" {
+		t.Errorf("text = %q, want the answer for the model that was asked for", out.GetText())
+	}
+	if out.GetUsage().GetCompletionTokens() != 3 {
+		t.Errorf("usage = %v, want the counts llama-swap reported", out.GetUsage())
+	}
+	ask := s.lastAsk(t)
+	if ask.Model != "small" || ask.MaxTokens != 16 {
+		t.Errorf("POST body = %+v, want the named model and its max_tokens: llama-swap "+
+			"loads whatever this field says", ask)
+	}
+	if len(ask.Messages) != 1 || ask.Messages[0].Content != "hi" {
+		t.Errorf("messages = %v, want the request's own turn", ask.Messages)
+	}
+
+	// No model named: the adapter answers with what is already in VRAM.
+	if _, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate",
+		&fabricv0.GenerateRequest{
+			Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+		}); err != nil {
+		t.Fatalf("do without a model: %v", err)
+	}
+	if got := s.lastAsk(t).Model; got != "big" {
+		t.Errorf("unnamed request went to %q, want the resident model big", got)
+	}
+
+	// A llama-swap that fails is a coded, retryable error and not a hang or a
+	// zero-value reply (Invariant VIII): the model may simply be starting.
+	s.mu.Lock()
+	s.status = http.StatusInternalServerError
+	s.mu.Unlock()
+	_, err = fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate",
+		&fabricv0.GenerateRequest{Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}}})
+	var ferr *fabric.Error
+	if !asFabricError(err, &ferr) || !ferr.Retryable {
+		t.Fatalf("a 500 from llama-swap = %v, want a retryable fabric.Error", err)
+	}
+}
+
+// Residency changes without anyone telling the fabric — llama-swap swaps on
+// demand — so the advert has to be re-read, and re-published only when it
+// actually changed. A Provide is a full advert on the wire; doing one every 5 s
+// per adapter would make advert traffic a function of how many adapters a node
+// loads.
+func TestResidencyIsRefreshedAndRepublishedOnlyWhenItChanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, map[string]int64{"big": 4096, "small": 2048})
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	a := lastAdapter(t, ctx, f, s.URL, conf)
+
+	if changed, err := a.refresh(ctx); err != nil || changed {
+		t.Errorf("refresh with nothing changed = %v (err %v), want no re-advert", changed, err)
+	}
+	s.mu.Lock()
+	s.ready = []string{"small"}
+	s.mu.Unlock()
+	changed, err := a.refresh(ctx)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if !changed {
+		t.Fatal("llama-swap swapped models and the adapter did not notice: every placement " +
+			"after this would score the wrong model as resident")
+	}
+	if a.resident() != "small" {
+		t.Errorf("resident = %q, want small", a.resident())
+	}
+	if err := a.provide(); err != nil {
+		t.Fatalf("re-advertise: %v", err)
+	}
+	if got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil); got.GetAttrs()["model"] != "small" {
+		t.Errorf("placement still picks %q after the swap", got.GetAttrs()["model"])
+	}
+}
+
+// LIVE: the real llama-swap on this machine. Skipped, with the reason, when it
+// is not up — a smoke test that fails on a laptop with no GPU is a test nobody
+// runs, and one that silently passes without touching the backend is worse.
+func TestLiveLlamaSwapAnswers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	const url = "http://127.0.0.1:8080"
+	conf := filepath.Join(os.Getenv("HOME"), ".config/llama-swap/config.yaml")
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url+"/running", nil)
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Skipf("no llama-swap on %s (%v); start it to run this smoke test", url, err)
+	}
+	resp.Body.Close()
+	if _, err := os.Stat(conf); err != nil {
+		t.Skipf("no llama-swap config at %s (%v)", conf, err)
+	}
+
+	f := openFabric(t)
+	if err := Register(ctx, f, Config{URL: url, ConfigPath: conf, Log: quiet()}); err != nil {
+		t.Fatalf("register against the real llama-swap: %v", err)
+	}
+	a := lastAdapter(t, ctx, f, url, conf)
+	if len(a.caps()) < 2 {
+		t.Fatalf("real config advertises %d models; this test is about choosing between them",
+			len(a.caps()))
+	}
+	loaded := a.resident()
+	if loaded == "" {
+		t.Skip("llama-swap has no model resident; nothing to place on without paying a swap")
+	}
+	// The placement claim, on the real advert: several models, one capability
+	// name, and §8 takes the one that is already in VRAM.
+	if got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil); got.GetAttrs()["model"] != loaded {
+		t.Errorf("placement picked %q out of the real advert, want the resident %q",
+			got.GetAttrs()["model"], loaded)
+	}
+
+	out, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate",
+		&fabricv0.GenerateRequest{
+			Messages:  []*fabricv0.ChatMessage{{Role: "user", Content: "Reply with the single word: ready"}},
+			Model:     loaded,
+			MaxTokens: 256,
+		}, fabric.Timeout(2*time.Minute))
+	if err != nil {
+		t.Fatalf("live generate on %s: %v", loaded, err)
+	}
+	if strings.TrimSpace(out.GetText()) == "" {
+		t.Errorf("live generate returned no text (model %q, usage %v)", out.GetModel(), out.GetUsage())
+	}
+	t.Logf("live %s: %q", out.GetModel(), strings.TrimSpace(out.GetText()))
+}
+
+// lastAdapter rebuilds the adapter Register created, so a test can drive
+// refresh and read the advert without Register having to return a handle
+// nothing in production would use.
+func lastAdapter(t *testing.T, ctx context.Context, f *fabric.Fabric, url, conf string) *adapter {
+	t.Helper()
+	models, err := LoadConfig(conf)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	a := &adapter{
+		cfg:  Config{URL: url, ConfigPath: conf, Log: quiet()},
+		f:    f,
+		http: &http.Client{Timeout: 30 * time.Second},
+		log:  quiet(),
+		vram: map[string]int64{}, loaded: map[string]bool{},
+	}
+	for _, m := range models {
+		size, err := reserve(m)
+		if err != nil {
+			continue
+		}
+		a.models = append(a.models, m)
+		a.vram[m.Name] = size
+	}
+	if _, err := a.refresh(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	return a
+}
+
+// protoCaps is the advert as the coordinator sees it. Only the fields §8's
+// chooser reads are needed here: it matches on name and attrs.
+func protoCaps(caps []fabric.Capability) *fabricv0.Advert {
+	out := &fabricv0.Advert{}
+	for _, c := range caps {
+		out.Caps = append(out.Caps, &fabricv0.Capability{Name: c.Name, Attrs: c.Attrs})
+	}
+	return out
+}
+
+func asFabricError(err error, out **fabric.Error) bool {
+	fe, ok := err.(*fabric.Error)
+	if ok {
+		*out = fe
+	}
+	return ok
+}
