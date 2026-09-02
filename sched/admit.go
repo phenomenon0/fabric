@@ -66,13 +66,11 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 	if err != nil {
 		return err
 	}
-	waiting, err := c.st.Eligible(q.ID, admitBatch)
+	waiting, err := c.st.EligibleRequires(q.ID)
 	if err != nil {
 		return err
 	}
-	for _, t := range waiting {
-		res.Add(used, t.Requires)
-	}
+	res.Add(used, waiting)
 
 	slots := int64(len(cands))
 	if q.MaxRunning != nil {
@@ -84,7 +82,7 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 			// line: Invariant VIII is "a task stuck for a policy reason says
 			// which one", and returning here left the rest of the batch
 			// pending with an empty error_json and nothing to explain them.
-			if err := c.hold(now, t, &fabricv0.Error{
+			if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 				Code: "ADMISSION_REJECTED", Retryable: true,
 				Message: "queue " + q.ID + " is at max_running",
 			}); err != nil {
@@ -97,7 +95,7 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 			res.Add(want, used)
 			res.Add(want, t.Requires)
 			if !res.Fits(q.Quota, want) {
-				if err := c.hold(now, t, &fabricv0.Error{
+				if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 					Code: "ADMISSION_REJECTED", Retryable: true,
 					Message: "queue " + q.ID + " quota exhausted",
 				}); err != nil {
@@ -122,7 +120,7 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 				return err
 			}
 			if !ok {
-				if err := c.hold(now, t, &fabricv0.Error{
+				if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 					Code: "BUDGET_EXCEEDED", Retryable: true,
 					RetryAfterMs: uint32(retryAfter.Milliseconds()),
 					Message:      "queue " + q.ID + " budget exhausted for this window",
@@ -151,11 +149,4 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 		slots--
 	}
 	return nil
-}
-
-// hold records why a pending task was not admitted. It stays pending: this is
-// backpressure, not a failure, and the reason is visible in Watch and in the
-// task row until admission succeeds.
-func (c *Coordinator) hold(now time.Time, t *store.Task, werr *fabricv0.Error) error {
-	return c.st.Hold(now, t.ID, werr)
 }

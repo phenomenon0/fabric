@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/bus"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
@@ -439,4 +443,231 @@ func (s *stubbornWorker) heartbeat() {
 	if err := s.w.Heartbeat(s.f.ctx, s.f.clk.Now()); err != nil {
 		s.f.t.Fatalf("heartbeat: %v", err)
 	}
+}
+
+// §8's RESERVE step walks the candidate list, and every refusal costs up to
+// assignTimeout. A lease dated from the top of the cycle would hand the worker
+// that finally accepts a lease that is already partly spent — and the shortfall
+// grows with the number of refusals, so the lease is shortest exactly when the
+// cluster is busiest. The worker renews on a third of the TTL it was told
+// (§16), so the fence would start firing on live work.
+func TestTheLeaseRunsFromTheGrantNotTheTopOfTheCycle(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, true, true)
+	// A better-scoring candidate (residency, §8) that spends 3 s refusing.
+	f.refuses("SLOW", map[string]string{"loaded": "true"}, 3*time.Second)
+
+	start := f.clk.Now()
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+
+	got := f.get(id)
+	if got.LeaseOwner != "A" {
+		t.Fatalf("lease owner = %q, want A: SLOW refuses everything", got.LeaseOwner)
+	}
+	want := start.Add(3 * time.Second).Add(sched.LeaseTTL)
+	if !got.LeaseUntil.Equal(want) {
+		t.Errorf("lease_until = %v, want %v: the lease is short by the time the refusal "+
+			"took, so the worker is fenced %v before its own renew is due",
+			got.LeaseUntil, want, want.Sub(got.LeaseUntil))
+	}
+}
+
+// refuses registers a worker that is a valid candidate in the store but answers
+// every Assign with a refusal, after burning d of the test's clock. It is the
+// slow, over-subscribed peer §8's candidate walk exists for.
+func (f *fx) refuses(id string, attrs map[string]string, d time.Duration) {
+	f.t.Helper()
+	ad := &fabricv0.Advert{
+		WorkerId: id, Node: id, BootId: "boot", MaxConcurrency: 4,
+		Total: &fabricv0.Resources{Units: oneCPU},
+		Caps: []*fabricv0.Capability{{
+			Name: "test.echo", Attrs: attrs, Requires: &fabricv0.Resources{Units: oneCPU},
+			Idempotent: true, RequestFp: []byte("fp"),
+		}},
+	}
+	if err := f.st.UpsertWorker(f.clk.Now(), ad); err != nil {
+		f.t.Fatalf("upsert %s: %v", id, err)
+	}
+	sub, err := f.bus.Subscribe(bus.SubjAssign("home", id), "", func(m bus.Msg) {
+		var a fabricv0.Assign
+		if err := proto.Unmarshal(m.Data, &a); err != nil {
+			f.t.Errorf("assign: %v", err)
+			return
+		}
+		f.clk.Advance(d)
+		b, err := proto.Marshal(&fabricv0.AssignAck{
+			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), Accepted: false,
+			Error: &fabricv0.Error{Code: "ADMISSION_REJECTED", Retryable: true},
+		})
+		if err != nil {
+			f.t.Errorf("ack: %v", err)
+			return
+		}
+		m.Reply(b)
+	})
+	if err != nil {
+		f.t.Fatalf("subscribe %s: %v", id, err)
+	}
+	f.t.Cleanup(func() { sub.Unsubscribe() })
+}
+
+// §8's sort is what chooses, and it has to be — not the order the workers came
+// out of the table in. The resident worker here is named Z so it loses every
+// tie-break available: alphabetical order, insertion order, and the stable
+// sort's own bias. If the residency term were dropped tomorrow this task would
+// land on A, and A is a cold model swap (40-60 s) on a 5 s call.
+func TestResidencyPicksTheWorkerAnUnscoredPlacementWouldNot(t *testing.T) {
+	f := newFx(t)
+	f.addWorker("A", oneCPU, nil, true, true)
+	z := f.addWorker("Z", oneCPU, map[string]string{"loaded": "true"}, true, true)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	z.waitRan("job")
+
+	if got := f.get(id).LeaseOwner; got != "Z" {
+		t.Errorf("lease owner = %q, want Z: the only thing separating the two workers is "+
+			"§8's residency term, and Z is last in every other order", got)
+	}
+}
+
+// §7's quota is the other half of the admission gate and the one with no
+// coverage: max_running counts tasks, the quota counts RESOURCES, and a queue
+// allowed four slots of 24 GiB each is not the same policy as a queue allowed
+// 24 GiB. It is charged against eligible rows as well as leased ones, because
+// an admitted task is a dispatch already committed — counting only what is
+// leased would let a whole backlog through admission and discover the quota at
+// placement, where the only thing left to do is leave the task eligible with no
+// reason on the row.
+func TestAQueueQuotaHoldsTheNextTaskAndSaysSo(t *testing.T) {
+	f := newFx(t)
+	// Room for exactly one task's worth of CPU, and no max_running at all, so
+	// nothing but the quota can be the reason.
+	if err := f.st.SetQueue(store.Queue{ID: "batch", Weight: 1, Quota: oneCPU}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	first := f.submit("a", true, 3)
+	second := f.submit("b", true, 3)
+	f.cycle() // no workers: admission is all that runs
+
+	if got := f.get(first); got.State != "eligible" {
+		t.Fatalf("first state = %q, want eligible: it fits the quota on its own", got.State)
+	}
+	got := f.get(second)
+	if got.State != "pending" {
+		t.Fatalf("second state = %q, want pending: the quota is already spent", got.State)
+	}
+	if got.Error.GetCode() != "ADMISSION_REJECTED" || !got.Error.GetRetryable() {
+		t.Errorf("held task carries %v, want a retryable ADMISSION_REJECTED", got.Error)
+	}
+	if !strings.Contains(got.Error.GetMessage(), "quota") {
+		t.Errorf("reason = %q; it has to name the quota, or an operator cannot tell it from "+
+			"max_running and will raise the wrong limit", got.Error.GetMessage())
+	}
+	if n := f.countEvents(second, "HELD"); n != 1 {
+		t.Errorf("HELD events = %d, want 1: the refusal is in the journal, not only in the row", n)
+	}
+
+	// And the quota is about what is in flight, not a lifetime allowance: the
+	// second task goes through once the first is out of the way.
+	if err := f.st.Cancel(f.clk.Now(), first, "operator changed their mind"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	f.clk.Advance(5 * time.Second)
+	f.cycle()
+	if got := f.get(second); got.State != "eligible" {
+		t.Errorf("second state = %q after the first was cancelled, want eligible: the quota "+
+			"counts live work, and holding it forever would be a leak", got.State)
+	}
+}
+
+// §9.2's START is fenced against a lease the placing cycle has not finished
+// writing yet: the coordinator sends the Assign from inside place(), and the
+// worker answers by starting the handler and reporting STARTED at once. If that
+// report were applied on the bus goroutine it would race the LEASE row it is
+// fenced against, and the worker would be told LEASE_LOST for a lease it is
+// holding — an attempt killed by nothing but the coordinator's own write order.
+// The inbound funnel (Coordinator.serial) is what makes that an ordering: the
+// message is applied on the cycle goroutine, so it cannot overtake the cycle.
+//
+// The racer here reports STARTED the instant the ack is out, which is the worst
+// case a real worker can produce and is strictly earlier than the store write
+// that place() is about to do.
+func TestAStartReportedTheInstantTheAssignIsAckedIsNotFencedOut(t *testing.T) {
+	f := newFx(t)
+	started := make(chan error, 1)
+	f.racesStart("R", started)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatalf("START answered %v; the worker began an attempt it holds the lease for", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the coordinator never answered START")
+	}
+	f.waitState(id, "running")
+}
+
+// racesStart registers a candidate that accepts every Assign and sends its
+// START before it does anything else, forwarding the coordinator's answer.
+func (f *fx) racesStart(id string, out chan<- error) {
+	f.t.Helper()
+	ad := &fabricv0.Advert{
+		WorkerId: id, Node: id, BootId: "boot", MaxConcurrency: 4,
+		Total: &fabricv0.Resources{Units: oneCPU},
+		Caps: []*fabricv0.Capability{{
+			Name: "test.echo", Requires: &fabricv0.Resources{Units: oneCPU},
+			Idempotent: true, RequestFp: []byte("fp"),
+		}},
+	}
+	if err := f.st.UpsertWorker(f.clk.Now(), ad); err != nil {
+		f.t.Fatalf("upsert %s: %v", id, err)
+	}
+	sub, err := f.bus.Subscribe(bus.SubjAssign("home", id), "", func(m bus.Msg) {
+		var a fabricv0.Assign
+		if err := proto.Unmarshal(m.Data, &a); err != nil {
+			f.t.Errorf("assign: %v", err)
+			return
+		}
+		ack, err := proto.Marshal(&fabricv0.AssignAck{
+			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), Accepted: true,
+		})
+		if err != nil {
+			f.t.Errorf("ack: %v", err)
+			return
+		}
+		m.Reply(ack)
+		start, err := proto.Marshal(&fabricv0.Start{
+			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), WorkerId: id,
+		})
+		if err != nil {
+			f.t.Errorf("start: %v", err)
+			return
+		}
+		rep, err := f.bus.Request(f.ctx, bus.SubjStart("home"), start, 5*time.Second)
+		if err != nil {
+			out <- err
+			return
+		}
+		var werr fabricv0.Error
+		if len(rep) > 0 {
+			if err := proto.Unmarshal(rep, &werr); err != nil {
+				out <- err
+				return
+			}
+			out <- fmt.Errorf("%s: %s", werr.GetCode(), werr.GetMessage())
+			return
+		}
+		out <- nil
+	})
+	if err != nil {
+		f.t.Fatalf("subscribe %s: %v", id, err)
+	}
+	f.t.Cleanup(func() { sub.Unsubscribe() })
 }

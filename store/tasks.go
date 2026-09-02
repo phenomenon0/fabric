@@ -424,6 +424,15 @@ func (s *Store) Commit(now time.Time, id string, epoch uint64, worker string, re
 		if n == 1 && cost != nil {
 			// Correct the window counter from the actual (§8.5). The estimate
 			// was added at admission; only the difference moves.
+			//
+			// ponytail: the correction lands on whatever window is current,
+			// which is not always the one that was charged — a task that
+			// outlives its budget window credits the estimate back to the next
+			// one. MAX(0,…) keeps that from going negative and the error is
+			// bounded by one estimate per long task; fixing it properly means a
+			// charged_window_at column and a migration, and §8.5's windows are
+			// minutes while tasks are seconds. Do it when a queue's window is
+			// shorter than its tasks.
 			if _, err := tx.Exec(`UPDATE queues SET spent_micro = MAX(0, spent_micro + ? -
 				  (SELECT est_cost_micro FROM tasks WHERE task_id=?))
 				WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?)`, *cost, id, id); err != nil {
@@ -801,7 +810,16 @@ func (s *Store) RunningByWorker() (map[string]int64, error) {
 // recomputed every cycle and never cached: an in-memory "assumed" reservation
 // with its own expiry is the Kubernetes bug (#106361) that double-booked nodes.
 func (s *Store) ReservedByQueue(queue string) (map[string]int64, error) {
-	return s.sumReserved(`WHERE queue_id=? AND state IN ('leased','running') AND reserved_json IS NOT NULL`, queue)
+	return s.sum("reserved_json", `WHERE queue_id=? AND state IN ('leased','running') AND reserved_json IS NOT NULL`, queue)
+}
+
+// EligibleRequires sums requires_json over EVERY eligible row of a queue. §7's
+// quota is charged against admitted-but-unplaced work too — an eligible task is
+// a dispatch the queue has already committed to — and summing only the page
+// admission happens to read would let a backlog longer than one batch admit
+// past the quota, silently, on exactly the queues busy enough to have one.
+func (s *Store) EligibleRequires(queue string) (map[string]int64, error) {
+	return s.sum("requires_json", `WHERE queue_id=? AND state='eligible'`, queue)
 }
 
 // ReservedByWorker is the same sum per worker: the coordinator's view of what
@@ -835,8 +853,10 @@ func (s *Store) ReservedByWorker() (map[string]map[string]int64, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) sumReserved(where string, args ...any) (map[string]int64, error) {
-	rows, err := s.r.Query(`SELECT reserved_json FROM tasks `+where, args...)
+// sum adds up one Resources column over the rows a predicate selects. col is
+// this package's own literal, never caller input.
+func (s *Store) sum(col, where string, args ...any) (map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT `+col+` FROM tasks `+where, args...)
 	if err != nil {
 		return nil, err
 	}

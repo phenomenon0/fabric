@@ -187,7 +187,12 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 			firstErr = err
 		}
 	}
-	if reaped, err := c.reap(now); err != nil {
+	// REAP is §5.3's expiry statement, and it is one set-based UPDATE in the
+	// store rather than a scan here: the coordinator must not hold a list of
+	// leases in memory that can disagree with the table the fence reads. The
+	// epoch is not reset, so the dead owner's late COMMIT still fails the
+	// fence — that is the whole point of the statement.
+	if reaped, err := c.st.Reap(now); err != nil {
 		fail("reap", err)
 	} else if len(reaped) > 0 {
 		c.log.Info("fabric/sched: reaped", "n", len(reaped))
@@ -241,6 +246,17 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 		var ad fabricv0.Advert
 		if err := proto.Unmarshal(val, &ad); err != nil {
 			c.log.Error("fabric/sched: advert", "key", key, "err", err)
+			return
+		}
+		// The key is the transport's name for this worker and the body is the
+		// worker's own claim to be one; §9.4's rule is that the two must agree.
+		// Taking the body alone would let any writer to the KV overwrite
+		// another worker's advert — and every lease is fenced on lease_owner,
+		// so a forged advert redirects placement at a name whose heartbeats
+		// somebody else is sending.
+		if want := bus.KeyWorker(c.cell, ad.GetWorkerId()); want != key {
+			c.log.Error("fabric/sched: advert worker_id does not match its key",
+				"key", key, "worker", ad.GetWorkerId())
 			return
 		}
 		if err := c.st.UpsertWorker(c.now(), &ad); err != nil {

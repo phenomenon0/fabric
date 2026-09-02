@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -80,6 +81,13 @@ func (s *Store) Watch(ctx context.Context, id string) <-chan Event {
 		for {
 			evs, err := s.Events(id, last)
 			if err != nil {
+				// ponytail: slog.Default(), because Open takes no logger and
+				// this is the only place in the package that has to say
+				// anything. Thread the coordinator's logger through if a
+				// second one appears. Silence here is worse than an ugly
+				// dependency: the watcher closes its channel and the caller
+				// sees a finished stream for a task that never ended.
+				slog.Default().Error("fabric/store: watch read", "task", id, "err", err)
 				return
 			}
 			for _, e := range evs {

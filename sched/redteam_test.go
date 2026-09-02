@@ -124,15 +124,25 @@ func (f *fx) get(id string) *store.Task {
 // have landed.
 func (f *fx) waitState(id, want string) {
 	f.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// Woken by the journal rather than polled: every state change writes an
+	// event, so re-reading on each wakeup sees the transition as soon as its
+	// transaction commits. The timeout is a deadlock bound, not a poll
+	// interval — a test that fails here is telling you the write never came.
+	ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	evs := f.st.Watch(ctx, id)
 	for {
 		if got := f.get(id); got.State == want {
 			return
 		}
-		if time.Now().After(deadline) {
-			f.t.Fatalf("task %s never reached %q", id, want)
+		select {
+		case _, ok := <-evs:
+			if !ok {
+				f.t.Fatalf("task %s never reached %q: the journal watch stopped", id, want)
+			}
+		case <-ctx.Done():
+			f.t.Fatalf("task %s never reached %q, it is %q", id, want, f.get(id).State)
 		}
-		time.Sleep(time.Millisecond)
 	}
 }
 

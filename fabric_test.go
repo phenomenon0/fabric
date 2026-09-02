@@ -12,20 +12,27 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus/inproc"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/store"
 )
 
 func open(t *testing.T) *fabric.Fabric {
 	t.Helper()
+	return openAt(t, filepath.Join(t.TempDir(), "fabric.db"))
+}
+
+func openAt(t *testing.T, path string) *fabric.Fabric {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node:      "omen",
-		Store:     filepath.Join(t.TempDir(), "fabric.db"),
+		Store:     path,
 		Resources: fabric.Resources{"cpu_milli": 4000},
 		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 	})
@@ -324,5 +331,118 @@ func TestDuplicateSubmitReturnsTheSameTask(t *testing.T) {
 	}
 	if second != first {
 		t.Errorf("resubmit with the same key returned %s, want %s", second, first)
+	}
+}
+
+// Invariant XII lives or dies on this default. §16 gives a task three attempts;
+// a capability that is not idempotent gets ONE, because attempt two of a reboot
+// is a second reboot. The number is decided at Submit from the advert — the
+// caller never sees the capability's idempotence — so a default that quietly
+// read 3 would turn every unannotated device call into a retrying one, and
+// nothing downstream would notice: the fence, the reaper and the block rule all
+// behave correctly on a row that simply says it may be tried three times.
+func TestANonIdempotentCapabilityGetsOneAttemptByDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := open(t)
+
+	var runs atomic.Int64
+	err := fabric.Provide(f, fabric.Capability{
+		Name: "device.reboot", Idempotent: false, Requires: fabric.Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		runs.Add(1)
+		// Retryable is the dangerous shape: an idempotent task would come back
+		// through pending and run again.
+		return nil, errors.New("the device did not answer")
+	})
+	if err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+
+	id, err := fabric.Submit(ctx, f, "device.reboot", &fabricv0.Envelope{Id: "boot"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	st, err := fabric.Status(f, id)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.MaxAttempts != 1 {
+		t.Fatalf("max_attempts = %d on a non-idempotent capability submitted with no "+
+			"MaxAttempts, want 1: §16's default of 3 is for retry-safe work", st.MaxAttempts)
+	}
+
+	// And the row honours it: the failure is terminal rather than a second run.
+	if _, err := fabric.Await[*fabricv0.Envelope](ctx, f, id); err == nil {
+		t.Fatal("Await returned no error for a handler that failed")
+	}
+	st, err = fabric.Status(f, id)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.State != "failed" {
+		t.Errorf("state = %q after a retryable failure, want failed: a non-idempotent "+
+			"task must not re-enter pending", st.State)
+	}
+	if st.Attempt != 1 {
+		t.Errorf("attempt = %d, want 1", st.Attempt)
+	}
+	if got := runs.Load(); got != 1 {
+		t.Errorf("the handler ran %d times, want 1: that is the side effect Invariant XII "+
+			"exists to prevent", got)
+	}
+
+	// The contrast is the whole point: the same failure on an idempotent
+	// capability is worth three attempts.
+	idem, err := fabric.Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "safe"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if st, err := fabric.Status(f, idem); err != nil {
+		t.Fatalf("status: %v", err)
+	} else if st.MaxAttempts != 3 {
+		t.Errorf("max_attempts = %d on an idempotent capability, want §16's 3", st.MaxAttempts)
+	}
+}
+
+// §7's max_pending is the only backpressure the caller ever feels, and it has
+// to be felt at Submit: a queue whose pending list grows without bound turns a
+// caller's mistake into a disk that fills and a cycle that walks a longer list
+// every 5 s. The refusal has to name the limit, because "rejected" alone gives
+// the caller nothing to decide with — this is Invariant VIII on the submit
+// path, and the reason it is retryable is that draining the queue fixes it.
+func TestASecondSubmitPastMaxPendingIsRefusedAndSaysWhy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// max_running 0 pins the first task in pending, so this test is about
+	// max_pending and not about racing the admission cycle that would move the
+	// task to eligible and free the slot again.
+	path := filepath.Join(t.TempDir(), "fabric.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store open: %v", err)
+	}
+	zero, one := int64(0), int64(1)
+	if err := st.SetQueue(store.Queue{ID: "batch", Weight: 1, MaxRunning: &zero, MaxPending: &one}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	st.Close()
+
+	f := openAt(t, path)
+	if _, err := fabric.Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "first"}); err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	_, err = fabric.Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "second"})
+	var ferr *fabric.Error
+	if !errors.As(err, &ferr) || ferr.Code != "ADMISSION_REJECTED" {
+		t.Fatalf("second submit = %v, want an ADMISSION_REJECTED fabric.Error", err)
+	}
+	if !strings.Contains(ferr.Message, "max_pending") {
+		t.Errorf("refusal says %q; it must name max_pending or the caller cannot tell it "+
+			"apart from a quota or budget hold", ferr.Message)
+	}
+	if !ferr.Retryable {
+		t.Error("max_pending is retryable: the queue drains and the same submit works")
 	}
 }

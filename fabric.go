@@ -237,6 +237,15 @@ func Timeout(d time.Duration) CallOption { return func(s *CallSpec) { s.Timeout 
 
 // Submit durably enqueues a task and returns its id. It never runs anything:
 // admission, placement and the lease all happen in the coordinator's cycle.
+//
+// A capability nobody currently advertises is NO_WORKER here rather than a row
+// that waits for a provider, and that is a deliberate ceiling. §5.2's task row
+// carries request_fp NOT NULL, and the fingerprint is a fact about the live
+// advert, not about the name: there is nothing to write until some worker has
+// said what the request looks like. Queuing without one would mean either a
+// nullable fingerprint (and a placement filter that cannot run) or guessing a
+// schema on the caller's behalf. The error is retryable, so a caller that
+// expects the provider to arrive can retry; §21 records the choice.
 func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...TaskOption) (TaskID, error) {
 	if f.st == nil {
 		return "", &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator (Config.Store is empty)"}
@@ -467,20 +476,35 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 		select {
 		case _, ok := <-evs:
 			if !ok {
-				return zero, &Error{Code: ErrTimeout.Code, Retryable: true, Message: "task watch closed"}
+				// The watcher stopped. If the caller's own context ended, that
+				// is the branch below and gets its answer; otherwise the
+				// journal read failed, and reporting a retryable TIMEOUT for a
+				// store that is not answering sends the caller back into the
+				// same wait forever (Invariant VIII: a failure is never
+				// invisible).
+				if ctx.Err() == nil {
+					return zero, &Error{
+						Code: ErrWorkerLost.Code, Retryable: true,
+						Message: "task watch stopped: the journal could not be read",
+					}
+				}
+				return zero, awaitCtxErr(ctx)
 			}
 		case <-ctx.Done():
-			// The caller's own cancellation is CANCELLED, not TIMEOUT: they
-			// are different codes in §4.2 because they call for different
-			// things — a timeout is retryable, a cancel is the caller saying
-			// it no longer wants the answer. The task itself keeps running;
-			// stopping it is Cancel's job.
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return zero, &Error{Code: ErrCancelled.Code, Message: ctx.Err().Error()}
-			}
-			return zero, &Error{Code: ErrTimeout.Code, Retryable: true, Message: ctx.Err().Error()}
+			return zero, awaitCtxErr(ctx)
 		}
 	}
+}
+
+// awaitCtxErr is §4.2's two ways for a wait to end: the caller's own
+// cancellation is CANCELLED, not TIMEOUT, because they call for different
+// things — a timeout is retryable, a cancel is the caller saying it no longer
+// wants the answer. The task itself keeps running; stopping it is Cancel's job.
+func awaitCtxErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return &Error{Code: ErrCancelled.Code, Message: ctx.Err().Error()}
+	}
+	return &Error{Code: ErrTimeout.Code, Retryable: true, Message: ctx.Err().Error()}
 }
 
 // Watch replays a task's journal and then follows it.
@@ -549,6 +573,13 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 //
 // NOT_FOUND when the task is not blocked, which is also how two approvals of
 // the same task resolve: the first moves it, the second is told it did not.
+//
+// ponytail: §14's other half is deferred. There is no RequireApproval for a
+// handler to call, no RiskLevel × SideEffectKind gate and no approve endpoint;
+// the only thing that blocks a task in this stage is Invariant XII's
+// interrupted non-idempotent attempt. Add the gate when a capability catalogue
+// exists to classify — until then the two-axis model would be a table of
+// constants nothing reads.
 func Resume(ctx context.Context, f *Fabric, id TaskID) error {
 	if f.st == nil {
 		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
@@ -584,6 +615,11 @@ func Reject(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 // one subject per capability and lets the transport's queue group choose the
 // responder, so there is no scoring step to weigh an affinity in; §21 records
 // it. Submit is the call that gets placement.
+//
+// Nothing on this lane is fenced: there is no lease, so Invariant I does not
+// apply and a reply that arrives after the caller gave up is simply dropped. A
+// request that reaches a worker whose answer is lost has still run. Use Submit
+// for anything that touches a device or spends money.
 func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...CallOption) (O, error) {
 	var zero O
 	spec := CallSpec{Timeout: DefaultCallTimeout}

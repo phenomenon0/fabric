@@ -101,6 +101,13 @@ type Worker struct {
 type attempt struct {
 	epoch  uint64
 	cancel context.CancelFunc
+	// expires is the lease_until the Assign carried, pushed forward by every
+	// renew the coordinator answers. Zero means the coordinator granted no
+	// deadline, which is what the command lane and the worker's own tests do.
+	expires time.Time
+	// ttl is the lease length inferred from that first grant, so a renew can
+	// extend the deadline without a second field on the wire.
+	ttl time.Duration
 }
 
 func New(cfg Config) *Worker {
@@ -324,13 +331,32 @@ func (w *Worker) Heartbeat(ctx context.Context, now time.Time) error {
 // that — nothing is aborted, because giving up a lease the coordinator still
 // thinks is held would free the row for a second worker while the first is
 // still running the handler.
+//
+// An expired lease is the exception, and it is the one case a transport failure
+// still has to act on: past lease_until the coordinator's reaper has already
+// requeued the task, so the row belongs to somebody else and this handler is
+// producing a second side effect (Invariant XII), not just a doomed result.
+// The worker holds the grant, so it can see that without being told.
 func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
+	type ref struct {
+		id    string
+		epoch uint64
+	}
 	w.mu.Lock()
 	leases := make([]*fabricv0.LeaseRef, 0, len(w.held))
+	var expired []ref
 	for id, a := range w.held {
+		if !a.expires.IsZero() && !now.Before(a.expires) {
+			expired = append(expired, ref{id, a.epoch})
+			continue
+		}
 		leases = append(leases, &fabricv0.LeaseRef{TaskId: id, Epoch: a.epoch})
 	}
 	w.mu.Unlock()
+	for _, e := range expired {
+		w.log.Warn("fabric/worker: lease expired", "task", e.id, "epoch", e.epoch)
+		w.abort(e.id, e.epoch)
+	}
 	if len(leases) == 0 {
 		return
 	}
@@ -354,6 +380,20 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 	for _, l := range leases {
 		sent[l.GetTaskId()] = l.GetEpoch()
 	}
+	lost := make(map[string]bool, len(ack.GetLost()))
+	for _, id := range ack.GetLost() {
+		lost[id] = true
+	}
+	// Every lease the coordinator did not name is still ours for another TTL.
+	w.mu.Lock()
+	for _, l := range leases {
+		a := w.held[l.GetTaskId()]
+		if lost[l.GetTaskId()] || a == nil || a.epoch != l.GetEpoch() || a.ttl <= 0 {
+			continue
+		}
+		a.expires = now.Add(a.ttl)
+	}
+	w.mu.Unlock()
 	for _, id := range ack.GetLost() {
 		// Abort the attempt this renew was about, not "whatever is held under
 		// that id now": between marshalling the Renew and reading its ack the
@@ -481,8 +521,13 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 // the ACK and the first line of the handler still finds the task.
 func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	ctx, cancel := context.WithCancel(w.ctx)
+	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
+	if lu := a.GetLeaseUntil(); lu.IsValid() {
+		at.expires = lu.AsTime()
+		at.ttl = at.expires.Sub(w.now())
+	}
 	w.mu.Lock()
-	w.held[a.GetTaskId()] = &attempt{epoch: a.GetEpoch(), cancel: cancel}
+	w.held[a.GetTaskId()] = at
 	w.mu.Unlock()
 	w.wg.Add(1)
 	go func() {

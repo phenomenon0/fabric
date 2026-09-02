@@ -253,8 +253,13 @@ func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
 
 // Workers returns every known worker; placement filters the dead ones by
 // last_heartbeat_at, so they are not deleted here.
+//
+// Ordered by worker_id because §8's sort is stable: without a deterministic
+// scan order, two workers that score equally are placed in whatever order
+// SQLite happened to return, and the same fabric makes different placements
+// from the same state.
 func (s *Store) Workers() ([]*Worker, error) {
-	rows, err := s.r.Query(`SELECT worker_id,node,boot_id,advert,total_json,last_heartbeat_at,draining FROM workers`)
+	rows, err := s.r.Query(`SELECT worker_id,node,boot_id,advert,total_json,last_heartbeat_at,draining FROM workers ORDER BY worker_id`)
 	if err != nil {
 		return nil, err
 	}

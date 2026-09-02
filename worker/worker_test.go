@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
@@ -471,6 +472,87 @@ func (h *harness) assignFree(task, payload string, epoch, coordEpoch uint64) *fa
 	b, err := proto.Marshal(&fabricv0.Assign{
 		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
 		Task: &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
+	})
+	if err != nil {
+		h.t.Fatalf("marshal assign: %v", err)
+	}
+	rb, err := h.b.Request(context.Background(), bus.SubjAssign("home", h.w.ID()), b, time.Second)
+	if err != nil {
+		h.t.Fatalf("assign: %v", err)
+	}
+	var ack fabricv0.AssignAck
+	if err := proto.Unmarshal(rb, &ack); err != nil {
+		h.t.Fatalf("ack: %v", err)
+	}
+	return &ack
+}
+
+// The coordinator's fence stops a lost lease's WRITES, but nothing stops its
+// WORK: a worker whose renews are failing at the transport never hears the
+// refusal, and past lease_until the reaper has already handed the task to
+// somebody else. Two handlers then run the same non-idempotent attempt at once
+// (Invariant XII), which is the one failure no fenced UPDATE can undo. The
+// grant is on the Assign, so the worker can enforce it without being told.
+func TestAnExpiredLeaseStopsTheHandlerEvenWhenRenewsCannotBeSent(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("doomed", false)
+
+	base := time.Now()
+	if ack := h.assignLeased("T", "doomed", 1, 0, base.Add(30*time.Second)); !ack.GetAccepted() {
+		t.Fatalf("assign refused: %v", ack.GetReason())
+	}
+	h.waitEntered("doomed")
+
+	h.renewSub.Unsubscribe() // the coordinator is unreachable from here on
+
+	// Still inside the lease: a failed renew abandons nothing, because the
+	// coordinator still believes this worker holds the row.
+	h.w.RenewAll(context.Background(), base.Add(10*time.Second))
+	if err := h.taskCtx("doomed").Err(); err != nil {
+		t.Fatalf("handler cancelled while its lease was still valid: %v", err)
+	}
+
+	// Past lease_until the row is gone whether or not this worker was told.
+	h.w.RenewAll(context.Background(), base.Add(31*time.Second))
+	h.waitDone()
+	if err := h.taskCtx("doomed").Err(); err == nil {
+		t.Error("the handler is still running past lease_until; the reaper has already " +
+			"placed this task on another worker")
+	}
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Errorf("ledger holds %d after the lease expired, want 0", got)
+	}
+}
+
+// And a renew that IS answered pushes the deadline forward, or every task
+// longer than one lease would be killed by its own worker.
+func TestARenewedLeaseIsNotExpiredByItsOwnWorker(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("long", false)
+
+	base := time.Now()
+	h.assignLeased("T", "long", 1, 0, base.Add(30*time.Second))
+	h.waitEntered("long")
+
+	h.w.RenewAll(context.Background(), base.Add(10*time.Second)) // granted: not in Lost
+	h.w.RenewAll(context.Background(), base.Add(35*time.Second)) // past the ORIGINAL lease_until
+
+	if err := h.taskCtx("long").Err(); err != nil {
+		t.Fatalf("a renewed lease was expired by its own worker: %v", err)
+	}
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Errorf("ledger holds %d, want 1: the renewed attempt is still running", got)
+	}
+}
+
+// assignLeased is assign with the lease grant §8 puts on every Assign.
+func (h *harness) assignLeased(task, payload string, epoch, coordEpoch uint64, until time.Time) *fabricv0.AssignAck {
+	h.t.Helper()
+	b, err := proto.Marshal(&fabricv0.Assign{
+		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
+		LeaseUntil: timestamppb.New(until),
+		Task:       &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
+		Reserve:    &fabricv0.Resources{Units: oneCPU},
 	})
 	if err != nil {
 		h.t.Fatalf("marshal assign: %v", err)

@@ -122,11 +122,17 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 	// herding; add that when there are more than three interchangeable nodes.
 
 	for _, cd := range cands {
+		// The lease runs from the grant, not from the top of the cycle: every
+		// candidate ahead of this one could have burned assignTimeout refusing,
+		// and a lease dated from cycle start would hand this worker a lease
+		// already seconds into its 30 s — shortening, silently and only under
+		// load, the very window Invariant I depends on.
+		grant := c.now()
 		epoch := t.LeaseEpoch + 1
 		b, err := proto.Marshal(&fabricv0.Assign{
 			TaskId:     t.ID,
 			Epoch:      epoch,
-			LeaseUntil: timestamppb.New(now.Add(LeaseTTL)),
+			LeaseUntil: timestamppb.New(grant.Add(LeaseTTL)),
 			Task: &fabricv0.Envelope{
 				Id:         t.ID,
 				Kind:       fabricv0.Kind_TASK,
@@ -135,7 +141,7 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 				SchemaFp:   t.RequestFP,
 				Payload:    t.Request,
 				PayloadRef: t.RequestRef,
-				SentAt:     timestamppb.New(now),
+				SentAt:     timestamppb.New(grant),
 			},
 			Reserve:    &fabricv0.Resources{Units: t.Requires},
 			CoordEpoch: c.epoch,
@@ -165,7 +171,7 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 		}
 
 		// LEASE only after the ACK, with the epoch the worker was told (§8).
-		got, err := c.st.Lease(now, t.ID, cd.w.ID, now.Add(LeaseTTL), t.Requires)
+		got, err := c.st.Lease(grant, t.ID, cd.w.ID, grant.Add(LeaseTTL), t.Requires)
 		if errors.Is(err, store.ErrLeaseLost) {
 			// The row moved between Eligible and here — a cancel. The worker
 			// has already reserved, so it has to be told to let go.
@@ -181,6 +187,10 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 			// write, so say so and let the reaper clean up in one lease.
 			c.log.Error("fabric/sched: epoch drift", "task", t.ID, "told", epoch, "granted", got)
 			c.cancel(ctx, cd.w.ID, t.ID, epoch, "epoch drift")
+			// Not placed: the worker holds an epoch that fails every fenced
+			// write, so counting it against this worker's capacity would
+			// reserve for an attempt that cannot commit.
+			return false, nil
 		}
 		if reserved[cd.w.ID] == nil {
 			reserved[cd.w.ID] = map[string]int64{}

@@ -910,3 +910,108 @@ func TestCloseLeavesNoWALSidecars(t *testing.T) {
 		}
 	}
 }
+
+// The reaper fails every lease a dead worker held in ONE transaction, so its
+// jitter has to be per row. An expression evaluated once per statement gives
+// the whole set the same not_before, and the herd that just lost its worker
+// becomes admissible in the same cycle and lands together on whatever replaced
+// it — the failure the jitter exists to prevent, invisible in a single-task
+// test because one row is one draw either way.
+func TestTheReaperJittersEveryRowSeparately(t *testing.T) {
+	s := open(t)
+	const n = 20
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = submit(t, s, Submission{Idempotent: true, MaxAttempts: 3})
+		mustAdmit(t, s, ids[i])
+		if _, err := s.Lease(t0, ids[i], "omen/dead", t0.Add(30*time.Second), nil); err != nil {
+			t.Fatalf("lease: %v", err)
+		}
+	}
+	expiry := t0.Add(31 * time.Second)
+	if reaped, err := s.Reap(expiry); err != nil {
+		t.Fatalf("reap: %v", err)
+	} else if len(reaped) != n {
+		t.Fatalf("reaped %d, want %d: one dead worker, one transaction", len(reaped), n)
+	}
+
+	seen := map[int64]int{}
+	lo, hi := expiry.Add(900*time.Millisecond), expiry.Add(1100*time.Millisecond)
+	for _, id := range ids {
+		got := mustGet(t, s, id)
+		if got.NotBefore.Before(lo) || got.NotBefore.After(hi) {
+			t.Fatalf("not_before = %v, outside attempt⁴ s ± 10 %% [%v,%v]", got.NotBefore, lo, hi)
+		}
+		seen[got.NotBefore.UnixMilli()]++
+	}
+	// 20 draws over a 200 ms band: the odds of one value winning all of them by
+	// chance are nil, so a single bucket means the expression was evaluated
+	// once for the statement rather than once per row.
+	if len(seen) < 2 {
+		t.Fatalf("all %d reaped tasks share one not_before; the whole herd retries in the "+
+			"same cycle and stampedes whichever worker replaced the dead one", n)
+	}
+}
+
+// Backoff is the same curve on the non-crash path (a retryable failure), and it
+// carries the same jitter for the same reason: a batch that failed together —
+// one model that OOMs, one API that 429s — must not come back together.
+func TestBackoffIsTheAttemptCurveWithJitter(t *testing.T) {
+	for _, attempt := range []int64{0, 1, 2, 3} {
+		want := attempt
+		if want < 1 {
+			want = 1
+		}
+		base := time.Duration(want*want*want*want) * time.Second
+		lo, hi := time.Duration(float64(base)*0.9), time.Duration(float64(base)*1.1)
+		seen := map[time.Duration]bool{}
+		for i := 0; i < 20; i++ {
+			d := Backoff(attempt)
+			if d < lo || d > hi {
+				t.Fatalf("Backoff(%d) = %v, want within [%v,%v] (attempt⁴ s ± 10 %%)",
+					attempt, d, lo, hi)
+			}
+			seen[d] = true
+		}
+		if len(seen) < 2 {
+			t.Errorf("Backoff(%d) returned one value in 20 calls; without jitter every task "+
+				"that failed in the same second retries in the same second", attempt)
+		}
+	}
+}
+
+// LEASE is guarded by state='eligible' and nothing else — no epoch, no owner —
+// because the epoch it fences with is the one it is about to mint. That guard
+// is the only thing standing between a cancel and a lease: Cancel does not
+// wait for a cycle, so it lands in the gap between the placement pass reading
+// an eligible row and granting it. Without the predicate the coordinator would
+// hand a worker a task the caller has already been told is cancelled.
+func TestALeaseCannotLandOnATaskThatWasJustCancelled(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true, MaxAttempts: 3})
+	mustAdmit(t, s, id)
+
+	if err := s.Cancel(t0, id, "operator changed their mind"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if _, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), map[string]int64{"cpu_milli": 1000}); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Lease on a cancelled task = %v, want ErrLeaseLost", err)
+	}
+
+	got := mustGet(t, s, id)
+	if got.State != "cancelled" {
+		t.Errorf("state = %q after the refused lease, want cancelled: the failed LEASE must "+
+			"not move the row", got.State)
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() || got.LeaseEpoch != 0 {
+		t.Errorf("owner=%q until=%v epoch=%d; a refused lease mints nothing and reserves "+
+			"nothing, or the worker holds capacity for work that will never run",
+			got.LeaseOwner, got.LeaseUntil, got.LeaseEpoch)
+	}
+	if got.Attempt != 0 {
+		t.Errorf("attempt = %d, want 0: nothing ran", got.Attempt)
+	}
+	if n := countEvents(t, s, id, "ASSIGNED"); n != 0 {
+		t.Errorf("%d ASSIGNED events on a task that was never leased", n)
+	}
+}

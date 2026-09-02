@@ -361,7 +361,7 @@ CREATE TABLE IF NOT EXISTS task_events (
   seq         INTEGER NOT NULL,
   ts          INTEGER NOT NULL,
   epoch       INTEGER NOT NULL,
-  type        TEXT NOT NULL,      -- SUBMITTED ADMITTED ASSIGNED STARTED PROGRESS RENEWED COMPLETED FAILED BLOCKED RESUMED CANCELLED LEASE_EXPIRED
+  type        TEXT NOT NULL,      -- SUBMITTED ADMITTED ASSIGNED STARTED PROGRESS RENEWED COMPLETED FAILED BLOCKED RESUMED CANCELLED LEASE_EXPIRED HELD
   payload_json TEXT,
   dedupe_key  TEXT,
   PRIMARY KEY (task_id, seq)
@@ -1071,3 +1071,16 @@ Same stage, second pass. Everything here was already in the code after round 1 a
 | §4 `Config` | `Node`, `Cell`, `Bus`, `Store`, `Resources`, `MaxConcurrency` | plus `Now func() time.Time` (nil = `time.Now`) and `Log *slog.Logger` (nil = `slog.Default`) | §16's lease is 30 s and §5.3 already takes `now` as a parameter in all seven statements; a test that cannot move the clock either sleeps 30 s or does not test expiry. `Log` is the §18 "no logging framework beyond slog" line made reachable — without it a library writes to the host program's default logger with no way to redirect it. |
 | §18 layout | `internal/fp/` | plus `internal/res/` | `Fits`/`Sub`/`Add`/`Frac` are asked by `store`, `sched` and `worker`, none of which can import the root package (it imports them). The alternative is three copies of the arithmetic that decides double-booking. `fabric.Resources` stays the public type and delegates. |
 | §5.2 `events` | an append-only journal, no retention stated | still no retention; the ceiling is marked in `store/events.go` | Disclosed rather than half-built: a task writes ~6 rows and nothing prunes them, so the table grows with total work done, not with work in flight. The prune is a `DELETE … WHERE ts < ?` over finalized tasks and wants a phase that also has the `/tasks` HTTP surface to expose it. |
+
+### 2026-09-01 — phase 1 stage 1, round 3 (review fixes)
+
+Same stage, third pass. Everything here was forced by a review finding against the round-2 code. No `.proto` file, `frozen.binpb` or fingerprint moved.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §4 `Submit` | silent about a capability nobody provides | fails fast with `NO_WORKER` (retryable) instead of queueing the task | The `request_fp` a task is submitted with only exists on a live advert, so a submit for an unprovided capability has no fingerprint to record and could never be placed. Queueing it would hold a `max_pending` slot and a budget charge until a worker that may never exist registers; the error is retryable, so a caller that expects one to appear can retry. |
+| §8 RESERVE | the lease is `now + LeaseTTL` where `now` is the cycle's timestamp | the lease runs from the grant: `LeaseUntil` and the `LEASE` row are dated when the accepting candidate answered | The candidate walk costs up to `assignTimeout` (2 s) per refusal, so a lease dated from the top of the cycle is short by however long the walk took — and shortest exactly when the cluster is busiest. The worker renews at a third of the TTL it was told (§16), so the shortfall fires the fence on live work. |
+| §5.3 / §9.2 | the worker learns a lease is gone only from `RenewAck.lost` | the worker also enforces `Assign.lease_until` locally: a held attempt past its deadline is aborted on the next renew tick whether or not the renew reaches the coordinator | The one failure the worker must act on alone. A partitioned worker gets no ack, so nothing tells it to stop, while the coordinator's reaper has already expired the lease and (Invariant XII) may have blocked or retried the task. `lease_until` is on the wire already; the renew extends the deadline by the TTL the first grant implied. |
+| §4 `Await` | the journal watch closing is indistinguishable from the task ending | a watch that stops while the caller's context is live returns `WORKER_LOST` (retryable) | The channel closes on a store read failure too, and returning "finished, no result" for a database that stopped answering is the invisible failure §0 forbids. |
+| §8.5 correction | "corrected from actual on completion" | plus the ceiling: the correction lands on whatever window is current when the task completes | A task that outlives its budget window has its estimate charged to one window and its correction applied to the next. Bounded by one estimate per long task and marked in `store/tasks.go`; the fix is a `charged_window_at` column, which is a migration this stage does not need. |
+| §5.2 `events.type` | the comment listed twelve of the thirteen types | `HELD` listed too | Documentation-only: round 2 added the `HELD` row without adding it to the enum comment, and that comment is what an implementer reads to know the vocabulary. |
