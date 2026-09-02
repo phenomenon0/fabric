@@ -11,6 +11,7 @@
 # read its output rather than its status.
 check:
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; }
+	go mod tidy -diff
 	go vet ./...
 	go test -race -count=1 ./...
 

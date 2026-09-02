@@ -1,8 +1,11 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/phenomenon0/fabric"
 )
 
 // -adapters is what decides whether this process is an ollama node or a
@@ -86,6 +89,48 @@ func TestOpenAIVRAMFlagTakesTheSameSuffixesAsResources(t *testing.T) {
 			}
 			if got != c.want {
 				t.Errorf("vramBytes(%q) = %d, want %d", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// The two flags have to agree, and the failure they cause when they do not is
+// invisible: §8's filter is Fits(total-reserved, need), so a per-call
+// reservation larger than the node's declared capacity is refused on every
+// cycle forever. The worker heartbeats, advertises and is never placed on —
+// which an operator reads as "the fabric lost my node", not as "my two flags
+// disagree". So the check has to fail at startup, and it has to fail for an
+// under-declared card as well as an undeclared one.
+func TestAVRAMReservationLargerThanTheCardIsRefusedAtStartup(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		oai   int64
+		total fabric.Resources
+		wantE bool
+	}{
+		{name: "unset on unified memory", oai: 0, total: fabric.Resources{"cpu_milli": 16000}},
+		{name: "declared and covered", oai: 16 << 30, total: fabric.Resources{"vram_bytes": 24 << 30}},
+		{name: "exactly the card", oai: 24 << 30, total: fabric.Resources{"vram_bytes": 24 << 30}},
+		{name: "declared nowhere", oai: 16 << 30, total: fabric.Resources{"cpu_milli": 16000}, wantE: true},
+		{name: "bigger than the card", oai: 16 << 30, total: fabric.Resources{"vram_bytes": 8 << 30}, wantE: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkVRAM(c.oai, c.total)
+			if !c.wantE {
+				if err != nil {
+					t.Fatalf("checkVRAM(%d, %v) = %v, want it accepted", c.oai, c.total, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("checkVRAM(%d, %v) accepted a reservation §8 would refuse every task for",
+					c.oai, c.total)
+			}
+			// Both numbers, because the operator has to know which one to move.
+			if !strings.Contains(err.Error(), "-resources") ||
+				!strings.Contains(err.Error(), strconv.FormatInt(c.oai, 10)) ||
+				!strings.Contains(err.Error(), strconv.FormatInt(c.total["vram_bytes"], 10)) {
+				t.Errorf("error %v, want it to name -resources and both numbers", err)
 			}
 		})
 	}

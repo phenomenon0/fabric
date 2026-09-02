@@ -175,6 +175,22 @@ func vramBytes(s string) (int64, error) {
 	return r["vram_bytes"], nil
 }
 
+// checkVRAM refuses a per-call reservation this node has not declared capacity
+// for. §8's filter is Fits(total-reserved, need), so it refuses every task
+// whenever need exceeds total — a missing vram_bytes is only the loudest case of
+// that, and `-openai.vram 16GiB -resources vram_bytes=8GiB` produces the
+// identical symptom: a worker that comes up healthy, heartbeats, advertises its
+// models and is never placed on, which looks exactly like a fabric that lost it.
+// Both numbers are in the message because the fix is to change one of them.
+func checkVRAM(oaiBytes int64, total fabric.Resources) error {
+	if oaiBytes > total["vram_bytes"] {
+		return fmt.Errorf("-openai.vram reserves %d bytes per call but -resources declares only %d "+
+			"vram_bytes, so placement would refuse every llm.generate on this node",
+			oaiBytes, total["vram_bytes"])
+	}
+	return nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fabric-worker:", err)
@@ -229,14 +245,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// A per-call reservation against capacity the node never declared is a node
-	// §8's filter refuses every task on: the filter reads a missing key as
-	// zero, so this worker would come up healthy, heartbeat, advertise its
-	// models and never be placed on. Caught here rather than left to look like
-	// a placement bug.
-	if oaiBytes > 0 && total["vram_bytes"] == 0 {
-		return fmt.Errorf("-openai.vram reserves %d bytes per call but -resources declares no vram_bytes, "+
-			"so placement would refuse every llm.generate on this node", oaiBytes)
+	if err := checkVRAM(oaiBytes, total); err != nil {
+		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

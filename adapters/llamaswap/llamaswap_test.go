@@ -723,3 +723,57 @@ func TestAWedgedLlamaSwapEventuallyStopsClaimingResidency(t *testing.T) {
 		}
 	}
 }
+
+// The give-up is reported exactly once — on the probeGiveUp-th failed probe —
+// so if the publish carrying it fails, nothing retries it: refresh has no
+// further change to report until residency moves, and a proxy that is down
+// never moves its residency. The advert would keep claiming a model is in the
+// VRAM of a server that is gone, which is +50 on every placement for as long as
+// the worker heartbeats. So a failed publish is owed, not dropped.
+//
+// The twin of adapters/openai's test, because the two adapters have the same
+// ticker and the fleet routes to whichever of them lies.
+func TestAFailedReAdvertiseIsRetriedOnTheNextTick(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	a := testAdapter(t, ctx, f, s.URL, conf)
+	var calls int
+	fail := true
+	a.publish = func() error {
+		calls++
+		if fail {
+			return errors.New("nats: no responders")
+		}
+		return nil
+	}
+	s.Close()
+
+	pending := false
+	for i := 1; i < probeGiveUp; i++ {
+		pending = a.tick(ctx, pending)
+		if calls != 0 || pending {
+			t.Fatalf("tick %d published %d times (pending=%v) before the give-up", i, calls, pending)
+		}
+	}
+	if pending = a.tick(ctx, pending); calls != 1 {
+		t.Fatalf("the give-up tick published %d times, want 1", calls)
+	}
+	if !pending {
+		t.Fatal("a failed re-advertise was dropped, so this node keeps claiming residency on a " +
+			"proxy that is gone until residency moves — which it never will")
+	}
+	fail = false
+	if pending = a.tick(ctx, pending); calls != 2 {
+		t.Fatalf("the tick after a failed publish published %d times, want a retry", calls)
+	}
+	if pending {
+		t.Error("a successful re-advertise stayed owed, so this adapter republishes its whole " +
+			"advert every tick from here on")
+	}
+	if pending = a.tick(ctx, pending); calls != 2 || pending {
+		t.Errorf("after the retry landed, publishes=%d pending=%v; want the ticker quiet again", calls, pending)
+	}
+}

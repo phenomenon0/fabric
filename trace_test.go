@@ -108,3 +108,54 @@ func TestAnUntracedSubmitCarriesNoTrace(t *testing.T) {
 		t.Fatal("the handler never reported its traceparent")
 	}
 }
+
+// The Command lane carries the trace too, and it is the lane where a broken
+// propagator is hardest to notice: Do is synchronous, so the caller's span is
+// still open while the handler runs and a trace that restarts at the worker
+// still renders as a complete-looking pair of traces. §10 gives the envelope
+// its own carrier for exactly this, and it is a separate code path from the
+// task lane's — the task's trace is written into the ledger row at Submit
+// (fabric.go), the Command's onto the envelope at send (objects.go), and
+// neither one exercises the other.
+func TestACommandCarriesTheCallersTraceToTheHandler(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := open(t)
+
+	got := make(chan string, 1)
+	err := fabric.Provide(f, fabric.Capability{
+		Name: "test.tracedcmd", Idempotent: true, Requires: fabric.Resources{"cpu_milli": 1000},
+	}, func(hctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		got <- telemetry.Inject(hctx)["traceparent"]
+		return in, nil
+	})
+	if err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30},
+		SpanID:     trace.SpanID{0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38},
+		TraceFlags: trace.FlagsSampled,
+	})
+	traced := trace.ContextWithSpanContext(ctx, sc)
+	want := telemetry.Inject(traced)["traceparent"]
+	if want == "" {
+		t.Fatal("the propagator injected no traceparent for a valid sampled span context")
+	}
+
+	if _, err := fabric.Do[*fabricv0.Envelope](traced, f, "test.tracedcmd",
+		&fabricv0.Envelope{Id: "cmd"}); err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	select {
+	case have := <-got:
+		if have != want {
+			t.Errorf("the command handler ran under traceparent %q, want the caller's %q: the call "+
+				"is two traces, so the time spent on the wire cannot be joined to the time spent working",
+				have, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("the handler never reported its traceparent")
+	}
+}

@@ -72,6 +72,10 @@ type adapter struct {
 	log    *slog.Logger
 	models []Model
 	vram   map[string]int64 // model name -> its reservation
+	// publish is a.provide, replaced only by tests. poll's retry is the one
+	// path here whose behaviour is defined by a *failed* publish, and
+	// fabric.ProvideAll against a live fabric cannot be made to fail.
+	publish func() error
 
 	mu     sync.Mutex
 	loaded map[string]bool
@@ -137,6 +141,7 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 		cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}, log: cfg.Log,
 		vram: map[string]int64{}, loaded: map[string]bool{},
 	}
+	a.publish = a.provide
 	for _, m := range models {
 		size, err := reserve(m)
 		if err != nil {
@@ -232,24 +237,31 @@ func (a *adapter) poll(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			changed, err := a.refresh(ctx)
-			if err != nil {
-				a.log.Warn("fabric/llamaswap: residency", "url", a.cfg.URL, "err", err)
-			}
-			// pending is the retry: refresh reports a change once, on the tick
-			// it happens, so a publish that fails on that tick would leave the
-			// last residency claim on the wire until residency moved again.
-			if !changed && !pending {
-				continue
-			}
-			if err := a.provide(); err != nil {
-				pending = true
-				a.log.Error("fabric/llamaswap: re-advertise", "err", err)
-			} else {
-				pending = false
-			}
+			pending = a.tick(ctx, pending)
 		}
 	}
+}
+
+// tick is one iteration of poll, and it returns whether a publish is still
+// owed. Split from the ticker so the retry can be tested without waiting out
+// refreshEvery of real time — the thing being checked is what happens on the
+// tick *after* a failure, which a clock cannot say anything about.
+func (a *adapter) tick(ctx context.Context, pending bool) bool {
+	changed, err := a.refresh(ctx)
+	if err != nil {
+		a.log.Warn("fabric/llamaswap: residency", "url", a.cfg.URL, "err", err)
+	}
+	// pending is the retry: refresh reports a change once, on the tick it
+	// happens, so a publish that fails on that tick would leave the last
+	// residency claim on the wire until residency moved again.
+	if !changed && !pending {
+		return false
+	}
+	if err := a.publish(); err != nil {
+		a.log.Error("fabric/llamaswap: re-advertise", "err", err)
+		return true
+	}
+	return false
 }
 
 // running is llama-swap's GET /running.

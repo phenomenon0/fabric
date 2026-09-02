@@ -152,7 +152,12 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node + "/" + boot, Node: cfg.Node,
 		BootID: boot, Total: cfg.Resources, Objects: obj,
 		MaxConcurrency: uint32(cfg.MaxConcurrency),
-		Interval:       worker.RenewEvery, Now: cfg.Now, Log: cfg.Log,
+		// HeartbeatEvery, not RenewEvery: Interval drives both, and §6's advert
+		// bucket has a 15 s TTL — announcing every 10 s survives no lost
+		// heartbeat at all, so one reconnect backoff takes a live worker out of
+		// placement. The price is renewing twice as often as the lease needs,
+		// which is one batched request per worker per tick (worker.go:27).
+		Interval: worker.HeartbeatEvery, Now: cfg.Now, Log: cfg.Log,
 	})
 	if err := f.w.Serve(f.ctx); err != nil {
 		f.Close()
@@ -398,6 +403,15 @@ func capProto(cap Capability, zi, zo proto.Message) *fabricv0.Capability {
 		},
 	}
 }
+
+// Advert is what this node last published into §6's bucket: the capability list
+// placement filters and scores against.
+//
+// Exported because it is the only artefact that answers "what does the fabric
+// actually see?". An adapter that recomputes its attrs on a ticker (§8.2's
+// residency) can check its own caps() forever and still have published
+// something else; a test that reads caps() back is asserting on its own input.
+func (f *Fabric) Advert() *fabricv0.Advert { return f.w.Advert() }
 
 // advertise heartbeats immediately: a Submit on the next line has to be able to
 // find the capability, and waiting for the heartbeat tick would make that a

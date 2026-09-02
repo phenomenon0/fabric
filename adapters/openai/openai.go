@@ -89,6 +89,11 @@ type adapter struct {
 	f    *fabric.Fabric
 	http *http.Client
 
+	// publish is a.provide, replaced only by tests. poll's retry is the one
+	// path in this package whose behaviour is defined by a *failed* publish,
+	// and fabric.ProvideAll against a live fabric cannot be made to fail.
+	publish func() error
+
 	mu sync.Mutex
 	// models is the last list the server answered with; it survives a failed
 	// probe so a restarting server keeps its names. fails counts consecutive
@@ -122,12 +127,13 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		cfg.Log = slog.Default()
 	}
 	a := &adapter{cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}}
+	a.publish = a.provide
 	if _, err := a.refresh(ctx); err != nil {
 		return err
 	}
 	models, _ := a.snapshot()
 	cfg.Log.Info("fabric/openai: serving", "server", cfg.Server, "url", cfg.URL, "models", models)
-	if err := fabric.ProvideAll(f, a.caps(), a.generate); err != nil {
+	if err := a.provide(); err != nil {
 		return err
 	}
 	go a.poll(ctx)
@@ -147,25 +153,38 @@ func (a *adapter) poll(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			changed, err := a.refresh(ctx)
-			if err != nil {
-				a.cfg.Log.Warn("fabric/openai: listing models", "url", a.cfg.URL, "err", err)
-			}
-			// pending is the retry: refresh reports a change exactly once, on
-			// the tick it happens, so a publish that fails on that one tick
-			// would leave `loaded=true` on the wire for a dead server until the
-			// model list happened to move again — the failure this ticker
-			// exists to end.
-			if !changed && !pending {
-				continue
-			}
-			perr := fabric.ProvideAll(a.f, a.caps(), a.generate)
-			pending = perr != nil
-			if pending {
-				a.cfg.Log.Error("fabric/openai: re-advertise", "err", perr)
-			}
+			pending = a.tick(ctx, pending)
 		}
 	}
+}
+
+// tick is one iteration of poll, and it returns whether a publish is still
+// owed. Split from the ticker so the retry can be tested without waiting out
+// refreshEvery of real time — the thing being checked is what happens on the
+// tick *after* a failure, which a clock cannot say anything about.
+func (a *adapter) tick(ctx context.Context, pending bool) bool {
+	changed, err := a.refresh(ctx)
+	if err != nil {
+		a.cfg.Log.Warn("fabric/openai: listing models", "url", a.cfg.URL, "err", err)
+	}
+	// pending is the retry: refresh reports a change exactly once, on the tick
+	// it happens, so a publish that fails on that one tick would leave
+	// `loaded=true` on the wire for a dead server until the model list happened
+	// to move again — the failure this ticker exists to end.
+	if !changed && !pending {
+		return false
+	}
+	if perr := a.publish(); perr != nil {
+		a.cfg.Log.Error("fabric/openai: re-advertise", "err", perr)
+		return true
+	}
+	return false
+}
+
+// provide republishes the whole advert: one capability per model, told apart by
+// attrs. §8's filter picks between them and §8.1's score prefers a resident one.
+func (a *adapter) provide() error {
+	return fabric.ProvideAll(a.f, a.caps(), a.generate)
 }
 
 // refresh re-reads GET /v1/models and reports whether the advert has to be

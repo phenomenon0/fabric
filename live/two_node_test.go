@@ -6,11 +6,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -95,6 +97,9 @@ type fleet struct {
 	// and a failure about omen that prints the Mac's log names the wrong
 	// machine.
 	omenLog string
+	// assigns is the coordinator's own placement log. The ledger cannot answer
+	// the question it answers; see assignLog.
+	assigns *assignLog
 
 	macModel, omenModel string
 }
@@ -125,6 +130,16 @@ func setup(t *testing.T) *fleet {
 		t.Fatalf("port 4222 is not free on omen, so this test's coordinator cannot listen: %v\nss -ltnp:\n%s", err, out)
 	} else {
 		ln.Close()
+	}
+	// depths-mac gets MustIdle; omen needs the same precondition and cannot get
+	// it from the port check above. A worker left behind by a previous run
+	// keeps its NATS connection to a coordinator that is gone, so 4222 is free,
+	// but it is still subscribed for node "omen" against the same cell and
+	// still holds a llama-swap slot — the next run then has two omen workers
+	// and the placement split it measures is meaningless.
+	if out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("omen already runs a fabric-worker this suite did not start, and it will answer for "+
+			"node omen in this run:\n%s\nstop it first: pkill -f fabric-worker-linux-amd64", out)
 	}
 	out, err := exec.Command("curl", "-sf", "--max-time", "5", swapURL+"/running").CombinedOutput()
 	if err != nil {
@@ -162,9 +177,11 @@ func setup(t *testing.T) *fleet {
 		t.Fatalf("embedded NATS on 0.0.0.0:4222: %v", err)
 	}
 	dbPath := filepath.Join(dir, "fabric.db")
+	assigns := &assignLog{Handler: slog.Default().Handler(), rec: &assignRecs{}}
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "fabricd-live", Cell: liveCell, Store: dbPath,
 		Objects: filepath.Join(dir, "objects"), Bus: b,
+		Log: slog.New(assigns),
 	})
 	if err != nil {
 		b.Close()
@@ -182,7 +199,7 @@ func setup(t *testing.T) *fleet {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	fl := &fleet{f: f, db: db, mac: mac, omenLog: filepath.Join(dir, "omen-worker.log")}
+	fl := &fleet{f: f, db: db, mac: mac, omenLog: filepath.Join(dir, "omen-worker.log"), assigns: assigns}
 
 	// The same cleanliness assertion depths-mac gets, for omen. Registered
 	// before startLocal so it runs after startLocal's own SIGTERM: a worker
@@ -288,6 +305,19 @@ func (fl *fleet) placement(t *testing.T) {
 		}
 	}
 	t.Logf("placement: %d unconstrained tasks split %v, each on its node's resident model", free, split)
+	// §17 row 2a is a claim about *choosing*, and a batch that all went to one
+	// node cannot support it: the loop above passes vacuously for the node that
+	// got nothing, so "every unconstrained task ran its node's resident model"
+	// would be green on a fabric where §8 had stopped considering one of the
+	// two workers entirely. Both nodes advertise a loaded model here, so both
+	// have to be picked at least once.
+	for _, node := range []string{"depths-mac", "omen"} {
+		if split[node] == 0 {
+			t.Errorf("none of the %d unconstrained tasks landed on %s (split %v), so §8 chose "+
+				"between candidates only in one direction and row 2a's residency claim is untested "+
+				"on that node", free, node, split)
+		}
+	}
 
 	type agg struct {
 		done   int
@@ -348,12 +378,14 @@ func (fl *fleet) placement(t *testing.T) {
 		// can be told from one that is really "this node is slow".
 		wall := float64(a.last-a.first) / 1000
 		busy := float64(a.runMS) / 1000
-		// Two different quantities, so they get two names: tok/s_stream is what
-		// one generation runs at (tokens over the summed per-task spans) and
-		// tok/s_node is what the node produced (tokens over its own window).
-		// They differ by the node's concurrency — depths-mac runs 4 at a time,
-		// omen's llama-swap is -np 1 — and §17 row 2b's "per-node tok/s" is the
-		// second one.
+		// Two different quantities, so they get two names. tok/s_stream is
+		// tokens over the summed STARTED->COMPLETED spans of the winning
+		// epochs, which is §21's 2026-09-02 row for §17 2b's "per-node tok/s"
+		// verbatim and the number that describes the hardware. tok/s_node is
+		// tokens over the node's own window — a throughput diagnostic that
+		// moves with the node's concurrency (depths-mac runs several at a time,
+		// omen's llama-swap is -np 1) and with how the queue fed it, so it is
+		// read alongside busy/wall, not reported as row 2b's figure.
 		t.Logf("placement: node=%s completed=%d wall=%.1fs busy=%.1fs busy/wall=%.0f%% completion_tokens=%d tok/s_stream=%.1f tok/s_node=%.1f",
 			node, a.done, wall, busy, 100*busy/wall, a.tokens,
 			float64(a.tokens)/busy, float64(a.tokens)/wall)
@@ -408,16 +440,21 @@ func (fl *fleet) crash(t *testing.T) {
 	// Watched over the tasks that were actually in flight: a LEASE_EXPIRED
 	// somewhere else in the batch would be a different event with a different
 	// clock, and this measurement is "how long after this kill".
-	reapAt := fl.awaitEvent(t, inflight, "LEASE_EXPIRED", sched.LeaseTTL+2*sched.CycleEvery+30*time.Second)
+	reapAt := fl.awaitEvent(t, inflight, "LEASE_EXPIRED", killed, sched.LeaseTTL+2*sched.CycleEvery+30*time.Second)
 	reap := reapAt.Sub(killed)
 	t.Logf("crash: first lease reaped %.1fs after the kill (LeaseTTL %s, cycle %s)",
 		reap.Seconds(), sched.LeaseTTL, sched.CycleEvery)
 	// The lower bound is the invariant, not the upper one: a lease renewed at
-	// most RenewEvery before the kill still has LeaseTTL-RenewEvery left, and
-	// reaping sooner than that would mean the coordinator can steal an attempt
-	// from a worker that is merely slow — which is how the same task ends up
-	// running twice.
-	if floor := sched.LeaseTTL - worker.RenewEvery; reap < floor {
+	// most one worker tick before the kill still has LeaseTTL minus that tick
+	// left, and reaping sooner than that would mean the coordinator can steal
+	// an attempt from a worker that is merely slow — which is how the same task
+	// ends up running twice.
+	//
+	// HeartbeatEvery, not RenewEvery: a worker's single ticker drives both the
+	// advert and the renewal (fabric.go), so renewals land every 5 s and the
+	// guarantee is the tighter 25 s. Using RenewEvery here would accept a reap
+	// 5 s inside the window a live worker is promised.
+	if floor := sched.LeaseTTL - worker.HeartbeatEvery; reap < floor {
 		t.Errorf("a lease was reaped %.1fs after the kill, sooner than the %s a live worker is guaranteed",
 			reap.Seconds(), floor)
 	}
@@ -427,7 +464,14 @@ func (fl *fleet) crash(t *testing.T) {
 	// the same rule against real hardware, and a coordinator that regressed to
 	// 38 s would pass the arithmetic bound while violating the written
 	// criterion.
-	if ceil := 35 * time.Second; reap > ceil {
+	ceil := 35 * time.Second
+	// The margin, not just the pass/fail: a run that reaps at 34.6 s is green
+	// and one bad tick from red, and a number printed only when it fails is a
+	// regression nobody sees coming.
+	t.Logf("crash: reap margin %.1fs under §17 row 1's %s ceiling, %.1fs over the %s floor",
+		(ceil - reap).Seconds(), ceil, (reap - (sched.LeaseTTL - worker.HeartbeatEvery)).Seconds(),
+		sched.LeaseTTL-worker.HeartbeatEvery)
+	if reap > ceil {
 		t.Errorf("the first reap took %.1fs, past §17 row 1's %s for a killed node's work to be re-eligible",
 			reap.Seconds(), ceil)
 	}
@@ -444,6 +488,18 @@ func (fl *fleet) crash(t *testing.T) {
 	if drop > sched.WorkerDeadAfter+time.Second {
 		t.Errorf("depths-mac was still a placement candidate %.1fs after it died, past §6's %s",
 			drop.Seconds(), sched.WorkerDeadAfter)
+	}
+	// And the other side of it, which the ceiling alone does not cover: the
+	// worker heartbeated at most HeartbeatEvery before the kill, so the
+	// earliest §6 may honestly call it dead is WorkerDeadAfter minus that tick.
+	// Dropping sooner means a worker that was merely slow to heartbeat — a
+	// wifi hiccup, a GC pause — loses its place in the fleet, which is the
+	// failure the 15 s window exists to prevent and one a ceiling-only check
+	// would call a fast, healthy fabric.
+	if floor := sched.WorkerDeadAfter - worker.HeartbeatEvery; drop < floor {
+		t.Errorf("depths-mac stopped counting for placement %.1fs after the kill, inside the %s its "+
+			"last heartbeat had bought it: a live worker one late tick from the coordinator would be "+
+			"dropped the same way", drop.Seconds(), floor)
 	}
 
 	// The assertion the drop-out timing above cannot make. watchDead recomputes
@@ -463,6 +519,20 @@ func (fl *fleet) crash(t *testing.T) {
 		t.Errorf("%d task(s) were assigned to %v after it stopped heartbeating at %s: §6 gives a worker "+
 			"%s to be counted dead, and placement went on choosing this one",
 			n, doomed, deadAt.Format(time.RFC3339), sched.WorkerDeadAfter)
+	}
+	// assignedAfter can only see assignments that *landed*: ASSIGNED is written
+	// when the worker acks, so a coordinator that went on picking the corpse
+	// every cycle leaves the ledger untouched — the assign fails, the task goes
+	// back, and the count above is zero while the fleet burns a placement pass
+	// per cycle on a machine that is not there. The coordinator's own log is
+	// the only witness. The slack is one cycle: a pass that started just before
+	// the advert went stale may still be choosing from that snapshot, and
+	// CycleEvery is longer than the budget one pass gets.
+	cutoff := deadAt.Add(sched.CycleEvery)
+	if late := fl.assigns.since(cutoff, doomed); len(late) > 0 {
+		t.Errorf("the coordinator was still trying to place work on %v %s after it went stale — %d "+
+			"attempt(s), first %v: §8's filter kept a dead advert as a candidate",
+			doomed, sched.CycleEvery, len(late), late[0])
 	}
 
 	reaped, inflightReaped := 0, 0
@@ -856,10 +926,16 @@ func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 // on depths-mac and on omen against the brief's "leave both hosts clean, even
 // on failure". Every declared ceiling in this file has to sum to less than 25 m
 // for a hang to fail *inside* the harness, through awaitAll's own t.Fatal with
-// the state histogram. Three of these plus setup's ~2.5 min, crash's 90 s +
-// 65 s + 60 s and stall's 90 s + 45 s comes to about 19 min. Four minutes is
-// still ~3x the slowest drain measured on this fleet (placement, ~80 s).
-const drainBudget = 4 * time.Minute
+// the state histogram, so every step that can block carries one: the two
+// cross-compiles (buildTimeout, 2 min each), the scp (copyTimeout, 2 min), each
+// ssh (sshTimeout, 30 s) and setup's two 15 s advert waits — call setup 7 min in
+// the worst case. Three drains at 3 min, crash's 90 s + 65 s + 60 s and stall's
+// 90 s + 45 s put the declared worst case at about 22 min, inside the 25 m.
+// Three minutes is still ~2x the slowest drain measured on this fleet
+// (placement, ~80 s), and the builds and the copy are why it is not four: at
+// four the declared worst case is ~24 min, which leaves the -timeout no room to
+// be the thing that never fires.
+const drainBudget = 3 * time.Minute
 
 // awaitAll waits for every task to reach a terminal state.
 func (fl *fleet) awaitAll(t *testing.T, ids []fabric.TaskID, budget time.Duration) {
@@ -978,16 +1054,23 @@ func (fl *fleet) assignedAfter(t *testing.T, ids []fabric.TaskID, workers []stri
 }
 
 // awaitEvent returns when one of the tasks first records an event of the given
-// type, and reports the coordinator's own timestamp for it.
-func (fl *fleet) awaitEvent(t *testing.T, ids []fabric.TaskID, typ string, budget time.Duration) time.Time {
+// type at or after `after`, and reports the coordinator's own timestamp for it.
+//
+// The lower bound is not a convenience. The caller measures "how long after the
+// kill", and min(ts) over the whole batch would answer with an event that
+// happened before it — a lease this batch had already lost to something else
+// dates the reap earlier than the kill, and the floor check below then reports
+// a coordinator that steals attempts from live workers when in fact it never
+// touched this one.
+func (fl *fleet) awaitEvent(t *testing.T, ids []fabric.TaskID, typ string, after time.Time, budget time.Duration) time.Time {
 	t.Helper()
 	in, args := inClause(ids)
-	args = append(args, typ)
+	args = append(args, typ, after.UnixMilli())
 	deadline := time.Now().Add(budget)
 	for {
 		var ts sql.NullInt64
 		if err := fl.db.QueryRow(`SELECT min(ts) FROM task_events WHERE task_id IN `+in+
-			` AND type=?`, args...).Scan(&ts); err != nil {
+			` AND type=? AND ts >= ?`, args...).Scan(&ts); err != nil {
 			t.Fatalf("looking for %s: %v", typ, err)
 		}
 		if ts.Valid {
@@ -998,6 +1081,82 @@ func (fl *fleet) awaitEvent(t *testing.T, ids []fabric.TaskID, typ string, budge
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
+}
+
+// assignLog records every placement attempt the coordinator logged, so a test
+// can ask a question the ledger cannot answer: ASSIGNED is written when an
+// assignment is acked, so a coordinator that keeps *choosing* a worker that is
+// gone writes nothing to the ledger at all. sched logs each failed or refused
+// assign with the worker it picked, and that is the only record that a dead
+// advert was still a candidate.
+//
+// It wraps the process logger rather than replacing it: a live run that fails
+// is diagnosed from stderr, and swallowing the coordinator's output to make an
+// assertion possible would trade the failure for the diagnosis.
+type assignLog struct {
+	slog.Handler
+	rec *assignRecs
+}
+
+type assignRecs struct {
+	mu  sync.Mutex
+	all []assignRec
+}
+
+type assignRec struct {
+	at     time.Time
+	msg    string
+	worker string
+}
+
+func (r assignRec) String() string {
+	return r.at.Format(time.RFC3339) + " " + r.msg + " worker=" + r.worker
+}
+
+func (a *assignLog) Handle(ctx context.Context, r slog.Record) error {
+	if strings.HasPrefix(r.Message, "fabric/sched: assign") {
+		got := assignRec{at: r.Time, msg: r.Message}
+		r.Attrs(func(at slog.Attr) bool {
+			if at.Key == "worker" {
+				got.worker = at.Value.String()
+				return false
+			}
+			return true
+		})
+		a.rec.mu.Lock()
+		a.rec.all = append(a.rec.all, got)
+		a.rec.mu.Unlock()
+	}
+	return a.Handler.Handle(ctx, r)
+}
+
+// The recorder has to survive a With: slog's contract is that WithAttrs and
+// WithGroup return a handler, and the obvious embedded-only version returns the
+// *wrapped* one — which silently stops recording the day sched logs through a
+// derived logger, leaving the assertion below green forever.
+func (a *assignLog) WithAttrs(as []slog.Attr) slog.Handler {
+	return &assignLog{Handler: a.Handler.WithAttrs(as), rec: a.rec}
+}
+
+func (a *assignLog) WithGroup(name string) slog.Handler {
+	return &assignLog{Handler: a.Handler.WithGroup(name), rec: a.rec}
+}
+
+// since is the placement attempts on any of these workers at or after t0.
+func (a *assignLog) since(t0 time.Time, workers []string) []assignRec {
+	want := map[string]bool{}
+	for _, w := range workers {
+		want[w] = true
+	}
+	a.rec.mu.Lock()
+	defer a.rec.mu.Unlock()
+	var out []assignRec
+	for _, r := range a.rec.all {
+		if want[r.worker] && !r.at.Before(t0) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // watchDead reports, on the returned channel, the moment a node's last
@@ -1065,13 +1224,22 @@ func inClause(ids []fabric.TaskID) (string, []any) {
 
 // ---- process helpers -----------------------------------------------------
 
+// buildTimeout bounds one cross-compile. Bounded for the same reason every ssh
+// in host_test.go is: a step that can hang for longer than the suite's own
+// -timeout takes the whole run out through go test's panic, where t.Cleanup does
+// not run and both hosts are left with a worker on them. A cold cross-compile of
+// this module is a few seconds; two minutes is a wedged toolchain, not a slow one.
+const buildTimeout = 2 * time.Minute
+
 func build(t *testing.T, goos, goarch, out string) string {
 	t.Helper()
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "build", "-o", out, "./cmd/fabric-worker")
+	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, "./cmd/fabric-worker")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
 	if o, err := cmd.CombinedOutput(); err != nil {

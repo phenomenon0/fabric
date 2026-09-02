@@ -41,7 +41,10 @@ type ChatMessage struct {
 	Reasoning string `json:"reasoning_content,omitempty"`
 }
 
-type ChatResponse struct {
+// chatResponse stays unexported: the stubs write their replies as JSON literals
+// and only Chat ever decodes one, so exporting it would be API surface for
+// nobody. ChatRequest and ChatMessage are the half the stubs really read.
+type chatResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Message ChatMessage `json:"message"`
@@ -88,7 +91,7 @@ func Chat(ctx context.Context, hc *http.Client, base, model string, in *fabricv0
 			Retryable: resp.StatusCode >= 500,
 			Message:   "POST " + url + ": " + resp.Status + ": " + readLimited(resp)}
 	}
-	var out ChatResponse
+	var out chatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
 			Message: url + " reply: " + err.Error()}

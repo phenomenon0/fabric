@@ -54,7 +54,7 @@ func TestLosingLeadershipExitsTheProcess(t *testing.T) {
 	key := bus.KeyCoord("home")
 
 	// Take coord.home by CAS, exactly as cell.Claim does after an expiry. The
-	// retry is not a poll for readiness: the leader is renewing every 20 ms, so
+	// retry is not a poll for readiness: the leader is renewing every 200 ms, so
 	// the revision moves under us and losing the race means trying the next one.
 	deadline := time.Now().Add(15 * time.Second)
 	var took bool

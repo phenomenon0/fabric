@@ -116,39 +116,77 @@ func openFabric(t *testing.T) *fabric.Fabric {
 // there is a reservation against a pool that does not exist.
 func TestTheAdvertNamesEveryModelTheServerLists(t *testing.T) {
 	ctx := t.Context()
+	// Listed in the order a server that ranges a map would answer in, which is
+	// not sorted: discover sorts, and both the advert's order and the "did the
+	// list move?" comparison below depend on it.
 	s := newServer(t, "qwen3.6-35b-a3b", "gemma-4-26b")
 	f := openFabric(t)
 	if err := Register(ctx, f, Config{URL: s.URL, Server: "mlx", Log: quiet()}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx"}, models: s.models}
-	caps := a.caps()
-	if len(caps) != 2 {
-		t.Fatalf("advert has %d capabilities, want one per listed model", len(caps))
+	// The published advert, not a.caps(): what reaches §8 is what Register put
+	// on the wire, and re-deriving the answer from the same call that produced
+	// it would pass even if nothing were published at all.
+	caps := llmCaps(f.Advert())
+	want := []string{"gemma-4-26b", "qwen3.6-35b-a3b"}
+	if len(caps) != len(want) {
+		t.Fatalf("advert has %d llm.generate capabilities, want one per listed model", len(caps))
 	}
 	for i, c := range caps {
-		if c.Name != "llm.generate" {
-			t.Errorf("capability %d is %q, want llm.generate", i, c.Name)
+		if c.GetAttrs()["model"] != want[i] || c.GetAttrs()["server"] != "mlx" {
+			t.Errorf("attrs %v, want model=%s server=mlx", c.GetAttrs(), want[i])
 		}
-		if c.Attrs["model"] != s.models[i] || c.Attrs["server"] != "mlx" {
-			t.Errorf("attrs %v, want model=%s server=mlx", c.Attrs, s.models[i])
-		}
-		if c.Attrs["loaded"] != "true" {
+		if c.GetAttrs()["loaded"] != "true" {
 			t.Errorf("attrs %v: a server that swaps nothing holds what it lists, and §8.1's "+
-				"score cannot prefer this node without it", c.Attrs)
+				"score cannot prefer this node without it", c.GetAttrs())
 		}
-		if _, ok := c.Requires["vram_bytes"]; ok {
+		if _, ok := c.GetRequires().GetUnits()["vram_bytes"]; ok {
 			t.Errorf("requires %v: VRAM 0 means unknown, and a reservation nobody declared "+
-				"refuses work on unified memory", c.Requires)
+				"refuses work on unified memory", c.GetRequires().GetUnits())
 		}
+	}
+
+	// The sort is not cosmetic. refresh compares the new list with slices.Equal,
+	// which is order-sensitive, so a server that answers the same set in a
+	// different order would report `changed` on every tick and republish the
+	// whole advert every refreshEvery for a set that never moved.
+	s.mu.Lock()
+	s.models = []string{"gemma-4-26b", "qwen3.6-35b-a3b"}
+	s.mu.Unlock()
+	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx"}, http: s.Client()}
+	if _, err := a.refresh(ctx); err != nil {
+		t.Fatalf("first list: %v", err)
+	}
+	s.mu.Lock()
+	s.models = []string{"qwen3.6-35b-a3b", "gemma-4-26b"}
+	s.mu.Unlock()
+	changed, err := a.refresh(ctx)
+	if err != nil {
+		t.Fatalf("second list: %v", err)
+	}
+	if changed {
+		t.Error("the same model set in a different order was read as a change, so this node " +
+			"republishes its whole advert every tick for a list that never moved")
 	}
 
 	// The same adapter on a discrete-GPU box: the operator declares the number
 	// and §8's filter gets to do its job.
-	sized := &adapter{cfg: Config{URL: s.URL, Server: "vllm", VRAM: 16 << 30}, models: s.models}
+	sized := &adapter{cfg: Config{URL: s.URL, Server: "vllm", VRAM: 16 << 30}, models: want}
 	if got := sized.caps()[0].Requires["vram_bytes"]; got != 16<<30 {
 		t.Errorf("requires vram_bytes = %d, want the declared 16 GiB", got)
 	}
+}
+
+// llmCaps is the llm.generate half of a published advert, which is the artefact
+// §8 filters and scores.
+func llmCaps(ad *fabricv0.Advert) []*fabricv0.Capability {
+	var out []*fabricv0.Capability
+	for _, c := range ad.GetCaps() {
+		if c.GetName() == "llm.generate" {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // A worker whose model server is down must not come up: it would heartbeat,
@@ -322,22 +360,68 @@ func TestADeadServerStopsClaimingItsModelsAreLoaded(t *testing.T) {
 	// take the same step poll takes and read the result the way the coordinator
 	// does — through sched.CapOf, on the advert form. A publish that silently
 	// carried the old attrs would leave this node +50 for a server that is gone.
-	if err := fabric.ProvideAll(a.f, a.caps(), a.generate); err != nil {
+	if err := a.provide(); err != nil {
 		t.Fatalf("re-advertise after the give-up: %v", err)
 	}
-	got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil, nil)
+	got := sched.CapOf(f.Advert(), "llm.generate", nil, nil)
 	if got.GetAttrs()["loaded"] != "false" {
 		t.Errorf("placement reads loaded=%q off the republished advert, want false",
 			got.GetAttrs()["loaded"])
 	}
 }
 
-// protoCaps is the advert form: what the worker heartbeats and what §8 filters
-// and scores. Only the two fields placement reads here.
-func protoCaps(caps []fabric.Capability) *fabricv0.Advert {
-	out := &fabricv0.Advert{}
-	for _, c := range caps {
-		out.Caps = append(out.Caps, &fabricv0.Capability{Name: c.Name, Attrs: c.Attrs})
+// The give-up is reported exactly once — on the probeGiveUp-th failed list —
+// so if the publish that carries it fails, nothing retries it: refresh has no
+// change left to report until the model set itself moves, and a server that is
+// down does not move its model set. The advert would keep `loaded=true` for a
+// corpse forever, which is the exact failure the liveness ticker exists to end.
+// So a failed publish is owed, not dropped.
+func TestAFailedReAdvertiseIsRetriedOnTheNextTick(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t, "qwen3.6-35b-a3b")
+	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx", Log: quiet()}, http: s.Client()}
+	var calls int
+	fail := true
+	a.publish = func() error {
+		calls++
+		if fail {
+			return errors.New("nats: no responders")
+		}
+		return nil
 	}
-	return out
+	if _, err := a.refresh(ctx); err != nil {
+		t.Fatalf("first list: %v", err)
+	}
+	s.Close()
+
+	// The ticks before the give-up publish nothing: a blip must not cost the
+	// fleet its scores (probeGiveUp-1 quiet ticks).
+	pending := false
+	for i := 1; i < probeGiveUp; i++ {
+		pending = a.tick(ctx, pending)
+		if calls != 0 || pending {
+			t.Fatalf("tick %d published %d times (pending=%v) before the give-up", i, calls, pending)
+		}
+	}
+	// The give-up tick: the publish is attempted and fails.
+	if pending = a.tick(ctx, pending); calls != 1 {
+		t.Fatalf("the give-up tick published %d times, want 1", calls)
+	}
+	if !pending {
+		t.Fatal("a failed re-advertise was dropped, so loaded=true stands for a dead server until " +
+			"its model list moves — which a dead server never does")
+	}
+	// The next tick owes it, even though refresh reports no further change.
+	fail = false
+	if pending = a.tick(ctx, pending); calls != 2 {
+		t.Fatalf("the tick after a failed publish published %d times, want a retry", calls)
+	}
+	if pending {
+		t.Error("a successful re-advertise stayed owed, so this adapter republishes its whole advert " +
+			"every tick from here on")
+	}
+	// And once it lands it stops: nothing changed, nothing owed, nothing sent.
+	if pending = a.tick(ctx, pending); calls != 2 || pending {
+		t.Errorf("after the retry landed, publishes=%d pending=%v; want the ticker quiet again", calls, pending)
+	}
 }
