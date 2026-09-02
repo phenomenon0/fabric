@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -212,6 +213,30 @@ func (l *Lease) update(ctx context.Context) error {
 	return nil
 }
 
+// Release expires this holder's own key so the next claimant does not have to
+// wait the lease out. FABRIC_CELLS has no TTL by design (§21), so a holder that
+// simply exits leaves a record with a live `until` that refuses every challenger
+// for a full TTL — including its own restart, which is a different owner and is
+// therefore refused with ErrHeld. That turns an ordinary redeploy of the
+// coordinator into a 30 s outage in which every supervised restart exits 1.
+//
+// Best effort, and monotonic: the epoch is written back unchanged, so the next
+// Claim still reads it and writes prev+1. A lost CAS means somebody already took
+// the key, which is the outcome this call was asking for anyway.
+func (l *Lease) Release(ctx context.Context) error {
+	l.mu.Lock()
+	epoch, rev := l.epoch, l.rev
+	l.mu.Unlock()
+	past, err := json.Marshal(bus.CellRecord{Owner: l.owner, Epoch: epoch, Until: l.now().Add(-time.Second)})
+	if err != nil {
+		return err
+	}
+	if _, err := l.kv.Update(ctx, l.key, past, rev); err != nil && !errors.Is(err, bus.ErrConflict) {
+		return err
+	}
+	return nil
+}
+
 // Handler runs one message. Only one runs at a time (§13's single writer), so
 // the state it closes over needs no lock of its own.
 type Handler func(ctx context.Context, req *fabricv0.Envelope) ([]byte, error)
@@ -223,12 +248,7 @@ type Config struct {
 	Name  string // cell name; the mailbox is fabric.<cell>.cell.<name>
 	Owner string // worker_id or node name of the holder
 	TTL   time.Duration
-	// Interval drives renewal; 0 means RenewEvery. A *negative* Interval is the
-	// test affordance: the caller drives renewal itself with Renew, which is
-	// how a lease is expired without waiting 30 real seconds. It is negative
-	// rather than zero because leaving the field unset used to reach it, and a
-	// Cell that never renews serves a mailbox its lease no longer covers —
-	// which is two holders on one cell (Invariant IV), not a slow one.
+	// Interval drives renewal; anything <= 0 means RenewEvery.
 	Interval time.Duration
 	Now      func() time.Time
 	Log      *slog.Logger
@@ -243,6 +263,10 @@ type Cell struct {
 	log  *slog.Logger
 	stop context.CancelFunc
 	done chan struct{}
+
+	// err is why the renew loop stopped, read through Err after Done closes.
+	errMu sync.Mutex
+	err   error
 
 	// ctx is what every handler runs under. It is cancelled when the lease is
 	// lost and when the Cell is closed, for the reason §13 gives for having an
@@ -277,8 +301,16 @@ func Spawn(ctx context.Context, cfg Config, h Handler) (*Cell, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	if cfg.Interval == 0 {
+	if cfg.Interval <= 0 {
 		cfg.Interval = RenewEvery
+	}
+	// coord.<cell> is §13.1's reserved name: it is the key fabricd holds its
+	// leadership on, in the same bucket under the same CAS rule, so a Cell
+	// spawned under that name would either take leadership from the running
+	// coordinator or be refused by it. Reserved here rather than by a second
+	// bucket, because the shared bucket is what makes them the same mechanism.
+	if strings.HasPrefix(cfg.Name, "coord.") {
+		return nil, errors.New("fabric/cell: " + cfg.Name + " is reserved for §13.1's coordinator lease")
 	}
 	l, err := Claim(ctx, cfg.KV, bus.KeyCell(cfg.Cell, cfg.Name), cfg.Owner, cfg.TTL, cfg.Now)
 	if err != nil {
@@ -298,23 +330,14 @@ func Spawn(ctx context.Context, cfg Config, h Handler) (*Cell, error) {
 		return nil, err
 	}
 	c.sub = sub
-	if cfg.Interval > 0 {
-		go c.renewLoop(c.hctx, cfg.Interval)
-	} else {
-		close(c.done)
-	}
+	go c.renewLoop(c.hctx, cfg.Interval)
 	return c, nil
 }
 
-// release expires this holder's own key so the next claimant does not have to
-// wait the lease out. Best effort: if it fails, the `until` is the backstop.
+// release hands the lease back on a failed Spawn. Best effort: if it fails, the
+// `until` is the backstop.
 func (c *Cell) release(ctx context.Context) {
-	l := c.l
-	l.mu.Lock()
-	epoch, rev := l.epoch, l.rev
-	l.mu.Unlock()
-	past, _ := json.Marshal(bus.CellRecord{Owner: l.owner, Epoch: epoch, Until: l.now().Add(-time.Second)})
-	if _, err := l.kv.Update(ctx, l.key, past, rev); err != nil {
+	if err := c.l.Release(ctx); err != nil {
 		c.log.Warn("fabric/cell: releasing the lease", "cell", c.cfg.Name, "err", err)
 	}
 }
@@ -322,6 +345,18 @@ func (c *Cell) release(ctx context.Context) {
 func (c *Cell) Epoch() uint64                   { return c.l.Epoch() }
 func (c *Cell) Renew(ctx context.Context) error { return c.l.Renew(ctx) }
 func (c *Cell) Name() string                    { return c.cfg.Name }
+
+// Done closes when this holder stops serving, and Err says why. §13 rule 1's
+// "losers watch and retry" needs a way to *become* a loser that the owner can
+// see: without it a host process keeps running beside a cell that answers
+// nothing, and the only symptom is callers timing out.
+func (c *Cell) Done() <-chan struct{} { return c.done }
+
+func (c *Cell) Err() error {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	return c.err
+}
 
 func (c *Cell) renewLoop(ctx context.Context, every time.Duration) {
 	defer close(c.done)
@@ -339,6 +374,9 @@ func (c *Cell) renewLoop(ctx context.Context, every time.Duration) {
 				// so an in-flight handler stops writing to the thing the new
 				// holder now owns.
 				c.log.Error("fabric/cell: lease lost", "cell", c.cfg.Name, "err", err)
+				c.errMu.Lock()
+				c.err = err
+				c.errMu.Unlock()
 				_ = c.sub.Unsubscribe()
 				c.stop()
 				return

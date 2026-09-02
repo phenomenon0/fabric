@@ -33,6 +33,20 @@ const (
 	WorkerDeadAfter = 15 * time.Second
 	assignTimeout   = 2 * time.Second
 
+	// placeBudget bounds one placement pass in wall-clock time. The whole
+	// coordinator is one goroutine (§8's single writer), and every
+	// worker-originated call — START, PROGRESS, COMPLETE, RENEW — is funnelled
+	// onto it, so time spent in place() is time those calls are queued behind.
+	// Without a budget a run of unreachable workers costs assignTimeout each
+	// and the pass grows without limit: 3 dead candidates already exceed
+	// worker.CallTimeout, and every worker on the fabric starts timing out its
+	// renewals and losing leases it is still serving.
+	//
+	// Under worker.CallTimeout (5 s) on purpose, with room for the SQLite work
+	// around the calls. Whatever is left unplaced is placed next cycle — the
+	// pass is idempotent by construction, since it reads the queue fresh.
+	placeBudget = 2500 * time.Millisecond
+
 	// workerRetention is how long a silent advert stays in the table after it
 	// has stopped counting for placement. It is a multiple of WorkerDeadAfter
 	// rather than equal to it so a worker that comes back inside a few cycles
@@ -143,9 +157,29 @@ func (c *Coordinator) run(ctx context.Context) {
 		case done := <-c.cycles:
 			done <- c.cycle(ctx)
 		case <-tick:
+			// Anything a worker is already blocked on goes first. Under load
+			// the tick and the inbound queue are both ready every time round,
+			// and select chooses between them at random — a COMPLETE can lose
+			// that coin flip several times running and time out behind
+			// placement passes that were each individually inside their
+			// budget. Placement can always wait a cycle; the caller of a
+			// fenced statement is holding a deadline.
+			c.drainInbound()
 			// The ticker's cycle has nobody to report to; cycle() already
 			// logged whatever went wrong and the next tick retries.
 			_ = c.cycle(ctx)
+		}
+	}
+}
+
+// drainInbound runs everything already queued by serial, without blocking.
+func (c *Coordinator) drainInbound() {
+	for {
+		select {
+		case f := <-c.inbound:
+			f()
+		default:
+			return
 		}
 	}
 }

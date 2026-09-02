@@ -39,8 +39,20 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 		return err
 	}
 
+	// Wall clock, not c.now(): this bounds how long the single cycle goroutine
+	// is unavailable to workers, which is real elapsed time. The injectable
+	// clock is frozen in tests and jumped by hand, so budgeting on it would be
+	// budgeting on nothing.
+	deadline := time.Now().Add(placeBudget)
+
 	skip := map[string]bool{}
 	for {
+		if !time.Now().Before(deadline) {
+			// Out of budget. The rest of the queue is placed next cycle rather
+			// than holding the goroutine every worker's RENEW is waiting on.
+			c.log.Warn("fabric/sched: placement budget spent, deferring to next cycle", "budget", placeBudget)
+			return nil
+		}
 		q, err := c.st.Pick(skip)
 		if err != nil {
 			return err
@@ -56,7 +68,7 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 			skip[q] = true
 			continue
 		}
-		placed, err := c.assign(ctx, now, ts[0], workers, reserved, running)
+		placed, err := c.assign(ctx, now, deadline, ts[0], workers, reserved, running)
 		if err != nil {
 			return err
 		}
@@ -80,7 +92,7 @@ type candidate struct {
 	score float64
 }
 
-func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
+func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *store.Task,
 	workers []*store.Worker, reserved map[string]map[string]int64, running map[string]int64) (bool, error) {
 
 	var cands []candidate
@@ -149,7 +161,14 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 		if err != nil {
 			return false, err
 		}
-		ackb, err := c.bus.Request(ctx, bus.SubjAssign(c.cell, cd.w.ID), b, assignTimeout)
+		// Never wait past the pass's budget, however many candidates are left:
+		// the point is a ceiling on the whole pass, and one blackholed worker
+		// per queue would otherwise still add assignTimeout apiece.
+		timeout := min(assignTimeout, time.Until(deadline))
+		if timeout <= 0 {
+			return false, nil
+		}
+		ackb, err := c.bus.Request(ctx, bus.SubjAssign(c.cell, cd.w.ID), b, timeout)
 		if err != nil {
 			c.log.Warn("fabric/sched: assign", "task", t.ID, "worker", cd.w.ID, "err", err)
 			continue

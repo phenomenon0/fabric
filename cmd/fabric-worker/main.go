@@ -99,9 +99,13 @@ func run() error {
 		// exists to use it.
 		Total:          map[string]int64{"cpu_milli": int64(runtime.NumCPU()) * 1000},
 		MaxConcurrency: uint32(*maxc),
-		Interval:       worker.RenewEvery,
-		Now:            time.Now,
-		Log:            log,
+		// One ticker drives both the advert and the renew, so it runs at the
+		// faster of the two numbers: §6's heartbeat every 5 s against a 15 s
+		// bucket TTL. Renewing at 5 s instead of 10 s is one extra batched
+		// request per worker per tick and still satisfies §16.
+		Interval: worker.HeartbeatEvery,
+		Now:      time.Now,
+		Log:      log,
 	})
 	for _, name := range strings.Split(*names, ",") {
 		name = strings.TrimSpace(name)

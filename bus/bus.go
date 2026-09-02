@@ -130,6 +130,16 @@ type KV interface {
 // ErrKeyNotFound is a Get on a key nothing has written.
 var ErrKeyNotFound = errors.New("fabric/bus: key not found")
 
+// ErrKeyDeleted is a Get on a key that was written and then deleted. It is not
+// ErrKeyNotFound because the two mean different things to §13's election: a key
+// nothing ever wrote can be Created at epoch 1, while a deleted one had an
+// epoch that is now unreadable, and starting over at 1 would hand a fenced
+// worker a number it has already seen (Invariant XV).
+//
+// Only transports whose store keeps tombstones return it; bus/inproc deletes
+// nothing and never does.
+var ErrKeyDeleted = errors.New("fabric/bus: key deleted")
+
 // ErrConflict is a lost CAS: the key already existed, or its revision moved
 // under the writer. For a Cell that means somebody else is the owner, which is
 // an answer, not a failure.

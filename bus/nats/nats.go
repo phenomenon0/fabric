@@ -130,7 +130,13 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 		return nil, err
 	}
 	b.js = js
-	if b.workers, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+	// Only the process that owns the server owns the buckets. A worker that
+	// created them would define FABRIC_WORKERS' TTL — and a worker that came up
+	// first against a wiped store would define it *wrong*, silently, because
+	// CreateOrUpdate takes whatever config the first caller passes. Workers
+	// bind what fabricd made, and a worker started before its coordinator fails
+	// to open rather than inventing §9.2's topology.
+	if b.workers, err = b.openKV(ctx, jetstream.KeyValueConfig{
 		Bucket: workersBucket, History: 1, TTL: WorkerTTL,
 	}); err != nil {
 		b.Close()
@@ -141,13 +147,22 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	// old epoch and writes prev+1. Letting the key expire would erase the
 	// counter that Invariant XV's fence is built on, and the next holder would
 	// start again at 1 while a partitioned worker still remembered 7.
-	if b.cells, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+	if b.cells, err = b.openKV(ctx, jetstream.KeyValueConfig{
 		Bucket: cellsBucket, History: 1,
 	}); err != nil {
 		b.Close()
 		return nil, fmt.Errorf("fabric/bus/nats: %s: %w", cellsBucket, err)
 	}
 	return b, nil
+}
+
+// openKV creates the bucket when this process is the embedded server and binds
+// it otherwise.
+func (b *Bus) openKV(ctx context.Context, cfg jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
+	if b.srv == nil {
+		return b.js.KeyValue(ctx, cfg.Bucket)
+	}
+	return b.js.CreateOrUpdateKeyValue(ctx, cfg)
 }
 
 // embed is §9.3's "fabricd embeds nats-server with JetStream".
@@ -183,11 +198,6 @@ func (b *Bus) URL() string {
 	}
 	return b.nc.ConnectedUrl()
 }
-
-// Conn is the underlying connection. It exists so a test can sever one node's
-// link to the bus without stopping the process — the phase-2 failure this has
-// to survive — and so a caller can read connection status.
-func (b *Bus) Conn() *natsgo.Conn { return b.nc }
 
 func (b *Bus) Close() error {
 	if b.nc != nil {
@@ -265,6 +275,7 @@ func (b *Bus) Subscribe(subject, queueGroup string, h func(bus.Msg)) (bus.Sub, e
 	// and every caller here subscribes precisely because it is about to be
 	// sent something.
 	if err := b.nc.Flush(); err != nil {
+		_ = s.Unsubscribe()
 		return nil, err
 	}
 	return natsSub{s}, nil
@@ -310,6 +321,12 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 	}
 	cons, err := st.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
 		Durable: consumer, AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: subject,
+		// A handler that keeps failing must not become a busy loop. Without a
+		// backoff a Nak is redelivered immediately, so one poisoned message
+		// pins a core and drowns the log; without MaxDeliver it does that
+		// forever. Five attempts over ~15 s, then JetStream stops offering it.
+		MaxDeliver: 5,
+		BackOff:    []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second},
 	})
 	if err != nil {
 		return nil, err
@@ -320,7 +337,9 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 		if err := h(bus.Msg{Subject: m.Subject(), Data: m.Data()}); err == nil {
 			_ = m.Ack()
 		} else {
-			_ = m.Nak()
+			// Delayed, so the retry is the BackOff above rather than an
+			// instant redelivery of a message that just failed.
+			_ = m.NakWithDelay(time.Second)
 		}
 	})
 	if err != nil {
@@ -453,13 +472,37 @@ func (b *Bus) Get(ctx context.Context, key string) (bus.Entry, error) {
 		return bus.Entry{}, err
 	}
 	e, err := kv.Get(ctx, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		// nats.go collapses a tombstone into ErrKeyNotFound — jetstream/kv.go
+		// maps ErrKeyDeleted onto it in both Get and GetRevision — and the two
+		// are not the same thing to Claim, which reads never-written as "nobody
+		// has ever led this cell" and creates epoch 1. A deleted or purged
+		// coord.<cell> would therefore reset the counter Invariant IV says only
+		// rises, under workers that still remember epoch 7 and would refuse the
+		// new leader forever with STALE_COORDINATOR. The history is the only
+		// place the distinction survives, and it costs one extra round trip on
+		// the miss — the path that was about to write the key anyway.
+		if deleted(ctx, kv, key) {
+			return bus.Entry{}, bus.ErrKeyDeleted
+		}
 		return bus.Entry{}, bus.ErrKeyNotFound
 	}
 	if err != nil {
 		return bus.Entry{}, err
 	}
 	return bus.Entry{Value: e.Value(), Revision: e.Revision()}, nil
+}
+
+// deleted reports whether the last thing that happened to key was a delete or
+// purge marker. A history read that fails is reported as not-deleted: the
+// caller is on the not-found path either way, and turning a bus hiccup into
+// ErrKeyDeleted would wedge Claim on a cell nobody has ever led.
+func deleted(ctx context.Context, kv jetstream.KeyValue, key string) bool {
+	h, err := kv.History(ctx, key)
+	if err != nil || len(h) == 0 {
+		return false
+	}
+	return h[len(h)-1].Operation() != jetstream.KeyValuePut
 }
 
 func (b *Bus) Create(ctx context.Context, key string, val []byte) (uint64, error) {

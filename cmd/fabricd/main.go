@@ -38,8 +38,15 @@ func main() {
 
 func run() error {
 	var (
-		db    = flag.String("db", "fabric.db", "SQLite ledger path")
-		host  = flag.String("host", "0.0.0.0", "address the embedded NATS server listens on")
+		db = flag.String("db", "fabric.db", "SQLite ledger path")
+		// Loopback by default. §9.4's v0 trust boundary is Tailscale
+		// membership, and until `fabric enroll` mints credentials the embedded
+		// server has no auth at all: anything that can reach the port gets full
+		// JetStream admin — it can write coord.<cell> and forge a higher
+		// coord_epoch, or publish on any worker's assign subject. A routable
+		// address is therefore something an operator asks for by name
+		// (-host 100.108.6.13, §9.3), not a default.
+		host  = flag.String("host", "127.0.0.1", "address the embedded NATS server listens on")
 		port  = flag.Int("port", 4222, "port the embedded NATS server listens on")
 		cellN = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
@@ -95,6 +102,13 @@ func run() error {
 	log.Info("fabricd: serving", "url", b.URL(), "db", *db, "cell", *cellN, "coord_epoch", lease.Epoch())
 	select {
 	case <-ctx.Done():
+		// Hand the lease back rather than letting it time out. Without this a
+		// restart waits out the full LeaseTTL before it can claim coord.<cell>
+		// again, so every deploy is a 30 s outage. WithoutCancel because ctx is
+		// the signal context and is already dead by the time we get here.
+		if err := lease.Release(context.WithoutCancel(ctx)); err != nil {
+			log.Warn("fabricd: releasing leadership lease", "err", err)
+		}
 		log.Info("fabricd: stopping")
 		return nil
 	case err := <-lost:

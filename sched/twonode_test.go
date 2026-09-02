@@ -309,10 +309,13 @@ func TestNATSPlacementIsExclusiveAndTyped(t *testing.T) {
 		if string(task.Result) != "done:"+label {
 			t.Fatalf("task %s result = %q, want %q", label, task.Result, "done:"+label)
 		}
+		// Exactly once, on exactly the matching node. A handler that entered
+		// twice under one COMPLETED is still two side effects (Invariant XII),
+		// and counting only the event would not see it.
 		ran := f.ranBy(label)
-		if len(ran) != 1 || ran[want[label]] == 0 {
-			t.Fatalf("task %s ran on %v, want only %s: the attrs constraint was not honoured",
-				label, ran, want[label])
+		if len(ran) != 1 || ran[want[label]] != 1 {
+			t.Fatalf("task %s ran %v, want exactly one run on %s: the attrs constraint or "+
+				"exactly-once was not honoured", label, ran, want[label])
 		}
 	}
 }
@@ -389,7 +392,7 @@ func TestNATSWorkerLossIsReaped(t *testing.T) {
 	// first one goes away mid-task.
 	f.addNode("w2", map[string]string{"model": "a"}, nil)
 	f.waitWorkers(2)
-	n1.b.Conn().Close()
+	n1.b.Close()
 
 	// §16: the lease is 30 s, and past it REAP judges w1's leases expired and
 	// its last heartbeat older than the 15 s liveness rule, so it drops out of
@@ -418,8 +421,9 @@ func TestNATSWorkerLossIsReaped(t *testing.T) {
 			t.Fatalf("task %s has %d COMPLETED events, want exactly 1 after the reap", label, got)
 		}
 		ran := f.ranBy(label)
-		if ran["w2"] == 0 {
-			t.Fatalf("task %s ran on %v, want w2 to have picked it up after w1's link died", label, ran)
+		if ran["w2"] != 1 {
+			t.Fatalf("task %s ran %v, want w2 to have picked it up exactly once after w1's link "+
+				"died; a second run there is the double-execute the lease exists to prevent", label, ran)
 		}
 	}
 }
@@ -493,4 +497,88 @@ func (f *netFx) assign(t *testing.T, node, task string, coordEpoch uint64) *fabr
 		t.Fatal(err)
 	}
 	return &ack
+}
+
+// blackhole registers a worker that is subscribed to its assign subject and
+// never answers. Subscribed matters: an unsubscribed id fails instantly with
+// ErrNoResponders, which is the cheap case. This is the expensive one — a node
+// that went away without its TCP connection noticing, so every Assign to it
+// costs the full assignTimeout.
+func (f *netFx) blackhole(id string, attrs map[string]string) {
+	f.t.Helper()
+	nb, err := natsbus.Open(f.ctx, natsbus.Config{Cell: "home", URL: f.url})
+	if err != nil {
+		f.t.Fatalf("dial %s: %v", id, err)
+	}
+	f.t.Cleanup(func() { nb.Close() })
+	if _, err := nb.Subscribe(bus.SubjAssign("home", id), "", func(bus.Msg) {}); err != nil {
+		f.t.Fatalf("subscribe %s: %v", id, err)
+	}
+	ad, err := proto.Marshal(&fabricv0.Advert{
+		WorkerId: id, Node: id, BootId: "boot",
+		Total:          &fabricv0.Resources{Units: netCPU},
+		Free:           &fabricv0.Resources{Units: netCPU},
+		MaxConcurrency: 4,
+		Caps: []*fabricv0.Capability{{
+			Name: "llm.generate", Attrs: attrs, Requires: &fabricv0.Resources{Units: oneCPU},
+			Idempotent: true, RequestFp: []byte("fp"),
+		}},
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := nb.Announce(f.ctx, bus.KeyWorker("home", id), ad, natsbus.WorkerTTL); err != nil {
+		f.t.Fatalf("announce %s: %v", id, err)
+	}
+}
+
+// TestPlacementCannotStarveWorkerCalls: the coordinator is one goroutine, and
+// every worker-originated write — START, COMPLETE, and the batched RENEW —
+// is funnelled onto it behind whatever placement is doing. A pass that walks
+// several queues into a node that answers nothing costs assignTimeout apiece,
+// so without a ceiling the goroutine is unavailable for longer than the
+// worker's own CallTimeout: every live worker's renewal then times out and the
+// coordinator reaps leases on tasks that are running perfectly well.
+//
+// Four queues, one unplaceable task each, is 8 s of dead assigns against a 5 s
+// CallTimeout — this fails without the budget and passes with it.
+func TestPlacementCannotStarveWorkerCalls(t *testing.T) {
+	f := newNetFx(t)
+	n1 := f.addNode("w1", map[string]string{"model": "a"}, nil)
+	f.waitWorkers(1)
+	f.blackhole("zzz-silent", map[string]string{"model": "z"})
+	f.waitWorkers(2)
+
+	for i := range 4 {
+		q := fmt.Sprintf("stall%d", i)
+		if err := f.st.SetQueue(store.Queue{ID: q, Weight: 1}); err != nil {
+			t.Fatalf("queue %s: %v", q, err)
+		}
+		if _, _, err := f.st.Submit(f.clk.Now(), store.Submission{
+			Queue: q, Capability: "llm.generate", Attrs: map[string]string{"model": "z"},
+			RequestFP: []byte("fp"), Request: []byte(q), Requires: oneCPU,
+			Idempotent: true, MaxAttempts: 5,
+		}); err != nil {
+			t.Fatalf("submit %s: %v", q, err)
+		}
+	}
+
+	// A live task on the real worker, so the renewals below are the ones a
+	// running fabric actually sends rather than an empty message.
+	id := f.submit("live", map[string]string{"model": "a"})
+	f.waitState(id, "succeeded")
+
+	msg, err := proto.Marshal(&fabricv0.Renew{
+		WorkerId: n1.id, Leases: []*fabricv0.LeaseRef{{TaskId: id, Epoch: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		start := time.Now()
+		if _, err := n1.b.Request(f.ctx, bus.SubjRenew("home"), msg, worker.CallTimeout); err != nil {
+			t.Fatalf("renew %d took longer than the worker's CallTimeout (%v): %v; the cycle "+
+				"goroutine is stuck in placement", i, time.Since(start), err)
+		}
+	}
 }

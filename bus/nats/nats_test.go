@@ -13,6 +13,7 @@ import (
 
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
+	"github.com/phenomenon0/fabric/cell"
 )
 
 // open starts an embedded server on a free port with its JetStream state under
@@ -164,7 +165,7 @@ func TestAnnounceWatch(t *testing.T) {
 	// §6 says a worker that stops heartbeating leaves placement in ≤15 s, and
 	// sched drops its row on this flag. An inverted or dropped `gone` would
 	// leave a departed worker eligible for placement forever.
-	kv, err := jetstream.New(srv.Conn())
+	kv, err := jetstream.New(natsbus.TestingConn(srv))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,7 @@ func TestAnnounceWatch(t *testing.T) {
 // "tidied" onto that bucket must fail here.
 func TestBucketConfig(t *testing.T) {
 	srv := open(t)
-	js, err := jetstream.New(srv.Conn())
+	js, err := jetstream.New(natsbus.TestingConn(srv))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,5 +338,43 @@ func recv(t *testing.T, ch chan string) string {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for a bus delivery")
 		return ""
+	}
+}
+
+// TestDeletedCellKeyIsNotAnUnwrittenOne: a tombstoned FABRIC_CELLS key must not
+// read as "nothing ever wrote this". cell.Claim creates epoch 1 on an
+// ErrKeyNotFound and returns any other error, so conflating the two would let a
+// coordinator start again at 1 on a key whose epoch history was purged — while
+// a worker that saw 7 refuses everything below it (Invariant XV) and the fabric
+// goes silently idle.
+func TestDeletedCellKeyIsNotAnUnwrittenOne(t *testing.T) {
+	srv := open(t)
+	key := bus.KeyCell("home", "fleet")
+	if _, err := srv.Create(t.Context(), key, []byte(`{"owner":"a","epoch":7}`)); err != nil {
+		t.Fatal(err)
+	}
+	js, err := jetstream.New(natsbus.TestingConn(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells, err := js.KeyValue(t.Context(), "FABRIC_CELLS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cells.Delete(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Get(t.Context(), key); !errors.Is(err, bus.ErrKeyDeleted) {
+		t.Fatalf("Get on a deleted cell key = %v, want ErrKeyDeleted", err)
+	}
+	if _, err := srv.Get(t.Context(), bus.KeyCell("home", "never-written")); !errors.Is(err, bus.ErrKeyNotFound) {
+		t.Fatalf("Get on a key nothing wrote = %v, want ErrKeyNotFound", err)
+	}
+	// The consequence the sentinel exists for: Claim refuses the deleted key
+	// rather than writing epoch 1 over a history that reached 7. Restoring the
+	// lease after a purge is an operator's explicit act, not a side effect of
+	// the next coordinator starting.
+	if _, err := cell.Claim(t.Context(), srv, key, "b", time.Minute, time.Now); !errors.Is(err, bus.ErrKeyDeleted) {
+		t.Fatalf("Claim on a deleted cell key = %v, want ErrKeyDeleted; it must not restart the epoch", err)
 	}
 }

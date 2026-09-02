@@ -121,3 +121,105 @@ func coordFence(t *testing.T, wrap func(*inproc.Bus) fenceBus) {
 		t.Fatal("the accepted assignment never ran")
 	}
 }
+
+// fenceRig starts a worker on b with test.echo registered and the coordinator's
+// own subjects answered, and returns a function that places one task.
+func fenceRig(t *testing.T, b fenceBus) func(task, capability string, coordEpoch uint64) *fabricv0.AssignAck {
+	t.Helper()
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	w := New(Config{
+		Bus: b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+		Total: oneCPU, MaxConcurrency: 1, Log: quiet,
+	})
+	if err := w.Register(&fabricv0.Capability{
+		Name: "test.echo", Requires: &fabricv0.Resources{Units: oneCPU},
+	}, func(_ context.Context, req []byte) ([]byte, error) { return req, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, subj := range []string{bus.SubjStart("home"), bus.SubjComplete("home")} {
+		if _, err := b.Subscribe(subj, "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); w.Close() })
+	if err := w.Serve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return func(task, capability string, coordEpoch uint64) *fabricv0.AssignAck {
+		t.Helper()
+		raw, err := proto.Marshal(&fabricv0.Assign{
+			TaskId: task, Epoch: 1, CoordEpoch: coordEpoch,
+			Task:    &fabricv0.Envelope{Id: task, Capability: capability, Payload: []byte(task)},
+			Reserve: &fabricv0.Resources{Units: oneCPU},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, err := b.Request(context.Background(), bus.SubjAssign("home", w.ID()), raw, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ack fabricv0.AssignAck
+		if err := proto.Unmarshal(rb, &ack); err != nil {
+			t.Fatal(err)
+		}
+		return &ack
+	}
+}
+
+// TestCoordEpochRisesOnARefusal: §13.1 rule 2 is "the highest coord_epoch this
+// worker has *seen*", and a new leader's first contact with a node is very
+// often a refusal — a capability this node dropped, or a worker already at
+// max_concurrency. A mark that only rose when the task was accepted would stay
+// where the deposed leader left it, and the very next Assign from that
+// superseded leader would be obeyed.
+func TestCoordEpochRisesOnARefusal(t *testing.T) {
+	assign := fenceRig(t, inproc.New())
+	if got := assign("t1", "no.such.capability", 3).GetError().GetCode(); got != "SCHEMA_MISMATCH" {
+		t.Fatalf("assign for an unserved capability = %q, want SCHEMA_MISMATCH", got)
+	}
+	if got := assign("t2", "test.echo", 2).GetError().GetCode(); got != "STALE_COORDINATOR" {
+		t.Fatalf("assign from the leader superseded by the refused one = %q, want STALE_COORDINATOR; "+
+			"the mark has to rise on refusals too", got)
+	}
+}
+
+// TestCoordEpochRisesFromTheWatch is the idle-worker case. A takeover that
+// happens while this worker has nothing in flight is announced by exactly one
+// thing: the CAS write to FABRIC_CELLS/coord.home that the new leader's Claim
+// makes. If the worker did not follow that key — or if the transport's Watch
+// did not report CAS writes — the mark would only move on the next message,
+// and the deposed leader's next Assign would be obeyed.
+func TestCoordEpochRisesFromTheWatch(t *testing.T) {
+	b := inproc.New()
+	key := bus.KeyCoord("home")
+	rec, err := json.Marshal(bus.CellRecord{Owner: "a", Epoch: 1, Until: time.Now().Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := b.Create(t.Context(), key, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assign := fenceRig(t, b)
+	if e := assign("t1", "test.echo", 1).GetError(); e != nil {
+		t.Fatalf("assign from the live leader refused: %v", e)
+	}
+
+	// The takeover, written the way cell.Claim writes it: CAS at the revision
+	// the old record had.
+	next, err := json.Marshal(bus.CellRecord{Owner: "b", Epoch: 2, Until: time.Now().Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Update(t.Context(), key, next, rev); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := assign("t2", "test.echo", 1).GetError().GetCode(); got != "STALE_COORDINATOR" {
+		t.Fatalf("assign from the deposed leader = %q, want STALE_COORDINATOR; the worker never "+
+			"saw the takeover written to coord.home", got)
+	}
+}

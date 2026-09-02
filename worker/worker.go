@@ -20,10 +20,23 @@ import (
 )
 
 // RenewEvery is a third of the coordinator's 30 s lease, so two renewals can be
-// lost before the reaper acts (§16).
+// lost before the reaper acts (§16). HeartbeatEvery is §5.3's and §6's own
+// number and is deliberately smaller: the advert lives in a bucket whose TTL is
+// 15 s, so announcing every 10 s survives no lost heartbeat at all — one
+// reconnect backoff or one slow JetStream write and a live worker disappears
+// from placement. At 5 s two can be lost, which is what §6 says the number is
+// for. Config.Interval drives both, so a worker set to HeartbeatEvery renews
+// twice as often as it must, which is one batched request per worker per tick.
 const (
-	RenewEvery  = 10 * time.Second
-	callTimeout = 5 * time.Second
+	RenewEvery     = 10 * time.Second
+	HeartbeatEvery = 5 * time.Second
+	// CallTimeout bounds every worker-originated request (START, PROGRESS,
+	// COMPLETE, RENEW). It is exported because it is half of a protocol
+	// agreement: the coordinator's placement pass must not hold its single
+	// goroutine for longer than this (sched.placeBudget), or a healthy
+	// worker's renew times out while the coordinator is busy talking to an
+	// unhealthy one.
+	CallTimeout = 5 * time.Second
 )
 
 // Handler runs one task. ctx is cancelled when the lease is lost, which is the
@@ -369,7 +382,7 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 		w.log.Error("fabric/worker: marshal renew", "err", err)
 		return
 	}
-	rb, err := w.cfg.Bus.Request(ctx, bus.SubjRenew(w.cfg.Cell), b, callTimeout)
+	rb, err := w.cfg.Bus.Request(ctx, bus.SubjRenew(w.cfg.Cell), b, CallTimeout)
 	if err != nil {
 		w.log.Warn("fabric/worker: renew", "err", err)
 		return
@@ -501,7 +514,11 @@ func (w *Worker) watchCoord() {
 		w.log.Warn("fabric/worker: watching the coordinator lease", "key", key, "err", err)
 		return
 	}
+	// Under w.mu like every other append to subs: Register can be called after
+	// Serve, and it appends from the caller's goroutine.
+	w.mu.Lock()
 	w.subs = append(w.subs, s)
+	w.mu.Unlock()
 }
 
 // observeCoord raises the coordinator high-water mark.
@@ -529,13 +546,26 @@ func (w *Worker) onAssign(m bus.Msg) {
 	w.mu.Lock()
 	h, known := w.hs[a.GetTask().GetCapability()]
 	w.mu.Unlock()
-	switch {
-	case a.GetCoordEpoch() < w.coordEpoch.Load():
+
+	if a.GetCoordEpoch() < w.coordEpoch.Load() {
 		// Invariant XV: a coordinator this worker has already seen superseded
 		// does not get to place work. Accepting would put the task under a
 		// lease the current coordinator will reap anyway.
 		refuse(ack, "STALE_COORDINATOR", false, "coord_epoch "+strconv.FormatUint(a.GetCoordEpoch(), 10)+
 			" is below "+strconv.FormatUint(w.coordEpoch.Load(), 10))
+		ack.Free = &fabricv0.Resources{Units: w.ledger.Free()}
+		w.respond(m, ack)
+		return
+	}
+	// The mark rises here, before the refusals below, and not on the accept
+	// path only: §13.1 rule 2 is "the highest coord_epoch it has *seen*", and a
+	// new leader's first contact with a worker is very often a refusal — a
+	// capability this node no longer serves, or a worker already at
+	// max_concurrency. Forgetting the epoch on those paths leaves the mark
+	// where the deposed leader put it, and the superseded leader's next Assign
+	// is then obeyed.
+	w.observeCoord(a.GetCoordEpoch())
+	switch {
 	case !known:
 		// The coordinator placed against an advert this worker no longer
 		// serves: the two disagree about what is here, which is what
@@ -551,7 +581,6 @@ func (w *Worker) onAssign(m bus.Msg) {
 		refuse(ack, "ADMISSION_REJECTED", true, "worker is at max_concurrency "+
 			strconv.FormatUint(uint64(w.cfg.MaxConcurrency), 10))
 	default:
-		w.observeCoord(a.GetCoordEpoch())
 		if err := w.ledger.Reserve(a.GetTaskId(), a.GetReserve().GetUnits()); err != nil {
 			// The coordinator's view was a heartbeat stale, or this task is
 			// already held. Either way the ledger, not the coordinator,
@@ -680,7 +709,7 @@ func (w *Worker) call(ctx context.Context, subject string, m proto.Message) erro
 	if err != nil {
 		return err
 	}
-	rb, err := w.cfg.Bus.Request(ctx, subject, b, callTimeout)
+	rb, err := w.cfg.Bus.Request(ctx, subject, b, CallTimeout)
 	if err != nil {
 		return err
 	}

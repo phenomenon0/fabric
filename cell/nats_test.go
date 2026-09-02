@@ -28,9 +28,10 @@ func TestCellOverNATS(t *testing.T) {
 	t.Cleanup(func() { b.Close() })
 
 	clk := &clock{now: t0}
-	// Interval < 0: A never renews, so it is expired and unaware of it.
+	// An interval longer than the test: A never renews, so it is expired and
+	// unaware of it.
 	cfg := cell.Config{Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: "A",
-		Interval: -1, Now: clk.Now, Log: quiet()}
+		Interval: time.Hour, Now: clk.Now, Log: quiet()}
 	var ran [2]atomic.Int32
 	handler := func(i int) cell.Handler {
 		return func(context.Context, *fabricv0.Envelope) ([]byte, error) {

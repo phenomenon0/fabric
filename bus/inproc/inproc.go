@@ -226,18 +226,13 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 // clock to keep in step.
 func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Duration) error {
 	b.mu.Lock()
-	b.put(key, val)
-	ws := append([]*watcher(nil), b.watchers...)
+	_, ws := b.put(key, val)
 	b.mu.Unlock()
-	for _, w := range ws {
-		if strings.HasPrefix(key, w.prefix) {
-			w.h(key, val, false)
-		}
-	}
+	notify(ws, key, val)
 	return nil
 }
 
-// Watch replays the current keys under prefix, then follows Announce.
+// Watch replays the current keys under prefix, then follows every write.
 func (b *Bus) Watch(prefix string, h func(key string, val []byte, gone bool)) (bus.Sub, error) {
 	w := &watcher{b: b, prefix: prefix, h: h}
 	b.mu.Lock()
@@ -300,17 +295,20 @@ func (b *Bus) Get(ctx context.Context, key string) (bus.Entry, error) {
 
 func (b *Bus) Create(ctx context.Context, key string, val []byte) (uint64, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if _, ok := b.kv[key]; ok {
+		b.mu.Unlock()
 		return 0, bus.ErrConflict
 	}
-	return b.put(key, val), nil
+	rev, ws := b.put(key, val)
+	b.mu.Unlock()
+	notify(ws, key, val)
+	return rev, nil
 }
 
 func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (uint64, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if _, ok := b.kv[key]; !ok {
+		b.mu.Unlock()
 		// A key that vanished under the writer is a lost CAS, not a missing
 		// key: the revision it held is gone, which is what ErrConflict means
 		// everywhere else. bus/nats reports the same case as a wrong
@@ -320,14 +318,37 @@ func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (u
 		return 0, bus.ErrConflict
 	}
 	if b.rev[key] != rev {
+		b.mu.Unlock()
 		return 0, bus.ErrConflict
 	}
-	return b.put(key, val), nil
+	got, ws := b.put(key, val)
+	b.mu.Unlock()
+	notify(ws, key, val)
+	return got, nil
 }
 
-// put writes under b.mu and hands out the next revision.
-func (b *Bus) put(key string, val []byte) uint64 {
+// put writes under b.mu, hands out the next revision, and returns the watchers
+// the caller has to notify once it has let the lock go.
+//
+// Every write path goes through it, the CAS pair included. A Watch that only
+// followed Announce would be a different interface from bus/nats's KeyWatcher,
+// which reports every Put in the bucket however it was written: §13.1's
+// coord.<cell> is only ever written by Create and Update, so a worker watching
+// FABRIC_CELLS for the coordinator's epoch would hear nothing at all.
+func (b *Bus) put(key string, val []byte) (uint64, []*watcher) {
 	b.nextRev++
 	b.kv[key], b.rev[key] = val, b.nextRev
-	return b.nextRev
+	return b.nextRev, append([]*watcher(nil), b.watchers...)
+}
+
+// notify fans one write out to the watchers whose prefix matches. It is called
+// with b.mu released: handlers run arbitrary caller code — worker.watchCoord's
+// takes the worker's own lock — and holding the bus lock across them is a
+// deadlock waiting for the first handler that writes back.
+func notify(ws []*watcher, key string, val []byte) {
+	for _, w := range ws {
+		if strings.HasPrefix(key, w.prefix) {
+			w.h(key, val, false)
+		}
+	}
 }

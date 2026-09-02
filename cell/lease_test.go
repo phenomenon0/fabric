@@ -22,10 +22,11 @@ import (
 // goes away both handlers run and the cell has two writers (Invariant IV).
 func TestExpiredHolderStopsServing(t *testing.T) {
 	b, clk := inproc.New(), &clock{now: t0}
-	// Interval < 0: no renew loop, so A is expired but entirely unaware of it —
+	// An interval longer than the test: A never renews, so it is expired and
+	// entirely unaware of it —
 	// the state a process paused past its lease wakes up in.
 	cfg := cell.Config{Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: "A",
-		Interval: -1, Now: clk.Now, Log: quiet()}
+		Interval: time.Hour, Now: clk.Now, Log: quiet()}
 
 	var ran [2]atomic.Int32
 	served := make(chan struct{}, 2)
@@ -210,5 +211,70 @@ func TestHandlerErrorsKeepTheirCode(t *testing.T) {
 	_, err = cl.Ask(t.Context(), "fleet", &fabricv0.Progress{}, time.Second)
 	if !errors.As(err, &e) || e.Code != "BUDGET_EXCEEDED" {
 		t.Fatalf("coded handler error = %v, want BUDGET_EXCEEDED", err)
+	}
+}
+
+// TestReleaseLetsTheNextClaimInImmediately is the redeploy case. FABRIC_CELLS
+// has no TTL (Invariant XV needs the epoch to survive), so a holder that just
+// exits leaves a record whose `until` refuses every challenger — including its
+// own restart, which is a different owner — for a full LeaseTTL. Handing the
+// key back has to work without moving the clock, and it has to leave the epoch
+// where it was so the next holder still writes prev+1.
+func TestReleaseLetsTheNextClaimInImmediately(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	key := bus.KeyCell("home", "fleet")
+	a, err := cell.Claim(t.Context(), b, key, "A", cell.LeaseTTL, clk.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without the release this is ErrHeld: the clock has not moved.
+	if _, err := cell.Claim(t.Context(), b, key, "B", cell.LeaseTTL, clk.Now); !errors.Is(err, cell.ErrHeld) {
+		t.Fatalf("claim over a live lease = %v, want ErrHeld", err)
+	}
+	if err := a.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	bb, err := cell.Claim(t.Context(), b, key, "B", cell.LeaseTTL, clk.Now)
+	if err != nil {
+		t.Fatalf("claim after release = %v, want the key handed over with no wait", err)
+	}
+	if bb.Epoch() != a.Epoch()+1 {
+		t.Fatalf("epoch after release = %d, want %d; releasing must hand the key back, not reset the fence",
+			bb.Epoch(), a.Epoch()+1)
+	}
+}
+
+// TestDeposedCellReportsItself: a holder whose lease was taken stops serving,
+// and the process that spawned it has to be able to learn that. Without
+// Done/Err the host keeps running beside a cell that answers nothing and the
+// only symptom is every caller timing out.
+func TestDeposedCellReportsItself(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	a, err := cell.Spawn(t.Context(), cell.Config{
+		Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: "A",
+		Interval: time.Millisecond, Now: clk.Now, Log: quiet(),
+	}, func(context.Context, *fabricv0.Envelope) ([]byte, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	select {
+	case <-a.Done():
+		t.Fatal("a live cell reported itself done")
+	default:
+	}
+
+	clk.Advance(cell.LeaseTTL + time.Second)
+	if _, err := cell.Claim(t.Context(), b, bus.KeyCell("home", "fleet"), "B", cell.LeaseTTL, clk.Now); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deposed holder never closed Done; its host cannot tell it stopped serving")
+	}
+	if !errors.Is(a.Err(), fabric.ErrLeaseLost) {
+		t.Fatalf("Err = %v, want ErrLeaseLost so the host knows it was deposed rather than shut down", a.Err())
 	}
 }

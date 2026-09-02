@@ -192,6 +192,7 @@ type TaskSpec struct {
 	Inputs         []ObjectRef
 	IdempotencyKey string
 	Deadline       time.Time
+	NotBefore      time.Time
 	MaxAttempts    int
 	Scope          string
 	EstimatedUnits int64
@@ -200,12 +201,20 @@ type TaskSpec struct {
 
 type TaskOption func(*TaskSpec)
 
-func Queue(id string) TaskOption        { return func(s *TaskSpec) { s.Queue = id } }
-func Priority(p int) TaskOption         { return func(s *TaskSpec) { s.Priority = p } }
-func Needs(r Resources) TaskOption      { return func(s *TaskSpec) { s.Requires = r } }
-func Scope(v string) TaskOption         { return func(s *TaskSpec) { s.Scope = v } }
-func MaxAttempts(n int) TaskOption      { return func(s *TaskSpec) { s.MaxAttempts = n } }
-func Deadline(t time.Time) TaskOption   { return func(s *TaskSpec) { s.Deadline = t } }
+func Queue(id string) TaskOption      { return func(s *TaskSpec) { s.Queue = id } }
+func Priority(p int) TaskOption       { return func(s *TaskSpec) { s.Priority = p } }
+func Needs(r Resources) TaskOption    { return func(s *TaskSpec) { s.Requires = r } }
+func Scope(v string) TaskOption       { return func(s *TaskSpec) { s.Scope = v } }
+func MaxAttempts(n int) TaskOption    { return func(s *TaskSpec) { s.MaxAttempts = n } }
+func Deadline(t time.Time) TaskOption { return func(s *TaskSpec) { s.Deadline = t } }
+
+// NotBefore holds a task out of placement until t. ADMIT already enforces the
+// column — it is what the retry backoff writes — and this is the caller's way
+// to reach it: "run the nightly index at 03:00" needs no timer goroutine in the
+// caller's process, and a submission that must not run before its inputs land
+// says so at submit time rather than being resubmitted later.
+func NotBefore(t time.Time) TaskOption { return func(s *TaskSpec) { s.NotBefore = t } }
+
 func EstimatedUnits(n int64) TaskOption { return func(s *TaskSpec) { s.EstimatedUnits = n } }
 func MaxCost(micro int64) TaskOption    { return func(s *TaskSpec) { s.MaxCost = micro } }
 func Idempotency(key string) TaskOption { return func(s *TaskSpec) { s.IdempotencyKey = key } }
@@ -308,7 +317,7 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 		Requires: requires, RequestFP: adv.GetRequestFp(), Request: payload,
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),
-		Deadline: spec.Deadline,
+		Deadline: spec.Deadline, NotBefore: spec.NotBefore,
 	})
 	if err != nil {
 		return "", err

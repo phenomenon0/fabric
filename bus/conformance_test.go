@@ -55,6 +55,23 @@ func TestSentinels(t *testing.T) {
 			if _, err := kv.Update(ctx, key, []byte("x"), 7); !errors.Is(err, bus.ErrConflict) {
 				t.Errorf("Update on an absent key = %v, want ErrConflict", err)
 			}
+			// A CAS write is a write, and Watch has to report it. §13.1's
+			// coord.<cell> is only ever written by Create and Update, and a
+			// worker learns the live coordinator's epoch by watching
+			// FABRIC_CELLS — on a transport whose Watch only followed
+			// Announce the fence would go quiet rather than fail, and a
+			// worker would keep taking work from a superseded coordinator.
+			seen := make(chan string, 8)
+			w, err := b.Watch(bus.KeyCells("home"), func(k string, v []byte, gone bool) {
+				if k == key && !gone {
+					seen <- string(v)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Unsubscribe()
+
 			rev, err := kv.Create(ctx, key, []byte("one"))
 			if err != nil {
 				t.Fatal(err)
@@ -68,6 +85,18 @@ func TestSentinels(t *testing.T) {
 			if _, err := kv.Update(ctx, key, []byte("two"), rev); err != nil {
 				t.Errorf("Update at the held revision = %v, want it to land", err)
 			}
+			// Both writes, in order, and nothing from the two refused ones.
+			for _, want := range []string{"one", "two"} {
+				select {
+				case got := <-seen:
+					if got != want {
+						t.Fatalf("Watch reported %q, want %q; a refused CAS must not be announced", got, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Watch never reported the CAS write %q", want)
+				}
+			}
+
 			if err := b.PutObject(ctx, "blob", strings.NewReader("hi")); err != nil {
 				t.Fatal(err)
 			}
