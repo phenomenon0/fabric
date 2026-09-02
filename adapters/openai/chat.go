@@ -1,0 +1,140 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+
+	"github.com/phenomenon0/fabric"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+// The OpenAI wire shape, which is the only thing §15's llm.generate backends
+// have in common: llama-swap, mlx, vllm and ollama all speak it. It lives here
+// rather than once per adapter because a second copy is a second place for the
+// reasoning_content fallback and the usage mapping to drift, and those two are
+// the difference between "the model said nothing" and a caller that cannot
+// tell a stall from a refusal.
+type chatRequest struct {
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	MaxTokens   uint32        `json:"max_tokens,omitempty"`
+	Temperature float32       `json:"temperature,omitempty"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// Reasoning is llama.cpp's / mlx's reasoning_content, which several of this
+	// fleet's models fill instead of content: a thinking model that hits
+	// max_tokens mid-thought answers with an empty content and its whole
+	// output here. Reading it is the difference between "the model said
+	// nothing" and "the model was still thinking" — and a caller handed an
+	// empty string cannot tell those apart.
+	Reasoning string `json:"reasoning_content,omitempty"`
+}
+
+type chatResponse struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		Message chatMessage `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     uint32 `json:"prompt_tokens"`
+		CompletionTokens uint32 `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+// Chat posts one completion to an OpenAI-compatible server and returns §10's
+// reply. The model name is the caller's, not the server's echo of it: llama.cpp
+// under llama-swap answers with the GGUF path it was started with, which is not
+// a name any caller can ask for again and is not the name in cap_attrs the
+// attempt was reserved against (Invariant XI).
+//
+// Every failure is a coded fabric.Error (Invariant VIII): a transport failure or
+// a 5xx is WORKER_LOST and retryable, because the backend being down or busy is
+// exactly the case another attempt may survive; a 4xx is not, because asking
+// again with the same body gets the same answer.
+func Chat(ctx context.Context, hc *http.Client, base, model string, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
+	body := chatRequest{Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature()}
+	for _, m := range in.GetMessages() {
+		body.Messages = append(body.Messages, chatMessage{Role: m.GetRole(), Content: m.GetContent()})
+	}
+	b, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	url := base + "/v1/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+			Message: "POST " + url + ": " + err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code,
+			Retryable: resp.StatusCode >= 500,
+			Message:   "POST " + url + ": " + resp.Status + ": " + readLimited(resp)}
+	}
+	var out chatResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+			Message: url + " reply: " + err.Error()}
+	}
+	if len(out.Choices) == 0 {
+		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+			Message: url + " returned no choices"}
+	}
+	text := out.Choices[0].Message.Content
+	if text == "" {
+		text = out.Choices[0].Message.Reasoning
+	}
+	return &fabricv0.GenerateReply{
+		Text:  text,
+		Model: model,
+		Usage: &fabricv0.Usage{
+			PromptTokens:     out.Usage.PromptTokens,
+			CompletionTokens: out.Usage.CompletionTokens,
+		},
+	}, nil
+}
+
+// Model is the rule §16's Invariant XI turns on, shared by every llm.generate
+// adapter: the instance placement chose wins over the one the body names.
+//
+// The fabric advertises one capability per model and §8 scored, filtered and
+// reserved VRAM for exactly one of them (Assign.cap_attrs). Running a different
+// model than the one that was priced spends weights the reservation never
+// covered — the 30 GiB-against-4 GiB case — so a request that disagrees is
+// refused rather than quietly honoured. fallback is what an unplaced call (a
+// `Do`, which has no reservation) gets: the adapter's own cheapest answer.
+func Model(ctx context.Context, requested, fallback string) (string, error) {
+	if placed := fabric.Placed(ctx)["model"]; placed != "" {
+		if requested != "" && requested != placed {
+			return "", &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+				Message: "llm.generate: request asks for " + requested + " but placement reserved VRAM for " + placed,
+				Hint:    "constrain the submit to model=" + requested + " so placement can pick that instance"}
+		}
+		return placed, nil
+	}
+	if requested != "" {
+		return requested, nil
+	}
+	return fallback, nil
+}
+
+// readLimited is the first 512 bytes of an error body, so a proxy that answers
+// HTML does not put a page in the task's error_json. One Read is not the first
+// 512 bytes — a chunked body can hand back ten — and an error message truncated
+// to whatever the first packet held is how a diagnosis gets lost.
+func readLimited(resp *http.Response) string {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return string(bytes.TrimSpace(b))
+}

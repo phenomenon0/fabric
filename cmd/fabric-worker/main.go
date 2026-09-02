@@ -22,6 +22,7 @@ import (
 
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
+	"github.com/phenomenon0/fabric/adapters/openai"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
@@ -32,6 +33,9 @@ import (
 type opts struct {
 	swapURL  string
 	swapConf string
+	oaiURL   string
+	oaiName  string
+	oaiVRAM  int64
 }
 
 // adapters is the registry -adapters names. An adapter registers itself
@@ -39,7 +43,7 @@ type opts struct {
 // adapter advertises one capability per model and republishes the set on a
 // residency ticker — a shape a single (cap, handler) tuple cannot hold.
 //
-// ponytail: two entries. §11's others (comfy, shell, fleet) are separate
+// ponytail: three entries. §11's others (comfy, shell, fleet) are separate
 // packages that will register the same way; an empty registry with a plugin
 // loader would be scaffolding for code nobody has written.
 var adapters = map[string]func(context.Context, *fabric.Fabric, opts) error{
@@ -54,6 +58,9 @@ var adapters = map[string]func(context.Context, *fabric.Fabric, opts) error{
 	},
 	"llamaswap": func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return llamaswap.Register(ctx, f, llamaswap.Config{URL: o.swapURL, ConfigPath: o.swapConf})
+	},
+	"openai": func(ctx context.Context, f *fabric.Fabric, o opts) error {
+		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM})
 	},
 }
 
@@ -142,11 +149,17 @@ func run() error {
 		node     = flag.String("node", host, "node name; the worker id is <node>/<boot>")
 		cellN    = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds    = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names    = flag.String("adapters", "echo", "comma-separated adapters to serve (echo, llamaswap)")
+		names    = flag.String("adapters", "echo", "comma-separated adapters to serve (echo, llamaswap, openai)")
 		maxc     = flag.Uint("max-concurrency", 4, "most tasks to run at once")
 		resFlag  = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
 		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
 		swapConf = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
+		oaiURL   = flag.String("openai.base", "", "OpenAI-compatible server base URL, e.g. http://127.0.0.1:8090")
+		oaiName  = flag.String("openai.server", "openai", "name that server goes by in the advert's server attr")
+		// Bytes, not a suffixed string like -resources: this is one number an
+		// operator either knows or leaves alone, and 0 means unknown (§15's mlx
+		// row runs on unified memory, where there is no separate pool to book).
+		oaiVRAM = flag.Int64("openai.vram", 0, "bytes to reserve per call; 0 = unknown (unified memory)")
 	)
 	flag.Parse()
 	log := slog.Default()
@@ -191,7 +204,8 @@ func run() error {
 	}
 	defer f.Close()
 
-	o := opts{swapURL: *swapURL, swapConf: *swapConf}
+	o := opts{swapURL: *swapURL, swapConf: *swapConf,
+		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: *oaiVRAM}
 	for _, name := range chosen {
 		if err := adapters[name](ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)

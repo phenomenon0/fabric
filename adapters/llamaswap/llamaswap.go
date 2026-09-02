@@ -10,11 +10,9 @@
 package llamaswap
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,6 +22,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/adapters/openai"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -330,36 +329,6 @@ func (a *adapter) resident() string {
 	return ""
 }
 
-type chatRequest struct {
-	Model       string        `json:"model"`
-	Messages    []chatMessage `json:"messages"`
-	MaxTokens   uint32        `json:"max_tokens,omitempty"`
-	Temperature float32       `json:"temperature,omitempty"`
-}
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-	// Reasoning is llama.cpp's reasoning_content, which several of this
-	// machine's models fill instead of content: a thinking model that hits
-	// max_tokens mid-thought answers with an empty content and its whole
-	// output here. Reading it is the difference between "the model said
-	// nothing" and "the model was still thinking" — and a caller handed an
-	// empty string cannot tell those apart.
-	Reasoning string `json:"reasoning_content,omitempty"`
-}
-
-type chatResponse struct {
-	Model   string `json:"model"`
-	Choices []struct {
-		Message chatMessage `json:"message"`
-	} `json:"choices"`
-	Usage struct {
-		PromptTokens     uint32 `json:"prompt_tokens"`
-		CompletionTokens uint32 `json:"completion_tokens"`
-	} `json:"usage"`
-}
-
 // generate is the handler for every advertised model: one OpenAI-shaped POST
 // with the model name llama-swap knows it by.
 func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
@@ -367,105 +336,34 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
 			Message: "llm.generate: no messages"}
 	}
-	model := in.GetModel()
-	// The instance placement chose wins. This adapter advertises one
-	// llm.generate per model, and §8 scored, filtered and reserved VRAM for
-	// exactly one of them (Assign.cap_attrs, §21 phase 4 round 1). Running a
-	// different model than the one that was priced spends weights the
-	// reservation never covered — the 30 GiB-against-4 GiB case Invariant XI
-	// exists to stop — so a request that disagrees is refused rather than
-	// quietly honoured.
-	if placed := fabric.Placed(ctx)["model"]; placed != "" {
-		if model != "" && model != placed {
-			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
-				Message: "llm.generate: request asks for " + model + " but placement reserved VRAM for " + placed,
-				Hint:    "constrain the submit to model=" + model + " so placement can pick that instance"}
-		}
-		model = placed
+	// The instance placement chose wins over the one the body names
+	// (Invariant XI); with no placement — a `Do`, which has neither a task row
+	// nor a reservation — the resident model is the fallback, because that is
+	// the 40-60 s answer (§8.1) and only this adapter knows what llama-swap has
+	// in VRAM right now.
+	//
+	// ponytail: a `Do` reserves nothing, so two concurrent unplaced calls can
+	// each trigger a swap llama-swap then serialises. llama-swap stays the
+	// arbiter and neither call is wrong, they are just slow; route generation
+	// through Submit the day that latency matters.
+	fallback := a.resident()
+	if fallback == "" {
+		fallback = a.models[0].Name
 	}
-	if model == "" {
-		// No model named and no placement (a `Do`, which has neither a task row
-		// nor a reservation): take the resident one. That is the 40-60 s answer
-		// (§8.1), and it is the adapter's to make because only it knows what
-		// llama-swap has in VRAM right now.
-		//
-		// ponytail: a `Do` reserves nothing, so two concurrent unplaced calls
-		// can each trigger a swap llama-swap then serialises. llama-swap stays
-		// the arbiter and neither call is wrong, they are just slow; route
-		// generation through Submit the day that latency matters.
-		if model = a.resident(); model == "" {
-			model = a.models[0].Name
-		}
-	}
-	body := chatRequest{
-		Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature(),
-	}
-	for _, m := range in.GetMessages() {
-		body.Messages = append(body.Messages, chatMessage{Role: m.GetRole(), Content: m.GetContent()})
-	}
-	b, err := json.Marshal(body)
+	model, err := openai.Model(ctx, in.GetModel(), fallback)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		a.cfg.URL+"/v1/chat/completions", bytes.NewReader(b))
+	// The reply names the alias placement chose, not llama.cpp's echo of the
+	// GGUF path on the serving host: openai.Chat fills it from `model` for
+	// exactly that reason.
+	out, err := openai.Chat(ctx, a.http, a.cfg.URL, model, in)
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := a.http.Do(req)
-	if err != nil {
-		// The transport failed, which for a local proxy is llama-swap being
-		// down or the swap being killed. Retryable: the next attempt may find
-		// it back (Invariant VIII — it is a coded error either way).
-		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
-			Message: "llama-swap: " + err.Error()}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code,
-			Retryable: resp.StatusCode >= 500,
-			Message:   "llama-swap " + resp.Status + ": " + readLimited(resp)}
-	}
-	var out chatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
-			Message: "llama-swap reply: " + err.Error()}
-	}
-	if len(out.Choices) == 0 {
-		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
-			Message: "llama-swap returned no choices"}
-	}
-	text := out.Choices[0].Message.Content
-	if text == "" {
-		text = out.Choices[0].Message.Reasoning
 	}
 	// §8.5: local hardware is free, and saying so is not the same as saying
 	// nothing. A reported zero corrects the queue's window from the estimate;
 	// silence would leave the estimate standing.
 	fabric.ReportCost(ctx, 0)
-	return &fabricv0.GenerateReply{
-		Text: text,
-		// The alias placement chose, not out.Model. llama.cpp echoes back
-		// whatever it was started with, which under llama-swap is the GGUF path
-		// on the serving host — "/models/Qwen3-8B-Q4_K_M.gguf" is not a name any
-		// caller can ask for again, and it is not the name in cap_attrs that
-		// this attempt was reserved against. The reply has to name the same
-		// instance the reservation booked (Invariant XI) or a caller comparing
-		// them sees a swap that never happened.
-		Model: model,
-		Usage: &fabricv0.Usage{
-			PromptTokens:     out.Usage.PromptTokens,
-			CompletionTokens: out.Usage.CompletionTokens,
-		},
-	}, nil
-}
-
-// readLimited is the first 512 bytes of an error body, so a proxy that answers
-// HTML does not put a page in the task's error_json. One Read is not the first
-// 512 bytes — a chunked body can hand back ten — and an error message truncated
-// to whatever the first packet held is how a diagnosis gets lost.
-func readLimited(resp *http.Response) string {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return string(bytes.TrimSpace(b))
+	return out, nil
 }

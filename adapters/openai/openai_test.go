@@ -1,0 +1,266 @@
+package openai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/phenomenon0/fabric"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+func quiet() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+// server is a stand-in mlx: /v1/models lists what it holds and
+// /v1/chat/completions answers in the OpenAI shape, recording what it was
+// asked. Which model the POST names is the one thing that decides which
+// weights actually run.
+type server struct {
+	*httptest.Server
+	mu     sync.Mutex
+	models []string
+	asked  []chatRequest
+	// reasoning fills reasoning_content instead of content, which is what a
+	// thinking model does when max_tokens lands mid-thought.
+	reasoning bool
+}
+
+func newServer(t *testing.T, models ...string) *server {
+	s := &server{models: models}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		type ent struct {
+			ID     string `json:"id"`
+			Object string `json:"object"`
+		}
+		out := struct {
+			Data []ent `json:"data"`
+		}{}
+		for _, m := range s.models {
+			out.Data = append(out.Data, ent{ID: m, Object: "model"})
+		}
+		json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.asked = append(s.asked, req)
+		msg := map[string]string{"role": "assistant", "content": "hello from " + req.Model}
+		if s.reasoning {
+			msg = map[string]string{"role": "assistant", "content": "", "reasoning_content": "still thinking about " + req.Model}
+		}
+		s.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{
+			"model":   req.Model,
+			"choices": []map[string]any{{"message": msg}},
+			"usage":   map[string]int{"prompt_tokens": 7, "completion_tokens": 3},
+		})
+	})
+	s.Server = httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *server) lastAsk(t *testing.T) chatRequest {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.asked) == 0 {
+		t.Fatal("the model server was never asked for a completion")
+	}
+	return s.asked[len(s.asked)-1]
+}
+
+func openFabric(t *testing.T) *fabric.Fabric {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	dir := t.TempDir()
+	f, err := fabric.Open(ctx, fabric.Config{
+		Node: "depths-mac", Objects: dir, Store: filepath.Join(dir, "fabric.db"), Log: quiet(),
+		Resources: fabric.Resources{"vram_bytes": 64 << 30},
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { f.Close(); cancel() })
+	return f
+}
+
+// The advert is this adapter's whole interface to §8: the coordinator asks the
+// server nothing and places on what is advertised. So the two facts that decide
+// placement are the ones worth pinning — a model the server lists but the
+// adapter does not advertise cannot be asked for by name at all (§8's filter
+// matches model=), and a vram_bytes the operator did not declare would make
+// §8's filter refuse work on a machine whose GPU memory IS its system memory
+// (M3 Ultra): unknown is not the same as zero-cost, and inventing a number
+// there is a reservation against a pool that does not exist.
+func TestTheAdvertNamesEveryModelTheServerLists(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t, "qwen3.6-35b-a3b", "gemma-4-26b")
+	f := openFabric(t)
+	if err := Register(ctx, f, Config{URL: s.URL, Server: "mlx", Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx"}, models: s.models}
+	caps := a.caps()
+	if len(caps) != 2 {
+		t.Fatalf("advert has %d capabilities, want one per listed model", len(caps))
+	}
+	for i, c := range caps {
+		if c.Name != "llm.generate" {
+			t.Errorf("capability %d is %q, want llm.generate", i, c.Name)
+		}
+		if c.Attrs["model"] != s.models[i] || c.Attrs["server"] != "mlx" {
+			t.Errorf("attrs %v, want model=%s server=mlx", c.Attrs, s.models[i])
+		}
+		if c.Attrs["loaded"] != "true" {
+			t.Errorf("attrs %v: a server that swaps nothing holds what it lists, and §8.1's "+
+				"score cannot prefer this node without it", c.Attrs)
+		}
+		if _, ok := c.Requires["vram_bytes"]; ok {
+			t.Errorf("requires %v: VRAM 0 means unknown, and a reservation nobody declared "+
+				"refuses work on unified memory", c.Requires)
+		}
+	}
+
+	// The same adapter on a discrete-GPU box: the operator declares the number
+	// and §8's filter gets to do its job.
+	sized := &adapter{cfg: Config{URL: s.URL, Server: "vllm", VRAM: 16 << 30}, models: s.models}
+	if got := sized.caps()[0].Requires["vram_bytes"]; got != 16<<30 {
+		t.Errorf("requires vram_bytes = %d, want the declared 16 GiB", got)
+	}
+}
+
+// A worker whose model server is down must not come up: it would heartbeat,
+// look healthy, advertise nothing, and never be placed on (§6) — the failure
+// mode an operator only discovers when the work silently does not run.
+func TestRegisterRefusesAServerItCannotList(t *testing.T) {
+	f := openFabric(t)
+	// A port nothing listens on: httptest hands out a real one and closes it.
+	dead := httptest.NewServer(http.NotFoundHandler())
+	url := dead.URL
+	dead.Close()
+
+	err := Register(t.Context(), f, Config{URL: url, Server: "mlx", Log: quiet()})
+	if err == nil {
+		t.Fatal("Register succeeded against a server that is not there; the worker would " +
+			"advertise nothing and be placed on never")
+	}
+	if !strings.Contains(err.Error(), "/v1/models") {
+		t.Errorf("error %v, want it to name the discovery call an operator has to fix", err)
+	}
+
+	// And an empty list is the same failure with a live server.
+	empty := newServer(t)
+	if err := Register(t.Context(), f, Config{URL: empty.URL, Log: quiet()}); err == nil {
+		t.Fatal("Register succeeded against a server that lists no model")
+	}
+}
+
+// The handler is the model's only route to the GPU: what it POSTs is what runs,
+// and what it returns is what the queue's accounting and the caller both read.
+// Usage is not decoration here — §17 row 2's per-node tok/s is computed from
+// completion_tokens, and a handler that dropped it would report zero throughput
+// for work that really ran.
+func TestTheHandlerPostsTheNamedModelAndReportsItsUsage(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t, "qwen3.6-35b-a3b", "gemma-4-26b")
+	f := openFabric(t)
+	if err := Register(ctx, f, Config{URL: s.URL, Server: "mlx", Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	out, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate",
+		&fabricv0.GenerateRequest{
+			Messages:  []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+			Model:     "gemma-4-26b",
+			MaxTokens: 32,
+		}, fabric.Timeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if ask := s.lastAsk(t); ask.Model != "gemma-4-26b" || ask.MaxTokens != 32 {
+		t.Errorf("POST body = %+v, want the named model and its max_tokens", ask)
+	}
+	if out.GetText() != "hello from gemma-4-26b" {
+		t.Errorf("text = %q, want the answer for the model that was asked for", out.GetText())
+	}
+	if out.GetModel() != "gemma-4-26b" {
+		t.Errorf("reply names %q, want the model the call was placed on", out.GetModel())
+	}
+	if out.GetUsage().GetCompletionTokens() != 3 || out.GetUsage().GetPromptTokens() != 7 {
+		t.Errorf("usage = %v, want the counts the server reported", out.GetUsage())
+	}
+}
+
+// A thinking model that hits max_tokens mid-thought answers with an empty
+// content and its whole output in reasoning_content. Returning "" there tells a
+// caller the model said nothing, which is indistinguishable from a stall — and
+// on this fleet that is the ordinary case at max_tokens 32, not an edge.
+func TestAThinkingModelsOutputIsNotReportedAsSilence(t *testing.T) {
+	s := newServer(t, "qwen3.6-35b-a3b")
+	s.reasoning = true
+	out, err := Chat(t.Context(), s.Client(), s.URL, "qwen3.6-35b-a3b",
+		&fabricv0.GenerateRequest{Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if !strings.Contains(out.GetText(), "still thinking") {
+		t.Errorf("text = %q, want the reasoning_content the model actually produced", out.GetText())
+	}
+}
+
+// Invariant XI, from the adapter's side: placement reserved one instance's
+// VRAM, and a body naming another must be refused rather than quietly run —
+// otherwise a model the fabric never booked runs against another one's
+// reservation. The refusal is a schema error because it is the caller's own two
+// fields disagreeing, and the request must never reach the server at all.
+func TestARequestThatContradictsThePlacedModelIsRefused(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t, "qwen3.6-35b-a3b", "gemma-4-26b")
+	f := openFabric(t)
+	if err := Register(ctx, f, Config{URL: s.URL, Server: "mlx", Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	id, err := fabric.Submit(ctx, f, "llm.generate", &fabricv0.GenerateRequest{
+		Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+		Model:    "gemma-4-26b",
+	}, fabric.Attr("model", "qwen3.6-35b-a3b"))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	_, err = fabric.Await[*fabricv0.GenerateReply](ctx, f, id)
+	var ferr *fabric.Error
+	if !errors.As(err, &ferr) || ferr.Code != fabric.ErrSchemaMismatch.Code {
+		t.Fatalf("await = %v, want SCHEMA_MISMATCH: the task was placed on qwen3.6 and the body asks for gemma", err)
+	}
+	s.mu.Lock()
+	asked := len(s.asked)
+	s.mu.Unlock()
+	if asked != 0 {
+		t.Errorf("the server was asked %d times; a contradicted placement must not reach the GPU", asked)
+	}
+
+	// An unplaced call (the Command lane takes no reservation) has nothing to
+	// contradict, so the adapter picks: what the caller named, else its own.
+	if got, err := Model(ctx, "", "fallback"); err != nil || got != "fallback" {
+		t.Errorf("Model(unplaced, unnamed) = %q, %v; want the adapter's own choice", got, err)
+	}
+}

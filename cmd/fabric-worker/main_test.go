@@ -21,6 +21,7 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 		{"the default", "echo", 1, ""},
 		{"whitespace and a trailing comma", " echo , ", 1, ""},
 		{"the two real ones", "echo,llamaswap", 2, ""},
+		{"the pair depths-mac runs", "echo,openai", 2, ""},
 		{"a typo", "eco", 0, "eco"},
 		{"one good name and one typo", "echo,olama", 0, "olama"},
 		{"empty", "", 0, "advertise nothing"},

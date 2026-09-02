@@ -130,6 +130,21 @@ matrix:
 	}
 }
 
+// chatRequest is the OpenAI body this stub decodes. adapters/openai owns the
+// production copy and keeps it unexported: the shape asserted here is the
+// contract llama-swap is sent, not that package's internals, and a test that
+// forced them to be exported would widen an adapter's API for a stub.
+type chatRequest struct {
+	Model     string        `json:"model"`
+	Messages  []chatMessage `json:"messages"`
+	MaxTokens uint32        `json:"max_tokens"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
 // swap is a stand-in llama-swap: /running says what is resident and
 // /v1/chat/completions answers in the OpenAI shape. It records the request
 // bodies, because "the handler POSTs the model name" is the one thing that
