@@ -3,3 +3,6 @@ BLUEPRINT.html
 *.db-wal
 *.db-shm
 /bin/
+/fabricd
+/fabric-worker
+/fabric

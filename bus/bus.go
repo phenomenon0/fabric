@@ -72,3 +72,46 @@ func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd."
 // under it with a TTL and the coordinator Watches it (§9.2).
 func KeyWorkers(cell string) string        { return "fabric." + cell + ".worker." }
 func KeyWorker(cell, worker string) string { return KeyWorkers(cell) + worker }
+
+// SubjCell is §9.2's Cell mailbox: request/reply with exactly one subscriber,
+// which is the epoch holder. No queue group — a second subscriber would be a
+// second writer, which is the whole thing Invariant IV forbids.
+func SubjCell(cell, name string) string { return "fabric." + cell + ".cell." + name }
+
+// KeyCells is the FABRIC_CELLS KV prefix and KeyCell one lease in it (§9.2:
+// {owner, epoch, until}, CAS on revision). KeyCoord is §13.1's own key: the
+// coordinator is a Cell, so its authority lease lives in the same bucket under
+// the reserved name "coord.<cell>".
+func KeyCells(cell string) string      { return "fabric." + cell + ".cell." }
+func KeyCell(cell, name string) string { return KeyCells(cell) + name }
+func KeyCoord(cell string) string      { return KeyCell(cell, "coord."+cell) }
+
+// Entry is one KV read: the bytes and the revision a CAS writes against.
+type Entry struct {
+	Value    []byte
+	Revision uint64
+}
+
+// KV is the compare-and-swap half of the bus that Announce/Watch do not cover.
+//
+// It is a second interface rather than four more methods on Bus because the
+// two have different users and different failure modes: Announce is liveness,
+// last-writer-wins and expiring, and every worker does it; KV is §13's
+// single-writer election, where losing the CAS is the *point* and a
+// last-writer-wins Put would elect two owners. A transport that cannot do CAS
+// can still carry tasks (Invariant VII) — it just cannot host a Cell.
+type KV interface {
+	Get(ctx context.Context, key string) (Entry, error)
+	// Create writes a key that does not exist. ErrConflict when it does.
+	Create(ctx context.Context, key string, val []byte) (uint64, error)
+	// Update writes a key at an exact revision. ErrConflict when it moved.
+	Update(ctx context.Context, key string, val []byte, rev uint64) (uint64, error)
+}
+
+// ErrKeyNotFound is a Get on a key nothing has written.
+var ErrKeyNotFound = errors.New("fabric/bus: key not found")
+
+// ErrConflict is a lost CAS: the key already existed, or its revision moved
+// under the writer. For a Cell that means somebody else is the owner, which is
+// an answer, not a failure.
+var ErrConflict = errors.New("fabric/bus: revision conflict")

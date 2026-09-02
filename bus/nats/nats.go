@@ -1,0 +1,524 @@
+// Package nats is BLUEPRINT §9's v0 transport: the §9.1 Bus over NATS, with
+// the option of embedding the server in the same process (§9.3 — fabricd on
+// omen embeds nats-server; workers dial it over Tailscale).
+//
+// Everything §9.2 names is here and nothing else: core request/reply and
+// pub/sub for the task and command lanes, JetStream KV for FABRIC_WORKERS
+// (liveness, TTL 15 s) and FABRIC_CELLS (§13's CAS lease), JetStream streams
+// for the durable lane and an object store for FABRIC_OBJECTS.
+package nats
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	natsgo "github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/phenomenon0/fabric/bus"
+)
+
+// WorkerTTL is §9.2's FABRIC_WORKERS TTL and §6's "a worker that stops
+// heartbeating disappears from placement in ≤15 s". It is the bucket's MaxAge,
+// so every advert expires 15 s after it was last written and a worker
+// heartbeating every 5 s survives two lost heartbeats.
+//
+// It is not the only liveness check and is not meant to be: the coordinator
+// judges last_heartbeat_at against the same 15 s (§8's filter), because a
+// transport that drops an expiry notification must not leave a dead worker
+// eligible. Two mechanisms, one number.
+const WorkerTTL = 15 * time.Second
+
+const (
+	workersBucket = "FABRIC_WORKERS"
+	cellsBucket   = "FABRIC_CELLS"
+	objectsBucket = "FABRIC_OBJECTS"
+)
+
+// Config opens or dials one cell's bus.
+//
+// URL is the switch: dial it when set, start an embedded server when empty.
+// There is no Embedded bool because it would be a second way to say the same
+// thing and the two could disagree (§9.3's topology is "one embedded server,
+// everyone else dials it").
+type Config struct {
+	URL   string // "nats://100.108.6.13:4222"; empty starts an embedded server
+	Cell  string // "home"
+	Creds string // §9.4 nkey credentials file; empty = no client auth
+
+	// Host, Port and StoreDir configure the embedded server and are ignored
+	// when URL is set. Port 0 means §9.3's 4222; -1 asks the OS for a free one,
+	// which is what a test wants.
+	Host     string
+	Port     int
+	StoreDir string
+}
+
+// Bus is the §9.1 Bus and, for the CAS half, bus.KV.
+type Bus struct {
+	nc   *natsgo.Conn
+	js   jetstream.JetStream
+	srv  *natsserver.Server // nil unless embedded
+	cell string
+
+	workers jetstream.KeyValue
+	cells   jetstream.KeyValue
+
+	// mu guards the lazily-created durable stream and object-store handles.
+	// They are lazy because most nodes never touch either: a worker that runs
+	// llm.generate publishes no durable events and stores no blobs, and
+	// creating two more JetStream assets on every process start is two more
+	// ways for a node to fail to come up.
+	mu      sync.Mutex
+	streams map[string]jetstream.Stream
+	objects jetstream.ObjectStore
+}
+
+var _ bus.Bus = (*Bus)(nil)
+var _ bus.KV = (*Bus)(nil)
+
+// Open dials (or starts) the bus and makes sure the two KV buckets §9.2 names
+// exist. Both are created here rather than on first use because they are the
+// registration path: a worker whose first act is Announce must not have that
+// act be "create the bucket the coordinator is already watching".
+func Open(ctx context.Context, cfg Config) (*Bus, error) {
+	if cfg.Cell == "" {
+		cfg.Cell = "home"
+	}
+	b := &Bus{cell: cfg.Cell, streams: map[string]jetstream.Stream{}}
+
+	url := cfg.URL
+	if url == "" {
+		srv, err := embed(cfg)
+		if err != nil {
+			return nil, err
+		}
+		b.srv, url = srv, srv.ClientURL()
+	}
+
+	opts := []natsgo.Option{
+		natsgo.Name("fabric/" + cfg.Cell),
+		// Reconnect forever. A worker that gives up on the coordinator is a
+		// node that has to be restarted by hand, and §9.3's fleet cell is
+		// explicitly a link that comes and goes.
+		natsgo.MaxReconnects(-1),
+	}
+	if cfg.Creds != "" {
+		opts = append(opts, natsgo.UserCredentials(cfg.Creds))
+	}
+	// TODO(§9.4): `fabric enroll <node>` mints these credentials and writes the
+	// per-principal permissions (worker W may subscribe only
+	// fabric.<cell>.task.assign.W and write only key W in FABRIC_WORKERS).
+	// Until it exists, an embedded server started here runs with no auth at
+	// all and v0 trusts Tailscale membership, exactly as §9.4 says v0 does.
+	nc, err := natsgo.Connect(url, opts...)
+	if err != nil {
+		b.shutdown()
+		return nil, fmt.Errorf("fabric/bus/nats: connect %s: %w", url, err)
+	}
+	b.nc = nc
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
+	b.js = js
+	if b.workers, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: workersBucket, History: 1, TTL: WorkerTTL,
+	}); err != nil {
+		b.Close()
+		return nil, fmt.Errorf("fabric/bus/nats: %s: %w", workersBucket, err)
+	}
+	// FABRIC_CELLS has no TTL on purpose. §13's lease expiry is the `until` in
+	// the value, and the epoch beside it is monotonic — a challenger reads the
+	// old epoch and writes prev+1. Letting the key expire would erase the
+	// counter that Invariant XV's fence is built on, and the next holder would
+	// start again at 1 while a partitioned worker still remembered 7.
+	if b.cells, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: cellsBucket, History: 1,
+	}); err != nil {
+		b.Close()
+		return nil, fmt.Errorf("fabric/bus/nats: %s: %w", cellsBucket, err)
+	}
+	return b, nil
+}
+
+// embed is §9.3's "fabricd embeds nats-server with JetStream".
+func embed(cfg Config) (*natsserver.Server, error) {
+	port := cfg.Port
+	if port == 0 {
+		port = 4222
+	}
+	dir := cfg.StoreDir
+	if dir == "" {
+		return nil, errors.New("fabric/bus/nats: embedded server needs Config.StoreDir for JetStream")
+	}
+	srv, err := natsserver.NewServer(&natsserver.Options{
+		Host: cfg.Host, Port: port, JetStream: true, StoreDir: dir,
+		NoLog: true, NoSigs: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		srv.Shutdown()
+		return nil, errors.New("fabric/bus/nats: embedded server did not start")
+	}
+	return srv, nil
+}
+
+// URL is where workers should dial. Useful mostly for the embedded case, where
+// Port -1 means the port is not known until the server is up.
+func (b *Bus) URL() string {
+	if b.srv != nil {
+		return b.srv.ClientURL()
+	}
+	return b.nc.ConnectedUrl()
+}
+
+// Conn is the underlying connection. It exists so a test can sever one node's
+// link to the bus without stopping the process — the phase-2 failure this has
+// to survive — and so a caller can read connection status.
+func (b *Bus) Conn() *natsgo.Conn { return b.nc }
+
+func (b *Bus) Close() error {
+	if b.nc != nil {
+		b.nc.Close()
+	}
+	b.shutdown()
+	return nil
+}
+
+func (b *Bus) shutdown() {
+	if b.srv != nil {
+		b.srv.Shutdown()
+		b.srv.WaitForShutdown()
+	}
+}
+
+// ---- core ----------------------------------------------------------------
+
+func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout time.Duration) ([]byte, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	m, err := b.nc.RequestWithContext(ctx, subject, data)
+	switch {
+	case errors.Is(err, natsgo.ErrNoResponders):
+		// One round trip, not a timeout: §4.2's NO_WORKER is a fact the server
+		// knows immediately when nothing is subscribed.
+		return nil, bus.ErrNoResponders
+	case err != nil:
+		return nil, err
+	}
+	return m.Data, nil
+}
+
+// ponytail: bus.ErrNoReply has no NATS equivalent and is never returned here.
+// A responder that runs and answers nothing is indistinguishable on the wire
+// from one that is slow, so it surfaces as a timeout. Closing that gap means
+// the responder sending an explicit empty ack, which would collide with §9.2's
+// fenced writes, where a zero-byte reply already means "it landed".
+
+func (b *Bus) Publish(ctx context.Context, subject string, data []byte) error {
+	if err := b.nc.Publish(subject, data); err != nil {
+		return err
+	}
+	// Flushed, so Publish returning means the server has the message. §4's
+	// Cancel publishes and returns, and an unflushed buffer makes "the worker
+	// was told" unobservable to the caller and to any test of it.
+	return b.nc.FlushWithContext(ctx)
+}
+
+func (b *Bus) Subscribe(subject, queueGroup string, h func(bus.Msg)) (bus.Sub, error) {
+	cb := func(m *natsgo.Msg) {
+		msg := bus.Msg{Subject: m.Subject, Data: m.Data}
+		if m.Reply != "" {
+			msg.Reply = func(r []byte) { _ = m.Respond(r) }
+		}
+		h(msg)
+	}
+	var (
+		s   *natsgo.Subscription
+		err error
+	)
+	if queueGroup == "" {
+		s, err = b.nc.Subscribe(subject, cb)
+	} else {
+		s, err = b.nc.QueueSubscribe(subject, queueGroup, cb)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Flushed for the same reason Publish is: a subscription that has not
+	// reached the server yet is a subscription that drops the next message,
+	// and every caller here subscribes precisely because it is about to be
+	// sent something.
+	if err := b.nc.Flush(); err != nil {
+		return nil, err
+	}
+	return natsSub{s}, nil
+}
+
+type natsSub struct{ s *natsgo.Subscription }
+
+func (s natsSub) Unsubscribe() error {
+	err := s.s.Unsubscribe()
+	if errors.Is(err, natsgo.ErrBadSubscription) || errors.Is(err, natsgo.ErrConnectionClosed) {
+		return nil // idempotent, per bus.Sub
+	}
+	return err
+}
+
+// ---- durable -------------------------------------------------------------
+
+// DurablePublish writes into a JetStream stream dedicated to the subject.
+//
+// ponytail: one stream per subject, created on demand, rather than §9.2's
+// named FABRIC_EVT / FABRIC_TASK_EV / FABRIC_STREAM_<name>. Those names exist
+// to bound how much a wildcard stream captures, and a stream whose only
+// subject is the one being published to captures exactly as little. When
+// phase 3 declares durable *topics* the mapping becomes name-driven and this
+// becomes the fallback.
+func (b *Bus) DurablePublish(ctx context.Context, subject string, data []byte) error {
+	if _, err := b.stream(ctx, subject); err != nil {
+		return err
+	}
+	_, err := b.js.Publish(ctx, subject, data)
+	return err
+}
+
+// DurableSubscribe binds a named durable consumer, so a subscriber that was
+// away gets what it missed. That is the whole difference from Subscribe and
+// the reason the consumer name is a parameter: it is the identity that owns
+// the cursor.
+func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) (bus.Sub, error) {
+	ctx := context.Background()
+	st, err := b.stream(ctx, subject)
+	if err != nil {
+		return nil, err
+	}
+	cons, err := st.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: consumer, AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: subject,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cc, err := cons.Consume(func(m jetstream.Msg) {
+		// Ack only on success: a handler that failed has not consumed the
+		// message, and JetStream redelivering it is the point of the lane.
+		if err := h(bus.Msg{Subject: m.Subject(), Data: m.Data()}); err == nil {
+			_ = m.Ack()
+		} else {
+			_ = m.Nak()
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return consumeSub{cc}, nil
+}
+
+type consumeSub struct{ cc jetstream.ConsumeContext }
+
+func (s consumeSub) Unsubscribe() error { s.cc.Stop(); return nil }
+
+func (b *Bus) stream(ctx context.Context, subject string) (jetstream.Stream, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s, ok := b.streams[subject]; ok {
+		return s, nil
+	}
+	s, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name: streamName(subject), Subjects: []string{subject},
+	})
+	if err != nil {
+		return nil, err
+	}
+	b.streams[subject] = s
+	return s, nil
+}
+
+// streamName turns a subject into a legal stream name: NATS allows
+// [A-Za-z0-9_-] there, and every §9.2 subject is dots and those.
+func streamName(subject string) string {
+	return strings.ToUpper(strings.NewReplacer(".", "_", "*", "X", ">", "ALL", "/", "_").Replace(subject))
+}
+
+// ---- liveness (FABRIC_WORKERS) -------------------------------------------
+
+// Announce writes one liveness key. The bucket's TTL is the expiry, so the ttl
+// argument is accepted and not used per key: §9.2 gives FABRIC_WORKERS one TTL
+// for every advert in it, and a per-key TTL would be a second number that can
+// disagree with the one the coordinator filters on.
+func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Duration) error {
+	kv, err := b.bucket(key)
+	if err != nil {
+		return err
+	}
+	_, err = kv.Put(ctx, key, val)
+	return err
+}
+
+// Watch replays the current keys under prefix and then follows them.
+//
+// prefix is a subject prefix ending in "." (bus.KeyWorkers), which becomes a
+// NATS key filter by appending ">". A delete, a purge or a TTL expiry all
+// arrive as gone=true.
+func (b *Bus) Watch(prefix string, h func(key string, val []byte, gone bool)) (bus.Sub, error) {
+	kv, err := b.bucket(prefix)
+	if err != nil {
+		return nil, err
+	}
+	w, err := kv.Watch(context.Background(), strings.TrimSuffix(prefix, ".")+".>")
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case e, ok := <-w.Updates():
+				if !ok {
+					return
+				}
+				// nil marks the end of the initial replay, not a key.
+				if e == nil {
+					continue
+				}
+				h(e.Key(), e.Value(), e.Operation() != jetstream.KeyValuePut)
+			}
+		}
+	}()
+	return &watchSub{w: w, done: done}, nil
+}
+
+type watchSub struct {
+	w    jetstream.KeyWatcher
+	done chan struct{}
+	once sync.Once
+}
+
+func (s *watchSub) Unsubscribe() error {
+	var err error
+	s.once.Do(func() {
+		close(s.done)
+		err = s.w.Stop()
+	})
+	return err
+}
+
+// bucket routes a key to FABRIC_WORKERS or FABRIC_CELLS by its §9.2 prefix.
+// The Bus interface has one Announce/Watch pair and §9.2 has two buckets, and
+// the key already says which: the alternative is a bucket argument on the
+// interface, which every transport that has one namespace would have to ignore.
+func (b *Bus) bucket(key string) (jetstream.KeyValue, error) {
+	switch {
+	case strings.HasPrefix(key, bus.KeyWorkers(b.cell)):
+		return b.workers, nil
+	case strings.HasPrefix(key, bus.KeyCells(b.cell)):
+		return b.cells, nil
+	}
+	return nil, fmt.Errorf("fabric/bus/nats: key %q is in no §9.2 bucket for cell %q", key, b.cell)
+}
+
+// ---- CAS (FABRIC_CELLS) --------------------------------------------------
+
+func (b *Bus) Get(ctx context.Context, key string) (bus.Entry, error) {
+	kv, err := b.bucket(key)
+	if err != nil {
+		return bus.Entry{}, err
+	}
+	e, err := kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || errors.Is(err, jetstream.ErrKeyDeleted) {
+		return bus.Entry{}, bus.ErrKeyNotFound
+	}
+	if err != nil {
+		return bus.Entry{}, err
+	}
+	return bus.Entry{Value: e.Value(), Revision: e.Revision()}, nil
+}
+
+func (b *Bus) Create(ctx context.Context, key string, val []byte) (uint64, error) {
+	kv, err := b.bucket(key)
+	if err != nil {
+		return 0, err
+	}
+	rev, err := kv.Create(ctx, key, val)
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		return 0, bus.ErrConflict
+	}
+	return rev, err
+}
+
+func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (uint64, error) {
+	kv, err := b.bucket(key)
+	if err != nil {
+		return 0, err
+	}
+	got, err := kv.Update(ctx, key, val, rev)
+	if err != nil && isWrongRevision(err) {
+		return 0, bus.ErrConflict
+	}
+	return got, err
+}
+
+// isWrongRevision is the CAS refusal. JetStream reports it as a wrong
+// last-sequence API error rather than a sentinel, so it is matched on the
+// error code the server sends.
+func isWrongRevision(err error) bool {
+	var apiErr *jetstream.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence
+	}
+	return false
+}
+
+// ---- objects (FABRIC_OBJECTS) --------------------------------------------
+
+func (b *Bus) PutObject(ctx context.Context, name string, r io.Reader) error {
+	os, err := b.objectStore(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = os.Put(ctx, jetstream.ObjectMeta{Name: name}, r)
+	return err
+}
+
+func (b *Bus) GetObject(ctx context.Context, name string) (io.ReadCloser, error) {
+	os, err := b.objectStore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := os.Get(ctx, name)
+	if errors.Is(err, jetstream.ErrObjectNotFound) {
+		return nil, bus.ErrKeyNotFound
+	}
+	return res, err
+}
+
+func (b *Bus) objectStore(ctx context.Context) (jetstream.ObjectStore, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.objects != nil {
+		return b.objects, nil
+	}
+	os, err := b.js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: objectsBucket})
+	if err != nil {
+		return nil, err
+	}
+	b.objects = os
+	return os, nil
+}

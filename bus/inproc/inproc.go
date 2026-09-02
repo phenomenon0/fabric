@@ -36,7 +36,11 @@ type Bus struct {
 	// fan-out, and §9.2 has none.
 	next map[string]int
 	kv   map[string][]byte
-	obj  map[string][]byte
+	// rev is the CAS revision of each key and nextRev the counter that hands
+	// them out (bus.KV, §13's Cell lease).
+	rev     map[string]uint64
+	nextRev uint64
+	obj     map[string][]byte
 	// watchers fire on Announce. §9.2 puts worker adverts in a KV with a TTL
 	// and the coordinator watches it; here the delivery is synchronous, which
 	// is what makes a test's "worker B heartbeats, then the cycle runs" an
@@ -58,7 +62,7 @@ type watcher struct {
 
 func New() *Bus {
 	return &Bus{subs: map[string][]*sub{}, next: map[string]int{},
-		kv: map[string][]byte{}, obj: map[string][]byte{}}
+		kv: map[string][]byte{}, rev: map[string]uint64{}, obj: map[string][]byte{}}
 }
 
 func (s *sub) Unsubscribe() error {
@@ -222,7 +226,7 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 // clock to keep in step.
 func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Duration) error {
 	b.mu.Lock()
-	b.kv[key] = val
+	b.put(key, val)
 	ws := append([]*watcher(nil), b.watchers...)
 	b.mu.Unlock()
 	for _, w := range ws {
@@ -270,4 +274,50 @@ func (b *Bus) GetObject(ctx context.Context, name string) (io.ReadCloser, error)
 		return nil, bus.ErrNoResponders
 	}
 	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+// ---- CAS (bus.KV) --------------------------------------------------------
+//
+// The in-process bus implements §13's compare-and-swap so a Cell — and the
+// coordinator's own epoch lease (§13.1) — works with no network, which is
+// Invariant VII. Revisions are a single counter over the whole map rather than
+// per key: CAS only ever compares a revision it read from the same key, and a
+// shared counter cannot collide where a per-key one could be reused after a
+// delete.
+func (b *Bus) Get(ctx context.Context, key string) (bus.Entry, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	v, ok := b.kv[key]
+	if !ok {
+		return bus.Entry{}, bus.ErrKeyNotFound
+	}
+	return bus.Entry{Value: v, Revision: b.rev[key]}, nil
+}
+
+func (b *Bus) Create(ctx context.Context, key string, val []byte) (uint64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.kv[key]; ok {
+		return 0, bus.ErrConflict
+	}
+	return b.put(key, val), nil
+}
+
+func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (uint64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.kv[key]; !ok {
+		return 0, bus.ErrKeyNotFound
+	}
+	if b.rev[key] != rev {
+		return 0, bus.ErrConflict
+	}
+	return b.put(key, val), nil
+}
+
+// put writes under b.mu and hands out the next revision.
+func (b *Bus) put(key string, val []byte) uint64 {
+	b.nextRev++
+	b.kv[key], b.rev[key] = val, b.nextRev
+	return b.nextRev
 }
