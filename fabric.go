@@ -5,6 +5,7 @@
 package fabric
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -39,12 +40,12 @@ type Config struct {
 	// Now is the clock. Injectable so a test can expire a 30 s lease without
 	// spending 30 s, and so a simulated worker can simply stop advancing.
 	Now func() time.Time
-	// Manual stops the periodic cycle, heartbeat and renew timers; the caller
-	// drives them with Cycle, Heartbeat and RenewAll. Tests want a total order
-	// of events, not a race with two tickers.
-	Manual bool
-	Log    *slog.Logger
+	Log *slog.Logger
 }
+
+// DefaultCallTimeout bounds a Do that named no Timeout. A Command has no lease
+// and no reaper, so the caller's own timeout is the only thing that ends it.
+const DefaultCallTimeout = 30 * time.Second
 
 type Fabric struct {
 	cfg   Config
@@ -92,13 +93,9 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 			return nil, err
 		}
 		f.st = st
-		interval := sched.CycleEvery
-		if cfg.Manual {
-			interval = 0
-		}
 		f.coord = sched.New(sched.Config{
 			Store: st, Bus: f.bus, Cell: cfg.Cell, Now: cfg.Now,
-			Interval: interval, Log: cfg.Log,
+			Interval: sched.CycleEvery, Log: cfg.Log,
 		})
 		if err := f.coord.Start(f.ctx); err != nil {
 			f.cancel()
@@ -107,15 +104,16 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		}
 	}
 
-	interval := worker.RenewEvery
-	if cfg.Manual {
-		interval = 0
-	}
+	// §5.2's worker_id is "<node>/<boot_id>", not the node name: a restarted
+	// process is a different worker, and every reservation and lease the old
+	// one held has to fail the owner predicate rather than be inherited by
+	// whatever came up with the same hostname.
+	boot := store.NewID(cfg.Now())
 	f.w = worker.New(worker.Config{
-		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node, Node: cfg.Node,
-		BootID: store.NewID(cfg.Now()), Total: cfg.Resources,
+		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node + "/" + boot, Node: cfg.Node,
+		BootID: boot, Total: cfg.Resources,
 		MaxConcurrency: uint32(cfg.MaxConcurrency),
-		Interval:       interval, Now: cfg.Now, Log: cfg.Log,
+		Interval:       worker.RenewEvery, Now: cfg.Now, Log: cfg.Log,
 	})
 	if err := f.w.Serve(f.ctx); err != nil {
 		f.Close()
@@ -137,27 +135,6 @@ func (f *Fabric) Close() error {
 	}
 	return nil
 }
-
-// Worker exposes the local worker so an embedder can see its ledger.
-func (f *Fabric) Worker() *worker.Worker { return f.w }
-
-// Cycle runs one scheduler cycle (reap, admit, place) and waits for it. It is
-// what Manual mode exists for; with the timers running it is a way to make the
-// next cycle happen now.
-func (f *Fabric) Cycle(ctx context.Context) error {
-	if f.coord == nil {
-		return ErrNotFound
-	}
-	return f.coord.CycleNow(ctx)
-}
-
-// Heartbeat republishes this node's advert.
-func (f *Fabric) Heartbeat(ctx context.Context) error { return f.w.Heartbeat(ctx, f.cfg.Now()) }
-
-// RenewAll renews every lease this node holds and aborts the ones it has lost.
-// A worker that never calls it is a worker that has stopped renewing, which is
-// exactly how a crash looks to the coordinator.
-func (f *Fabric) RenewAll(ctx context.Context) { f.w.RenewAll(ctx, f.cfg.Now()) }
 
 // ---- provide -------------------------------------------------------------
 
@@ -183,7 +160,7 @@ func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.C
 			Unit:         cap.Cost.Unit,
 		},
 	}
-	f.w.Register(pc, func(ctx context.Context, req []byte) ([]byte, error) {
+	if err := f.w.Register(pc, func(ctx context.Context, req []byte) ([]byte, error) {
 		in := zi.ProtoReflect().New().Interface().(I)
 		if err := proto.Unmarshal(req, in); err != nil {
 			return nil, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
@@ -193,7 +170,9 @@ func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.C
 			return nil, err
 		}
 		return proto.Marshal(out)
-	})
+	}); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	f.caps[cap.Name] = cap
 	f.mu.Unlock()
@@ -327,29 +306,98 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 }
 
 // nudge runs a cycle now instead of waiting up to CycleEvery for the next
-// tick. Without it Do on an idle fabric has a 5 s latency floor for no reason.
-// Manual mode never nudges: there the test owns the order of events.
+// tick, so a submitted task starts as soon as there is somewhere to put it
+// rather than on the ticker's schedule.
 func (f *Fabric) nudge() {
-	if f.coord == nil || f.cfg.Manual {
+	if f.coord == nil {
 		return
 	}
 	go func() { _ = f.coord.CycleNow(f.ctx) }()
 }
 
-// capability finds an advertised capability by name and attribute constraints.
+// capability finds an advertised capability by name AND the attribute
+// constraints the caller asked for, using placement's own predicate (§8).
+// Submit reads requires, cost, idempotency and request_fp off whatever this
+// returns, so matching on the name alone meant a task asking for
+// model=qwen3.6 could be described by the 8-B adapter's advert — a smaller
+// reservation, a different price, and a request fingerprint that then matches
+// no candidate at placement, leaving the task eligible forever.
 func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Capability, error) {
 	ws, err := f.st.Workers()
 	if err != nil {
 		return nil, err
 	}
+	var found *fabricv0.Capability
 	for _, w := range ws {
-		for _, c := range w.Advert.GetCaps() {
-			if c.GetName() == name {
-				return c, nil
+		c := sched.CapOf(w.Advert, name, attrs)
+		if c == nil {
+			continue
+		}
+		if found == nil {
+			found = c
+			continue
+		}
+		// Two providers that disagree about the request shape cannot both be
+		// described by one task row: the row carries exactly one request_fp,
+		// and placement refuses every candidate that does not match it. Say so
+		// here rather than submitting work that can only ever be placed on
+		// whichever node happened to be read first.
+		if !bytes.Equal(found.GetRequestFp(), c.GetRequestFp()) {
+			return nil, &Error{
+				Code: ErrSchemaMismatch.Code,
+				Message: "providers of " + name + " disagree about the request schema; " +
+					"constrain the choice with fabric.Attr",
 			}
 		}
 	}
-	return nil, &Error{Code: ErrNoWorker.Code, Retryable: true, Message: "no worker provides " + name}
+	if found == nil {
+		return nil, &Error{
+			Code: ErrNoWorker.Code, Retryable: true,
+			Message: fmt.Sprintf("no worker provides %s with attrs %v", name, attrs),
+		}
+	}
+	return found, nil
+}
+
+// Status is why a task is where it is: its state plus the reason it carries.
+//
+// It exists because the reasons the fabric already records are otherwise
+// invisible until the task ends. A task held by §7's max_running or §8.5's
+// budget stays *pending* with its error_json set — Await cannot return it,
+// since the task is not finished and may still run — so without this the
+// caller of a task that is never going to move sees an empty queue and a
+// context deadline, which is exactly the "remote failure is invisible" §0
+// forbids.
+func Status(f *Fabric, id TaskID) (TaskStatus, error) {
+	if f.st == nil {
+		return TaskStatus{}, &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
+	}
+	t, err := f.st.Get(string(id))
+	if err != nil {
+		return TaskStatus{}, f.translate(err)
+	}
+	st := TaskStatus{
+		State: t.State, Attempt: t.Attempt, MaxAttempts: t.MaxAttempts,
+		BlockReason: t.BlockReason, Worker: WorkerID(t.LeaseOwner), Epoch: t.LeaseEpoch,
+	}
+	if e := ErrorFromProto(t.Error); e != nil {
+		st.Reason, _ = e.(*Error)
+	}
+	return st, nil
+}
+
+// TaskStatus is §4's read model of one task row.
+type TaskStatus struct {
+	State       string
+	Attempt     int64
+	MaxAttempts int64
+	Worker      WorkerID
+	Epoch       uint64
+	BlockReason string
+	// Reason is the last recorded error: the admission or budget refusal that
+	// is holding a pending task, or the failure that ended it. nil when there
+	// is none.
+	Reason *Error
 }
 
 // backpressure is §7's max_pending, enforced where it can do something: at
@@ -422,6 +470,14 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 				return zero, &Error{Code: ErrTimeout.Code, Retryable: true, Message: "task watch closed"}
 			}
 		case <-ctx.Done():
+			// The caller's own cancellation is CANCELLED, not TIMEOUT: they
+			// are different codes in §4.2 because they call for different
+			// things — a timeout is retryable, a cancel is the caller saying
+			// it no longer wants the answer. The task itself keeps running;
+			// stopping it is Cancel's job.
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return zero, &Error{Code: ErrCancelled.Code, Message: ctx.Err().Error()}
+			}
 			return zero, &Error{Code: ErrTimeout.Code, Retryable: true, Message: ctx.Err().Error()}
 		}
 	}
@@ -468,8 +524,13 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 		return f.translate(err)
 	}
 	if t.LeaseOwner != "" {
+		// coord_epoch is not optional on a coordinator-originated message
+		// (Invariant XV): the worker refuses a lower one, so an unstamped
+		// cancel from a fabric whose coordinator has a non-zero epoch would be
+		// dropped as stale and the handler would run on.
 		b, err := proto.Marshal(&fabricv0.Cancel{
 			TaskId: string(id), Epoch: t.LeaseEpoch, Reason: reason,
+			CoordEpoch: f.coord.Epoch(),
 		})
 		if err != nil {
 			return err
@@ -481,35 +542,65 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 
 // ---- do ------------------------------------------------------------------
 
-// Do is a Command: synchronous and at-most-once. It is Submit to the
-// interactive queue plus Await, never a bypass of the fence — a call that
-// skipped the task table would be work with no lease, no journal and no way to
-// tell a slow worker from a dead one.
+// Do is a Command: §4's "synchronous, at-most-once, no queue, no lease". It is
+// one request/reply on fabric.<cell>.cmd.<capability> with queue group
+// <capability> (§9.2), so exactly one provider answers.
+//
+// It is deliberately not Submit plus Await. A Command that went through the
+// task table would inherit everything the table is for — a durable row, an
+// admission decision, a placement round trip, a lease and its renewals — for a
+// call whose caller is sitting on the other end of the socket and whose answer
+// is worthless once it hangs up. It would also need a coordinator, which
+// Invariant VII says a Command must not: a worker-only node must be able to
+// call its peers.
+//
+// ponytail: Prefer is not honoured on this path. §9.2 gives the command lane
+// one subject per capability and lets the transport's queue group choose the
+// responder, so there is no scoring step to weigh an affinity in; §21 records
+// it. Submit is the call that gets placement.
 func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...CallOption) (O, error) {
 	var zero O
-	var spec CallSpec
+	spec := CallSpec{Timeout: DefaultCallTimeout}
 	for _, o := range opts {
 		o(&spec)
 	}
-	if spec.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
-		defer cancel()
-	}
-	// At-most-once is MaxAttempts(1): a synchronous caller that gets an error
-	// decides for itself whether to call again.
-	topts := []TaskOption{Queue("interactive"), MaxAttempts(1)}
-	if spec.Prefer != "" {
-		// Prefer is placement's scope affinity term (§8), not a filter: a
-		// preference that could not be met is still better served elsewhere
-		// than not at all.
-		topts = append(topts, Scope(spec.Prefer))
-	}
-	id, err := Submit(ctx, f, cap, in, topts...)
+	req, err := proto.Marshal(in)
 	if err != nil {
 		return zero, err
 	}
-	return Await[O](ctx, f, id)
+	ctx, cancel := context.WithTimeout(ctx, spec.Timeout)
+	defer cancel()
+
+	rb, err := f.bus.Request(ctx, bus.SubjCmd(f.cfg.Cell, cap), req, spec.Timeout)
+	switch {
+	case errors.Is(err, bus.ErrNoResponders):
+		// The transport fact behind NO_WORKER: nothing is subscribed to this
+		// capability's subject at all, which a timeout would have hidden
+		// behind a wait (Invariant VIII).
+		return zero, &Error{
+			Code: ErrNoWorker.Code, Retryable: true,
+			Message: "no worker provides " + cap,
+		}
+	case errors.Is(err, context.Canceled):
+		return zero, &Error{Code: ErrCancelled.Code, Message: err.Error()}
+	case err != nil:
+		return zero, &Error{Code: ErrTimeout.Code, Retryable: true, Message: err.Error()}
+	}
+
+	// The reply is a Complete: result or a coded error, the same two outcomes
+	// as a task, on a message §10 already froze.
+	var rep fabricv0.Complete
+	if err := proto.Unmarshal(rb, &rep); err != nil {
+		return zero, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
+	}
+	if werr := rep.GetError(); werr != nil {
+		return zero, ErrorFromProto(werr)
+	}
+	out := zero.ProtoReflect().New().Interface().(O)
+	if err := proto.Unmarshal(rep.GetResult(), out); err != nil {
+		return zero, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
+	}
+	return out, nil
 }
 
 // translate maps the store's plain sentinels onto §4.2's vocabulary at the one

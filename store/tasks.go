@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -263,12 +264,39 @@ func orEmptyStrings(s []string) []string {
 // Admit is pending → eligible. It clears error_json because a task that was
 // held back by a rejection (§7, §8.5) and is now admitted must not carry the
 // stale reason into its next attempt.
-func (s *Store) Admit(now time.Time, id string) error {
-	return s.fenced(now, id, 0, "ADMITTED", "", "", func(tx *sql.Tx) (sql.Result, error) {
-		return tx.Exec(`UPDATE tasks SET state='eligible', error_json=NULL, updated_at=?
-			WHERE task_id=? AND state='pending' AND (not_before IS NULL OR not_before<=?)`,
-			ms(now), id, ms(now))
-	})
+// It reports whether the row moved rather than returning ErrLeaseLost on 0
+// rows: admission is not a fenced write. The candidate list is read at the top
+// of a cycle and a task can legitimately be cancelled, deadline-expired or
+// admitted by nothing at all in between, and treating that as a lost lease
+// aborted the whole admission pass — every later queue in the cycle stopped
+// being admitted because one task in an earlier one went away.
+func (s *Store) Admit(now time.Time, id string) (bool, error) {
+	tx, err := s.begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	r, err := tx.Exec(`UPDATE tasks SET state='eligible', error_json=NULL, updated_at=?
+		WHERE task_id=? AND state='pending' AND (not_before IS NULL OR not_before<=?)`,
+		ms(now), id, ms(now))
+	if err != nil {
+		return false, err
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, nil
+	}
+	if err := appendEvent(tx, id, now, 0, "ADMITTED", "", ""); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.notify()
+	return true, nil
 }
 
 // Lease is eligible → leased, and it is what mints the epoch. It runs only
@@ -462,39 +490,12 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`SELECT task_id, lease_epoch, idempotent, attempt, max_attempts FROM tasks
-		WHERE state IN ('leased','running') AND lease_until < ?`, ms(now))
-	if err != nil {
-		return nil, err
-	}
-	var expired []Reaped
-	for rows.Next() {
-		var r Reaped
-		var idempotent int
-		var maxAttempts int64
-		if err := rows.Scan(&r.ID, &r.Epoch, &idempotent, &r.Attempt, &maxAttempts); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		switch {
-		case idempotent == 0:
-			r.State = "blocked"
-		case r.Attempt >= maxAttempts:
-			r.State = "failed"
-		default:
-			r.State = "pending"
-		}
-		expired = append(expired, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(expired) == 0 {
-		return nil, nil
-	}
-
-	if _, err := tx.Exec(`UPDATE tasks
+	// One statement decides and writes. The earlier version ran the same
+	// three-way branch twice — once in Go over a SELECT, once as a SQL CASE —
+	// and two copies of a rule that must agree is a rule that will not: a fix
+	// to one is silently a bug in the other, and the Go copy is what the caller
+	// is told happened.
+	rows, err := tx.Query(`UPDATE tasks
 		SET state = CASE
 		      WHEN idempotent=0            THEN 'blocked'
 		      WHEN attempt >= max_attempts THEN 'failed'
@@ -511,8 +512,26 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 		                        THEN json_object('code','WORKER_LOST','retryable',json('false'),'message','lease expired after max attempts')
 		                        END,
 		    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?1
-		WHERE state IN ('leased','running') AND lease_until < ?1`, ms(now)); err != nil {
+		WHERE state IN ('leased','running') AND lease_until < ?1
+		RETURNING task_id, lease_epoch, state, attempt`, ms(now))
+	if err != nil {
 		return nil, err
+	}
+	var expired []Reaped
+	for rows.Next() {
+		var r Reaped
+		if err := rows.Scan(&r.ID, &r.Epoch, &r.State, &r.Attempt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		expired = append(expired, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(expired) == 0 {
+		return nil, nil
 	}
 
 	for _, r := range expired {
@@ -780,6 +799,83 @@ func (s *Store) Spend(now time.Time, queue string, micro int64) (ok bool, retryA
 	return true, 0, tx.Commit()
 }
 
+// Refund gives an estimate back to the window. Spend is charged before ADMIT
+// because a task must not become eligible on a budget it did not get, and the
+// ADMIT can still fail — a cancel that landed in between. Without this the
+// queue is billed for work that never ran, and after enough of them the window
+// refuses tasks it has the money for.
+func (s *Store) Refund(queue string, micro int64) error {
+	if micro <= 0 {
+		return nil
+	}
+	_, err := s.w.Exec(`UPDATE queues SET spent_micro=MAX(0, spent_micro-?) WHERE queue_id=?`, micro, queue)
+	return err
+}
+
+// ExpireDeadlines finalizes tasks whose §4 Deadline passed before they ran.
+// Without it a deadline is a field nothing reads: the task sits pending
+// forever, holds its queue's max_pending, and its caller waits out its own
+// context instead of being told the fabric gave up.
+//
+// ponytail: only non-running states. A deadline that passes mid-flight is left
+// to the lease — killing a running attempt needs the cancel round trip, and
+// §5.1 already has one owner for that (Cancel).
+func (s *Store) ExpireDeadlines(now time.Time) ([]string, error) {
+	tx, err := s.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	js, err := errJSON(&fabricv0.Error{
+		Code: "TIMEOUT", Message: "deadline passed before the task ran",
+		Hint: "raise Deadline or the queue's throughput",
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`UPDATE tasks
+		SET state='cancelled', finalized_at=?1, error_json=?2, lease_owner=NULL, lease_until=NULL,
+		    reserved_json=NULL, updated_at=?1
+		WHERE deadline IS NOT NULL AND deadline < ?1 AND state IN ('pending','eligible')
+		RETURNING task_id, lease_epoch`, ms(now), js)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		id    string
+		epoch uint64
+	}
+	var expired []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.epoch); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		expired = append(expired, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(expired) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(expired))
+	for _, r := range expired {
+		if err := appendEvent(tx, r.id, now, r.epoch, "CANCELLED",
+			`{"code":"TIMEOUT","reason":"deadline"}`, dedupe("deadline", r.id, r.epoch)); err != nil {
+			return nil, err
+		}
+		ids = append(ids, r.id)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.notify()
+	return ids, nil
+}
+
 // ---- selection -----------------------------------------------------------
 
 // Pending returns admission candidates for a queue, in §7's order:
@@ -857,19 +953,5 @@ func errJSON(e *fabricv0.Error) (any, error) {
 }
 
 func dedupe(kind, id string, epoch uint64) string {
-	return kind + ":" + id + ":" + itoa(epoch)
-}
-
-func itoa(v uint64) string {
-	if v == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(b[i:])
+	return kind + ":" + id + ":" + strconv.FormatUint(epoch, 10)
 }

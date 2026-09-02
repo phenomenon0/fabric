@@ -18,22 +18,33 @@ const admitBatch = 64
 // while it waits (Invariant VIII — a task stuck for a policy reason says which
 // one), and ADMIT clears that reason when it finally goes through.
 //
-// ponytail: deadline is not enforced here. §5.1 lists it, but expiring a task
-// on the admission path needs an unfenced terminal write that no §5.3
-// statement provides; the worker's context deadline covers the running case,
-// and the missing one is a pending task whose deadline passed while it waited.
-// Add an EXPIRE statement when a caller actually depends on that.
+// A task whose §4 Deadline has already passed is finalized before any of that,
+// because admitting it would spend budget and a placement round trip on work
+// whose answer is already too late to use.
+//
+// One queue's failure does not stop the others: the queues are independent
+// policy domains (§7), and a store error while admitting `batch` is no reason
+// for `interactive` to stop admitting for the rest of the process's life.
 func (c *Coordinator) admit(now time.Time) error {
+	if ids, err := c.st.ExpireDeadlines(now); err != nil {
+		c.log.Error("fabric/sched: expire deadlines", "err", err)
+	} else if len(ids) > 0 {
+		c.log.Info("fabric/sched: deadline expired", "n", len(ids))
+	}
 	queues, err := c.st.Queues()
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for _, q := range queues {
 		if err := c.admitQueue(now, q); err != nil {
-			return err
+			c.log.Error("fabric/sched: admit queue", "queue", q.ID, "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
@@ -69,10 +80,17 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 	}
 	for _, t := range cands {
 		if slots <= 0 {
-			return c.hold(now, t, &fabricv0.Error{
+			// Every held task gets its reason, not just the first one over the
+			// line: Invariant VIII is "a task stuck for a policy reason says
+			// which one", and returning here left the rest of the batch
+			// pending with an empty error_json and nothing to explain them.
+			if err := c.hold(now, t, &fabricv0.Error{
 				Code: "ADMISSION_REJECTED", Retryable: true,
 				Message: "queue " + q.ID + " is at max_running",
-			})
+			}); err != nil {
+				return err
+			}
+			continue
 		}
 		if q.Quota != nil {
 			want := map[string]int64{}
@@ -90,22 +108,44 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 		}
 		// Budget last: it is the only check that mutates, and a task rejected
 		// by an earlier check must not have spent anything.
-		ok, retryAfter, err := c.st.Spend(now, q.ID, t.EstCostMicro)
+		//
+		// Charged once per task, on its first admission. A retry re-enters
+		// through pending (§5.1) so max_running and the quota apply to it
+		// again — those are about what is in flight right now — but the money
+		// is not: §8.5 is a budget for work, and a task that failed and came
+		// back is the same work. Charging per attempt let three attempts of one
+		// task exhaust a window sized for three tasks, and the correction from
+		// Complete.cost_micro subtracts one estimate, not three.
+		if t.Attempt == 0 {
+			ok, retryAfter, err := c.st.Spend(now, q.ID, t.EstCostMicro)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				if err := c.hold(now, t, &fabricv0.Error{
+					Code: "BUDGET_EXCEEDED", Retryable: true,
+					RetryAfterMs: uint32(retryAfter.Milliseconds()),
+					Message:      "queue " + q.ID + " budget exhausted for this window",
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		admitted, err := c.st.Admit(now, t.ID)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			if err := c.hold(now, t, &fabricv0.Error{
-				Code: "BUDGET_EXCEEDED", Retryable: true,
-				RetryAfterMs: uint32(retryAfter.Milliseconds()),
-				Message:      "queue " + q.ID + " budget exhausted for this window",
-			}); err != nil {
-				return err
+		if !admitted {
+			// The row moved after Pending read it — cancelled, or its deadline
+			// expired in the statement above. Give the estimate back: nothing
+			// will run, so nothing should be billed.
+			if t.Attempt == 0 {
+				if err := c.st.Refund(q.ID, t.EstCostMicro); err != nil {
+					return err
+				}
 			}
 			continue
-		}
-		if err := c.st.Admit(now, t.ID); err != nil {
-			return err
 		}
 		res.Add(used, t.Requires)
 		slots--

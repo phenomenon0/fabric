@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -162,7 +163,7 @@ func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Dur
 	ws := append([]*watcher(nil), b.watchers...)
 	b.mu.Unlock()
 	for _, w := range ws {
-		if len(key) >= len(w.prefix) && key[:len(w.prefix)] == w.prefix {
+		if strings.HasPrefix(key, w.prefix) {
 			w.h(key, val, false)
 		}
 	}
@@ -176,7 +177,7 @@ func (b *Bus) Watch(prefix string, h func(key string, val []byte, gone bool)) (b
 	b.watchers = append(b.watchers, w)
 	cur := make(map[string][]byte, len(b.kv))
 	for k, v := range b.kv {
-		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
+		if strings.HasPrefix(k, prefix) {
 			cur[k] = v
 		}
 	}

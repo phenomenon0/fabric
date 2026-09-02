@@ -89,7 +89,7 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
 			continue
 		}
-		cp := capOf(w.Advert, t.Capability, t.Attrs)
+		cp := CapOf(w.Advert, t.Capability, t.Attrs)
 		if cp == nil {
 			continue
 		}
@@ -154,6 +154,13 @@ func (c *Coordinator) assign(ctx context.Context, now time.Time, t *store.Task,
 			continue
 		}
 		if !ack.GetAccepted() || ack.GetTaskId() != t.ID {
+			// The refusal carries a code (§10's AssignAck.error), so this is
+			// the branch that says whether the worker's ledger was full, this
+			// coordinator has been superseded, or the two disagree about the
+			// capability. Logged rather than branched on: every code means the
+			// same thing here — try the next candidate.
+			c.log.Info("fabric/sched: assign refused", "task", t.ID, "worker", cd.w.ID,
+				"code", ack.GetError().GetCode(), "reason", ack.GetReason())
 			continue
 		}
 
@@ -234,21 +241,25 @@ func price(c *fabricv0.Capability) float64 {
 	return float64(c.GetCost().GetPerCallMicro() + c.GetCost().GetPerUnitMicro())
 }
 
-// capOf is §8's w.cap: the capability with this exact name whose attributes
-// satisfy the task's constraints.
-func capOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.Capability {
+// CapOf is §8's w.cap: the capability with this exact name whose attributes
+// satisfy the task's constraints. It is exported because the same predicate
+// decides what Submit is allowed to submit against: a caller that asked for
+// model=qwen3.6 and a placer that ignores attrs would disagree about which
+// capability the task is for, and the task would be placed on a node that
+// cannot serve it.
+func CapOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.Capability {
 	for _, c := range ad.GetCaps() {
-		if c.GetName() == name && attrsMatch(c.GetAttrs(), want) {
+		if c.GetName() == name && AttrsMatch(c.GetAttrs(), want) {
 			return c
 		}
 	}
 	return nil
 }
 
-// attrsMatch is "exact or >=" (§8): a string constraint must match exactly, a
+// AttrsMatch is "exact or >=" (§8): a string constraint must match exactly, a
 // numeric one is a floor, which is what makes Needs("vram_gb","24") mean at
 // least 24 rather than exactly 24.
-func attrsMatch(have, want map[string]string) bool {
+func AttrsMatch(have, want map[string]string) bool {
 	for k, v := range want {
 		h, ok := have[k]
 		if !ok {

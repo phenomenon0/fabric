@@ -56,6 +56,12 @@ func SubjRenew(cell string) string          { return "fabric." + cell + ".task.r
 func SubjComplete(cell string) string       { return "fabric." + cell + ".task.complete" }
 func SubjProgress(cell string) string       { return "fabric." + cell + ".task.progress" }
 
+// SubjCmd is §9.2's Command lane: request/reply with queue group
+// "<capability>", so one Do reaches exactly one provider. It is a different
+// subject from the task lane because §4 gives a Command no queue and no lease —
+// nothing about it is per worker id, and nothing about it is durable.
+func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd." + capability }
+
 // KeyWorkers is the FABRIC_WORKERS KV prefix: workers Announce their advert
 // under it with a TTL and the coordinator Watches it (§9.2).
 func KeyWorkers(cell string) string        { return "fabric." + cell + ".worker." }

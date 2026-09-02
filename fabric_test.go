@@ -6,13 +6,17 @@ package fabric_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/bus/inproc"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -42,10 +46,11 @@ func open(t *testing.T) *fabric.Fabric {
 	return f
 }
 
-// Do is a Command, and §4 says it is Submit plus Await — not a local function
-// call dressed up as one. The journal is the proof: a bypass would produce an
-// answer with no ASSIGNED and no STARTED behind it.
-func TestDoRunsThroughTheTaskTable(t *testing.T) {
+// A Task is durable, and the journal is the proof: §5.1's whole edge list has
+// to be on the row afterwards, because a result that appeared without an
+// ASSIGNED and a STARTED behind it came from something other than a leased
+// attempt, and nothing about it could be replayed or audited.
+func TestSubmitLeavesTheWholeJournal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	f := open(t)
@@ -83,7 +88,18 @@ func TestDoRunsThroughTheTaskTable(t *testing.T) {
 		}
 	}
 
-	// The same round trip through the front door.
+}
+
+// §4: a Command is "synchronous, at-most-once, no queue, no lease". Do answers
+// on the command lane (§9.2) and writes nothing to the task table — a Command
+// that took a durable row, an admission decision and a placement round trip
+// would pay for machinery whose only purpose is surviving a caller who, by
+// definition, is still on the other end of the socket.
+func TestDoAnswersOffTheTaskTable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := open(t)
+
 	rep, err := fabric.Do[*fabricv0.Envelope](ctx, f, "test.echo", &fabricv0.Envelope{Id: "again"})
 	if err != nil {
 		t.Fatalf("do: %v", err)
@@ -91,6 +107,196 @@ func TestDoRunsThroughTheTaskTable(t *testing.T) {
 	if rep.GetId() != "again" {
 		t.Errorf("Do result id = %q, want again", rep.GetId())
 	}
+
+	// Nothing was enqueued: the same capability submitted as a Task is the
+	// first row this store has ever held.
+	id, err := fabric.Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "task"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if _, err := fabric.Await[*fabricv0.Envelope](ctx, f, id); err != nil {
+		t.Fatalf("await: %v", err)
+	}
+	st, err := fabric.Status(f, id)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.Attempt != 1 {
+		t.Errorf("attempt = %d on the only task in the store, want 1; the Do took a row too",
+			st.Attempt)
+	}
+}
+
+// Invariant VII, and the reason Do is not Submit plus Await: a node with no
+// coordinator and no store must still be able to call its peers. A Command
+// routed through the task table could not run here at all.
+func TestDoNeedsNoCoordinator(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b := inproc.New()
+
+	provider := openBusOnly(t, ctx, b, "depths")
+	if err := fabric.Provide(provider, fabric.Capability{
+		Name: "test.echo", Idempotent: true, Requires: fabric.Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return &fabricv0.Envelope{Id: "from:" + in.GetId()}, nil
+	}); err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+	caller := openBusOnly(t, ctx, b, "omen")
+
+	rep, err := fabric.Do[*fabricv0.Envelope](ctx, caller, "test.echo", &fabricv0.Envelope{Id: "hi"})
+	if err != nil {
+		t.Fatalf("do without a coordinator: %v", err)
+	}
+	if rep.GetId() != "from:hi" {
+		t.Errorf("result id = %q, want from:hi", rep.GetId())
+	}
+
+	// And a capability nobody provides is NO_WORKER now, not a timeout later:
+	// the transport already knows there are no responders, and §0's rule is
+	// that a remote failure is never invisible (Invariant VIII).
+	start := time.Now()
+	_, err = fabric.Do[*fabricv0.Envelope](ctx, caller, "test.missing", &fabricv0.Envelope{Id: "x"})
+	var ferr *fabric.Error
+	if !errors.As(err, &ferr) || ferr.Code != "NO_WORKER" {
+		t.Fatalf("Do for an unprovided capability = %v, want a NO_WORKER fabric.Error", err)
+	}
+	if !ferr.Retryable {
+		t.Error("NO_WORKER is retryable: another node may register the capability")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("NO_WORKER took %v; it must not wait out the call timeout", d)
+	}
+}
+
+// openBusOnly is a node with no Store: no coordinator, no task table, just a
+// worker on the shared bus.
+func openBusOnly(t *testing.T, ctx context.Context, b *inproc.Bus, node string) *fabric.Fabric {
+	t.Helper()
+	f, err := fabric.Open(ctx, fabric.Config{
+		Node: node, Bus: b, Resources: fabric.Resources{"cpu_milli": 4000},
+		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	if err != nil {
+		t.Fatalf("open %s: %v", node, err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+// §5.2: worker_id is "<node>/<boot_id>", not the node name. A restarted process
+// is a different worker, so every lease and reservation the dead one held fails
+// the owner predicate instead of being inherited by whatever came up on the
+// same hostname.
+func TestWorkerIDIsPerBootNotPerNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	ids := make([]fabric.WorkerID, 2)
+	for i := range ids {
+		// Read the owner while the task is in flight: a finished task has no
+		// lease left to name one.
+		f, entered := openGated(t) // same Config.Node, a new process each time
+		id, err := fabric.Submit(ctx, f, "test.slow", &fabricv0.Envelope{Id: "hello"})
+		if err != nil {
+			t.Fatalf("submit: %v", err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the handler never started")
+		}
+		st, err := fabric.Status(f, id)
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if !strings.HasPrefix(string(st.Worker), "omen/") || len(st.Worker) <= len("omen/") {
+			t.Fatalf("worker = %q, want omen/<boot_id>", st.Worker)
+		}
+		ids[i] = st.Worker
+	}
+	if ids[0] == ids[1] {
+		t.Errorf("both boots advertised %q; a restarted process would inherit the dead "+
+			"one's leases", ids[0])
+	}
+}
+
+// §4.2 and Invariant VIII from the caller's side: a cancelled task ends Await
+// with a coded error rather than a context deadline, and Status keeps saying
+// why afterwards.
+func TestCancelEndsAwaitWithACodeAndStatusKeepsIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f, entered := openGated(t)
+
+	id, err := fabric.Submit(ctx, f, "test.slow", &fabricv0.Envelope{Id: "hello"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler never started")
+	}
+
+	if err := fabric.Cancel(ctx, f, id, "operator changed their mind"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	_, err = fabric.Await[*fabricv0.Envelope](ctx, f, id)
+	var ferr *fabric.Error
+	if !errors.As(err, &ferr) || ferr.Code != "CANCELLED" {
+		t.Fatalf("Await on a cancelled task = %v, want a CANCELLED fabric.Error", err)
+	}
+
+	st, err := fabric.Status(f, id)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.State != "cancelled" {
+		t.Errorf("state = %q, want cancelled", st.State)
+	}
+	if st.Reason == nil || st.Reason.Code != "CANCELLED" {
+		t.Errorf("Status.Reason = %v, want the CANCELLED the row carries", st.Reason)
+	}
+
+	// An id that never existed is NOT_FOUND, not an empty status: a caller
+	// holding a stale id has to be able to tell the two apart.
+	if _, err := fabric.Status(f, fabric.TaskID("nope")); !errors.As(err, &ferr) || ferr.Code != "NOT_FOUND" {
+		t.Errorf("Status of an unknown task = %v, want NOT_FOUND", err)
+	}
+}
+
+// openGated is a fabric whose only capability blocks until its context is
+// cancelled, so a test can act on a task that is genuinely mid-flight.
+func openGated(t *testing.T) (*fabric.Fabric, chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	f, err := fabric.Open(ctx, fabric.Config{
+		Node:      "omen",
+		Store:     filepath.Join(t.TempDir(), "fabric.db"),
+		Resources: fabric.Resources{"cpu_milli": 4000},
+		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { f.Close(); cancel() })
+
+	entered := make(chan struct{})
+	var once sync.Once
+	err = fabric.Provide(f, fabric.Capability{
+		Name: "test.slow", Idempotent: true, Requires: fabric.Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		once.Do(func() { close(entered) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+	return f, entered
 }
 
 // §4.1's idempotency key: submitting the same work twice is one task, because

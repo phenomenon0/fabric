@@ -103,6 +103,12 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	return nil
 }
 
+// Epoch is this coordinator's authority epoch (Invariant XV). Anything that
+// sends a worker a coordinator-originated message has to stamp it, or the
+// worker cannot tell a current instruction from one issued by an instance that
+// has already been replaced.
+func (c *Coordinator) Epoch() uint64 { return c.epoch }
+
 // Close waits for the cycle goroutine to stop. The context passed to Start is
 // what stops it.
 func (c *Coordinator) Close() { c.wg.Wait() }

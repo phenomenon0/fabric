@@ -1,9 +1,21 @@
 package worker
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/phenomenon0/fabric/internal/res"
+)
+
+// The two reasons a Reserve is refused. They are distinct because they mean
+// opposite things about the coordinator's view: ErrAlreadyHeld is a redelivery
+// of work this worker is already doing, ErrNoCapacity is a placement decided
+// against a ledger that was a heartbeat stale (§8.3). One bool could not tell
+// an operator — or a test — which of the two just happened.
+var (
+	ErrAlreadyHeld = errors.New("fabric/worker: task already holds a reservation")
+	ErrNoCapacity  = errors.New("fabric/worker: insufficient free resources")
 )
 
 // Ledger is §8.3: what this worker has actually promised. free = total − Σ held.
@@ -25,24 +37,24 @@ func NewLedger(total map[string]int64) *Ledger {
 	return &Ledger{total: t, held: map[string]map[string]int64{}}
 }
 
-// Reserve takes capacity for a task, or reports that there is none. A task
-// already held is refused rather than double-charged: a redelivered Assign
-// must not spend the resource twice.
-func (l *Ledger) Reserve(task string, want map[string]int64) bool {
+// Reserve takes capacity for a task, or says why it cannot. A task already held
+// is refused rather than double-charged: a redelivered Assign must not spend
+// the resource twice.
+func (l *Ledger) Reserve(task string, want map[string]int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if _, dup := l.held[task]; dup {
-		return false
+		return fmt.Errorf("%w: %s", ErrAlreadyHeld, task)
 	}
-	if !res.Fits(l.free(), want) {
-		return false
+	if free := l.free(); !res.Fits(free, want) {
+		return fmt.Errorf("%w: want %v, free %v", ErrNoCapacity, want, free)
 	}
 	w := map[string]int64{}
 	for k, v := range want {
 		w[k] = v
 	}
 	l.held[task] = w
-	return true
+	return nil
 }
 
 // Release is idempotent: it is called on completion and again when a lost

@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -77,10 +79,18 @@ type Worker struct {
 	log    *slog.Logger
 	now    func() time.Time
 
-	mu   sync.Mutex
-	caps []*fabricv0.Capability
-	hs   map[string]Handler
-	held map[string]*attempt
+	// coordEpoch is Invariant XV's high-water mark: the fence lifted one
+	// level. A message from a coordinator that has already been superseded is
+	// refused rather than obeyed, because two coordinators believing they are
+	// current is precisely the split-brain the epoch exists to survive.
+	coordEpoch atomic.Uint64
+
+	mu      sync.Mutex
+	serving bool
+	caps    []*fabricv0.Capability
+	hs      map[string]Handler
+	held    map[string]*attempt
+	cmds    map[string]bus.Sub
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -105,7 +115,7 @@ func New(cfg Config) *Worker {
 	}
 	return &Worker{
 		cfg: cfg, ledger: NewLedger(cfg.Total), log: cfg.Log, now: cfg.Now,
-		hs: map[string]Handler{}, held: map[string]*attempt{},
+		hs: map[string]Handler{}, held: map[string]*attempt{}, cmds: map[string]bus.Sub{},
 	}
 }
 
@@ -114,18 +124,94 @@ func (w *Worker) Ledger() *Ledger { return w.ledger }
 
 // Register adds a capability and its handler. Registering the same name twice
 // replaces it, which is what an adapter reloading a model config does.
-func (w *Worker) Register(c *fabricv0.Capability, h Handler) {
+//
+// It also binds §9.2's Command lane for the capability, because §4 says Do is
+// synchronous with no queue and no lease: a Command never becomes a task row,
+// so the only thing that can answer one is a subscriber on
+// fabric.<cell>.cmd.<name>.
+func (w *Worker) Register(c *fabricv0.Capability, h Handler) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	replaced := false
 	for i, existing := range w.caps {
 		if existing.GetName() == c.GetName() {
-			w.caps[i] = c
-			w.hs[c.GetName()] = h
-			return
+			w.caps[i], replaced = c, true
+			break
 		}
 	}
-	w.caps = append(w.caps, c)
+	if !replaced {
+		w.caps = append(w.caps, c)
+	}
 	w.hs[c.GetName()] = h
+	bind := w.serving && w.cmds[c.GetName()] == nil
+	w.mu.Unlock()
+	if !bind {
+		return nil
+	}
+	return w.bindCmd(c.GetName())
+}
+
+// bindCmd subscribes the Command lane with queue group <name>, so one Do
+// reaches exactly one provider of the capability (§9.2).
+//
+// ponytail: a Command takes no ledger reservation. §4 gives it no lease and no
+// queue, so there is nothing to fence a reservation against and nothing to
+// release it on a lost lease; MaxConcurrency is the transport's problem the day
+// commands need to be throttled.
+func (w *Worker) bindCmd(name string) error {
+	s, err := w.cfg.Bus.Subscribe(bus.SubjCmd(w.cfg.Cell, name), name, func(m bus.Msg) { w.onCmd(name, m) })
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.cmds[name] = s
+	w.subs = append(w.subs, s)
+	w.mu.Unlock()
+	return nil
+}
+
+// onCmd answers one Command. The reply is a Complete because it is the message
+// §10 already froze for "a result or a §4.2 error" — a Command needs the same
+// two outcomes as a task, and inventing a second envelope would rotate every
+// fingerprint in the file for no new information.
+func (w *Worker) onCmd(name string, m bus.Msg) {
+	if m.Reply == nil {
+		return
+	}
+	w.mu.Lock()
+	h := w.hs[name]
+	var timeout time.Duration
+	for _, c := range w.caps {
+		if c.GetName() == name {
+			timeout = time.Duration(c.GetTimeoutMs()) * time.Millisecond
+		}
+	}
+	w.mu.Unlock()
+
+	rep := &fabricv0.Complete{}
+	if h == nil {
+		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
+			Code: "NOT_FOUND", Message: "no such capability: " + name,
+		}}
+	} else {
+		ctx := w.ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		out, err := h(ctx, m.Data)
+		if err != nil {
+			rep.Outcome = &fabricv0.Complete_Error{Error: wireErr(err)}
+		} else {
+			rep.Outcome = &fabricv0.Complete_Result{Result: out}
+		}
+	}
+	b, err := proto.Marshal(rep)
+	if err != nil {
+		w.log.Error("fabric/worker: marshal command reply", "capability", name, "err", err)
+		return
+	}
+	m.Reply(b)
 }
 
 // Advert is what the coordinator places against.
@@ -157,6 +243,22 @@ func (w *Worker) Serve(ctx context.Context) error {
 		return err
 	}
 	w.subs = append(w.subs, s)
+
+	w.mu.Lock()
+	w.serving = true
+	names := make([]string, 0, len(w.caps))
+	for _, c := range w.caps {
+		if w.cmds[c.GetName()] == nil {
+			names = append(names, c.GetName())
+		}
+	}
+	w.mu.Unlock()
+	for _, n := range names {
+		if err := w.bindCmd(n); err != nil {
+			return err
+		}
+	}
+
 	if err := w.Heartbeat(w.ctx, w.now()); err != nil {
 		return err
 	}
@@ -190,7 +292,11 @@ func (w *Worker) Close() error {
 	if w.cancel != nil {
 		w.cancel()
 	}
-	for _, s := range w.subs {
+	w.mu.Lock()
+	subs := w.subs
+	w.subs, w.cmds, w.serving = nil, map[string]bus.Sub{}, false
+	w.mu.Unlock()
+	for _, s := range subs {
 		s.Unsubscribe()
 	}
 	w.wg.Wait()
@@ -244,30 +350,71 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 		w.log.Warn("fabric/worker: renew ack", "err", err)
 		return
 	}
+	sent := make(map[string]uint64, len(leases))
+	for _, l := range leases {
+		sent[l.GetTaskId()] = l.GetEpoch()
+	}
 	for _, id := range ack.GetLost() {
-		w.log.Warn("fabric/worker: lease lost", "task", id)
-		w.abort(id)
+		// Abort the attempt this renew was about, not "whatever is held under
+		// that id now": between marshalling the Renew and reading its ack the
+		// coordinator can have reaped the lease and handed the same task back
+		// to this worker as a new attempt, and cancelling that one would kill
+		// live, legitimate work on the strength of a stale answer.
+		w.log.Warn("fabric/worker: lease lost", "task", id, "epoch", sent[id])
+		w.abort(id, sent[id])
 	}
 }
 
-// abort cancels a task's handler and gives its capacity back.
-func (w *Worker) abort(id string) {
-	w.mu.Lock()
-	a := w.held[id]
-	delete(w.held, id)
-	w.mu.Unlock()
-	if a != nil {
+// abort cancels one attempt of a task and gives its capacity back. The epoch is
+// the whole point: a reservation belongs to an attempt, and releasing by task
+// id alone frees capacity a *newer* attempt is holding, which is how a worker
+// over-commits itself without any coordinator being wrong.
+func (w *Worker) abort(id string, epoch uint64) {
+	if a := w.drop(id, epoch); a != nil {
 		a.cancel()
 	}
-	w.ledger.Release(id)
 }
 
+// drop removes this attempt and releases its reservation, or reports that the
+// attempt is no longer the one held.
+func (w *Worker) drop(id string, epoch uint64) *attempt {
+	w.mu.Lock()
+	a := w.held[id]
+	if a == nil || a.epoch != epoch {
+		w.mu.Unlock()
+		return nil
+	}
+	delete(w.held, id)
+	w.mu.Unlock()
+	w.ledger.Release(id)
+	return a
+}
+
+// onCancel is the coordinator telling this worker to let go. It is fenced
+// twice: by coord_epoch (Invariant XV — a superseded coordinator may not stop
+// work the current one placed) and by the task's own epoch.
 func (w *Worker) onCancel(m bus.Msg) {
 	var c fabricv0.Cancel
 	if err := proto.Unmarshal(m.Data, &c); err != nil {
 		return
 	}
-	w.abort(c.GetTaskId())
+	if c.GetCoordEpoch() < w.coordEpoch.Load() {
+		w.log.Warn("fabric/worker: stale cancel", "task", c.GetTaskId(),
+			"coord_epoch", c.GetCoordEpoch(), "current", w.coordEpoch.Load())
+		return
+	}
+	w.observeCoord(c.GetCoordEpoch())
+	w.abort(c.GetTaskId(), c.GetEpoch())
+}
+
+// observeCoord raises the coordinator high-water mark.
+func (w *Worker) observeCoord(e uint64) {
+	for {
+		cur := w.coordEpoch.Load()
+		if e <= cur || w.coordEpoch.CompareAndSwap(cur, e) {
+			return
+		}
+	}
 }
 
 // onAssign is the ACK half of §8's handshake. It answers on the coordinator's
@@ -286,18 +433,39 @@ func (w *Worker) onAssign(m bus.Msg) {
 	h, known := w.hs[a.GetTask().GetCapability()]
 	w.mu.Unlock()
 	switch {
+	case a.GetCoordEpoch() < w.coordEpoch.Load():
+		// Invariant XV: a coordinator this worker has already seen superseded
+		// does not get to place work. Accepting would put the task under a
+		// lease the current coordinator will reap anyway.
+		refuse(ack, "STALE_COORDINATOR", false, "coord_epoch "+strconv.FormatUint(a.GetCoordEpoch(), 10)+
+			" is below "+strconv.FormatUint(w.coordEpoch.Load(), 10))
 	case !known:
-		ack.Reason = "no such capability: " + a.GetTask().GetCapability()
-	case !w.ledger.Reserve(a.GetTaskId(), a.GetReserve().GetUnits()):
-		// The coordinator's view was a heartbeat stale, or this task is
-		// already held. Either way the ledger, not the coordinator, decides.
-		ack.Reason = "insufficient free resources"
+		// The coordinator placed against an advert this worker no longer
+		// serves: the two disagree about what is here, which is what
+		// SCHEMA_MISMATCH names. Retryable, because another node may have it.
+		refuse(ack, "SCHEMA_MISMATCH", true, "no such capability: "+a.GetTask().GetCapability())
 	default:
+		w.observeCoord(a.GetCoordEpoch())
+		if err := w.ledger.Reserve(a.GetTaskId(), a.GetReserve().GetUnits()); err != nil {
+			// The coordinator's view was a heartbeat stale, or this task is
+			// already held. Either way the ledger, not the coordinator,
+			// decides (Invariant II).
+			refuse(ack, "ADMISSION_REJECTED", true, err.Error())
+			break
+		}
 		ack.Accepted = true
 		w.start(&a, h)
 	}
 	ack.Free = &fabricv0.Resources{Units: w.ledger.Free()}
 	w.respond(m, ack)
+}
+
+// refuse fills in both halves of a refusal: the code the coordinator branches
+// on (Invariant VIII: every remote failure is coded) and the human text.
+func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
+	ack.Accepted = false
+	ack.Reason = msg
+	ack.Error = &fabricv0.Error{Code: code, Retryable: retryable, Message: msg}
 }
 
 // start registers the attempt before replying, so a renew that runs between
@@ -316,14 +484,13 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 
 func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	id, epoch := a.GetTaskId(), a.GetEpoch()
-	defer func() {
-		w.mu.Lock()
-		if cur := w.held[id]; cur != nil && cur.epoch == epoch {
-			delete(w.held, id)
-		}
-		w.mu.Unlock()
-		w.ledger.Release(id)
-	}()
+	// Release this attempt's reservation, and only this attempt's: by the time
+	// a stalled handler returns, the reaper may have requeued the task and this
+	// same worker may be holding a newer attempt of it. Releasing by task id
+	// would hand that attempt's capacity back while it is still running, and
+	// the ledger — which is what refuses the next Assign (§8.3) — would say
+	// there is room that does not exist.
+	defer w.drop(id, epoch)
 
 	// START is fenced like every other worker write: if it is refused this
 	// attempt never legitimately began, and running the handler anyway would

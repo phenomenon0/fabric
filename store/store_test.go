@@ -47,9 +47,7 @@ func submit(t *testing.T, s *Store, sub Submission) string {
 func TestCommitIsFencedOnEpochAndOwner(t *testing.T) {
 	s := open(t)
 	id := submit(t, s, Submission{Idempotent: true})
-	if err := s.Admit(t0, id); err != nil {
-		t.Fatalf("admit: %v", err)
-	}
+	mustAdmit(t, s, id)
 	epoch, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), map[string]int64{"cpu_milli": 1000})
 	if err != nil {
 		t.Fatalf("lease: %v", err)
@@ -230,19 +228,21 @@ func TestReapFailsAfterMaxAttempts(t *testing.T) {
 func TestStridePickIsFairByWeightAndDoesNotBankIdleCredit(t *testing.T) {
 	s := open(t)
 	// interactive weight 10, batch weight 1 (§7's seeded table).
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 400; i++ {
 		for _, q := range []string{"interactive", "batch"} {
 			id := submit(t, s, Submission{Queue: q, Idempotent: true})
 			mustAdmit(t, s, id)
 		}
 	}
-	counts := dispatch(t, s, 110)
-	// 110 dispatches at 10:1 is 100 and 10.
-	if counts["interactive"] < 99 || counts["interactive"] > 101 {
-		t.Errorf("interactive got %d of 110 dispatches, want 100 ±1", counts["interactive"])
+	// 330 dispatches at 10:1 is 300 and 30 — and it leaves the two busy queues
+	// with a pass around 31M, far enough ahead that a queue rejoining at pass 0
+	// would win many picks in a row rather than one.
+	counts := dispatch(t, s, 330)
+	if counts["interactive"] < 299 || counts["interactive"] > 301 {
+		t.Errorf("interactive got %d of 330 dispatches, want 300 ±1", counts["interactive"])
 	}
-	if counts["batch"] < 9 || counts["batch"] > 11 {
-		t.Errorf("batch got %d of 110 dispatches, want 10 ±1", counts["batch"])
+	if counts["batch"] < 29 || counts["batch"] > 31 {
+		t.Errorf("batch got %d of 330 dispatches, want 30 ±1", counts["batch"])
 	}
 
 	// background has been idle the whole time while the others advanced their
@@ -254,11 +254,15 @@ func TestStridePickIsFairByWeightAndDoesNotBankIdleCredit(t *testing.T) {
 		mustAdmit(t, s, id)
 	}
 	after := dispatch(t, s, 30)
-	if after["background"] > 5 {
-		t.Errorf("a queue that filled after being idle took %d of the next 30 dispatches; "+
-			"weight 0.25 against 10 and 1 should take about 1", after["background"])
+	// Weight 0.25 against 10 and 1 is one dispatch in 45, so at most one here.
+	// Without Submit's catch-up UPDATE background rejoins at pass 0 and takes
+	// eight picks in a row clawing back to the others' pass; the bound is sized
+	// to tell those two apart.
+	if after["background"] > 2 {
+		t.Errorf("a queue that filled after being idle took %d of the next 30 dispatches, want at most 1; "+
+			"it banked credit while it was empty", after["background"])
 	}
-	if after["interactive"] < 20 {
+	if after["interactive"] < 25 {
 		t.Errorf("interactive took only %d of the next 30 dispatches; the idle queue starved it", after["interactive"])
 	}
 }
@@ -392,8 +396,12 @@ func TestWatchReplaysThenFollows(t *testing.T) {
 
 func mustAdmit(t *testing.T, s *Store, id string) {
 	t.Helper()
-	if err := s.Admit(t0, id); err != nil {
+	admitted, err := s.Admit(t0, id)
+	if err != nil {
 		t.Fatalf("admit %s: %v", id, err)
+	}
+	if !admitted {
+		t.Fatalf("admit %s: no row moved", id)
 	}
 }
 
@@ -419,4 +427,248 @@ func countEvents(t *testing.T, s *Store, id, typ string) int {
 		}
 	}
 	return n
+}
+
+// §5.1: a retryable failure re-enters through PENDING, not straight back to
+// eligible. That is what makes the retry pay the backoff and pass admission
+// again; a failure that went back to eligible would be re-placed on the next
+// 5 s cycle, which is a crash loop with a 5 s period.
+func TestRetryableFailureGoesBackThroughPendingAndWaitsOutTheBackoff(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true, MaxAttempts: 3})
+	mustAdmit(t, s, id)
+	epoch, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), map[string]int64{"cpu_milli": 1000})
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	if err := s.Start(t0, id, epoch, "omen/a"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	failedAt := t0.Add(5 * time.Second)
+	werr := &fabricv0.Error{Code: "TIMEOUT", Retryable: true, Message: "model timed out"}
+	if err := s.Fail(failedAt, id, epoch, "omen/a", werr, true, 2*time.Second); err != nil {
+		t.Fatalf("fail: %v", err)
+	}
+
+	got, err := s.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "pending" {
+		t.Fatalf("state = %q after a retryable failure, want pending", got.State)
+	}
+	if want := failedAt.Add(2 * time.Second); !got.NotBefore.Equal(want) {
+		t.Errorf("not_before = %v, want %v (now + backoff)", got.NotBefore, want)
+	}
+	if !got.FinalizedAt.IsZero() {
+		t.Errorf("finalized_at = %v; a task that will retry is not finalized", got.FinalizedAt)
+	}
+	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
+		t.Errorf("the failed attempt kept owner=%q until=%v; the lease is released", got.LeaseOwner, got.LeaseUntil)
+	}
+	if got.Error.GetCode() != "TIMEOUT" {
+		t.Errorf("error = %v, want the failure's reason on the row while it waits", got.Error)
+	}
+
+	// The backoff is enforced by ADMIT's not_before predicate, which is the
+	// only thing standing between a failing task and the next cycle.
+	admitted, err := s.Admit(failedAt.Add(time.Second), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admitted {
+		t.Error("ADMIT let the task through before its backoff elapsed")
+	}
+	admitted, err = s.Admit(failedAt.Add(2*time.Second), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !admitted {
+		t.Fatal("ADMIT refused the task after its backoff elapsed")
+	}
+	got, err = s.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "eligible" {
+		t.Errorf("state = %q, want eligible", got.State)
+	}
+	if got.Error != nil {
+		t.Errorf("the admitted retry still carries %v; the stale reason would be "+
+			"reported as this attempt's failure", got.Error)
+	}
+
+	// max_attempts is the row's own ceiling, whatever the error says about
+	// being retryable: keep failing and the task stops coming back.
+	for att := 2; att <= 3; att++ {
+		if _, err := s.Admit(failedAt.Add(time.Hour), id); err != nil {
+			t.Fatal(err)
+		}
+		epoch, err = s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), nil)
+		if err != nil {
+			t.Fatalf("lease %d: %v", att, err)
+		}
+		if err := s.Fail(failedAt, id, epoch, "omen/a", werr, true, time.Second); err != nil {
+			t.Fatalf("fail %d: %v", att, err)
+		}
+	}
+	if got, _ := s.Get(id); got.Attempt != 3 || got.State != "failed" {
+		t.Errorf("attempt=%d state=%q at max_attempts=3, want the third attempt to be final",
+			got.Attempt, got.State)
+	}
+}
+
+// §4's Deadline. Work whose answer is already too late is finalized before it
+// can be admitted: admitting it spends the queue's budget and a placement round
+// trip on a result nobody can use. A task that is already running is left to
+// its lease — stopping it needs the cancel round trip, and Cancel owns that.
+func TestExpiredDeadlinesCancelOnlyWorkThatHasNotStarted(t *testing.T) {
+	s := open(t)
+	late := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second)})
+	admittedLate := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second)})
+	mustAdmit(t, s, admittedLate)
+	running := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second)})
+	mustAdmit(t, s, running)
+	epoch, err := s.Lease(t0, running, "omen/a", t0.Add(30*time.Second), nil)
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	if err := s.Start(t0, running, epoch, "omen/a"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	live := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Hour)})
+
+	now := t0.Add(2 * time.Second)
+	ids, err := s.ExpireDeadlines(now)
+	if err != nil {
+		t.Fatalf("expire: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("expired %v, want the pending and the eligible one", ids)
+	}
+	for _, id := range []string{late, admittedLate} {
+		got, err := s.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != "cancelled" {
+			t.Errorf("%s state = %q, want cancelled", id, got.State)
+		}
+		if got.Error.GetCode() != "TIMEOUT" {
+			t.Errorf("%s error = %v, want TIMEOUT: the caller has to be told why", id, got.Error)
+		}
+		if got.FinalizedAt.IsZero() {
+			t.Errorf("%s has no finalized_at; cancelled is terminal", id)
+		}
+		// And it stays cancelled: an expired task must not be admitted after.
+		if admitted, err := s.Admit(now, id); err != nil || admitted {
+			t.Errorf("%s was admitted after its deadline expired (err %v)", id, err)
+		}
+	}
+	if got, _ := s.Get(running); got.State != "running" {
+		t.Errorf("a running task was finalized under it at %q; the lease owns it", got.State)
+	}
+	if got, _ := s.Get(live); got.State != "pending" {
+		t.Errorf("a task inside its deadline was expired: state = %q", got.State)
+	}
+
+	// Idempotent in the reaper's sense: a second sweep finds nothing left and
+	// writes no second CANCELLED event.
+	if ids, err := s.ExpireDeadlines(now.Add(time.Second)); err != nil || len(ids) != 0 {
+		t.Errorf("second sweep expired %v (err %v), want nothing", ids, err)
+	}
+	evs, err := s.Events(late, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range evs {
+		if e.Type == "CANCELLED" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("CANCELLED events = %d, want exactly 1", n)
+	}
+}
+
+// The ALTER list is applied on every open and its duplicate-column error is
+// swallowed, which means a fresh database exercises none of it: the only path
+// that runs the ALTER for real is a database created before the column existed.
+// That path is the one that breaks in production and never in a test, so it is
+// the one worth writing down.
+func TestOpenAddsAColumnToAnOlderDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fabric.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	id := submit(t, s, Submission{Idempotent: true})
+	// Roll the schema back to before §13.2's delegation handle was added.
+	if _, err := s.w.Exec(`ALTER TABLE tasks DROP COLUMN parent`); err != nil {
+		t.Fatalf("drop parent: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen an older database: %v", err)
+	}
+	defer s2.Close()
+	if _, err := s2.w.Exec(`UPDATE tasks SET parent=? WHERE task_id=?`, "p", id); err != nil {
+		t.Errorf("parent was not restored on open: %v", err)
+	}
+	// The data survived: this is ALTER, not a rebuild.
+	if got, err := s2.Get(id); err != nil || got.State != "pending" {
+		t.Errorf("task after migration = %v (err %v), want the row it was", got, err)
+	}
+}
+
+// The journal is append-only and every writer is retried, so idempotence is the
+// index's job: agentd's dedupe trick keyed on (task_id, dedupe_key). Without it
+// a lease renewed every 10 s writes three RENEWED rows per 30 s lease and the
+// journal's dominant content is heartbeats.
+func TestTheJournalDedupesRepeatedWritesOfOneFact(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true})
+	mustAdmit(t, s, id)
+	epoch, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), nil)
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		at := t0.Add(time.Duration(i+1) * 10 * time.Second)
+		if _, err := s.Renew(at, "omen/a", []LeaseRef{{TaskID: id, Epoch: epoch}}, at.Add(30*time.Second)); err != nil {
+			t.Fatalf("renew %d: %v", i, err)
+		}
+	}
+	evs, err := s.Events(id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, seqs := 0, map[uint64]bool{}
+	for _, e := range evs {
+		if seqs[e.Seq] {
+			t.Errorf("seq %d appears twice; seq is per task and gapless", e.Seq)
+		}
+		seqs[e.Seq] = true
+		if e.Type == "RENEWED" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("RENEWED events = %d after three renewals of one lease, want 1 per epoch", n)
+	}
+	// And a renewal that fails the fence writes nothing at all: the journal
+	// records what happened, and that renewal did not.
+	if _, err := s.Renew(t0, "omen/a", []LeaseRef{{TaskID: id, Epoch: epoch + 1}},
+		t0.Add(time.Minute)); err != nil {
+		t.Fatalf("renew at a stale epoch: %v", err)
+	}
+	if got := countEvents(t, s, id, "RENEWED"); got != 1 {
+		t.Errorf("RENEWED events = %d after a renewal that lost the lease, want 1", got)
+	}
 }

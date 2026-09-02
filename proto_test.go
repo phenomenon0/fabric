@@ -26,13 +26,17 @@ import (
 // ponytail: shelling out to buf beats vendoring a proto compiler, and one test
 // beats a CI file this repo has no remote to run. Move the same three commands
 // into a workflow the day there is a remote.
-// BLUEPRINT §10 pins buf v1.72.0 and protoc-gen-go v1.36.12. The pin is not
-// enforced by a version check here: the drift test below already fails when a
-// different generator is on PATH, and a hard version gate would turn the day
-// buf 1.73 ships — or a teammate's box running 1.71 — into a red suite for a
-// repo where nothing is wrong, with "downgrade your tools" as the advertised
-// fix. The versions are printed on the failure that can actually be caused by
-// them instead.
+// BLUEPRINT §10 pins buf v1.72.0 and protoc-gen-go v1.36.12. protoc-gen-go is
+// not taken from PATH: `buf generate` resolves the plugin as a subprocess, so
+// an ambient v1.36.11 rewrites every .pb.go and this test reports "stale" for
+// files whose .proto never changed — a red suite that is really a laptop
+// mismatch, whose advertised fix (regenerate) commits the wrong generator's
+// output. TestMain builds the plugin from this module's own
+// google.golang.org/protobuf requirement instead, so the generator version is
+// go.mod's and the drift test measures drift. buf itself is still ambient (it
+// is not a Go dependency of this module) and is version-reported, not gated:
+// the day buf 1.73 ships, a hard gate would fail a repo where nothing is
+// wrong.
 const (
 	bufVersion         = "1.72.0"
 	protocGenGoVersion = "v1.36.12"
@@ -40,20 +44,44 @@ const (
 		" && go install google.golang.org/protobuf/cmd/protoc-gen-go@" + protocGenGoVersion + " (BLUEPRINT §10)"
 )
 
-// toolVersions reports what buf and protoc-gen-go actually are, for the one
-// failure they can cause: `buf generate` resolves protoc-gen-go from PATH, so a
-// different plugin writes a different .pb.go and the drift test reports "stale,
-// regenerate" for a file whose .proto never changed — advice that, followed,
-// overwrites the committed code with the wrong generator's output.
+// pluginDir holds the protoc-gen-go TestMain built from go.mod; runBuf puts it
+// at the head of the child's PATH so `buf generate` cannot pick up whatever
+// plugin the developer happens to have installed globally.
+var pluginDir string
+
+// TestMain builds the pinned generator once for the package. A build failure is
+// fatal rather than skipped: a schema gate that quietly stops running is an
+// unguarded schema, which is what phase 0 exists to prevent.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "fabric-protoc-gen-go")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "protoc-gen-go tempdir:", err)
+		os.Exit(1)
+	}
+	out, berr := exec.Command("go", "build", "-o",
+		filepath.Join(dir, "protoc-gen-go"), "google.golang.org/protobuf/cmd/protoc-gen-go").CombinedOutput()
+	if berr != nil {
+		fmt.Fprintf(os.Stderr, "build protoc-gen-go from go.mod: %v\n%s", berr, out)
+		os.RemoveAll(dir)
+		os.Exit(1)
+	}
+	pluginDir = dir
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// toolVersions reports the buf on PATH and the generator actually used, so a
+// generate failure names the tools that produced it.
 func toolVersions() string {
 	var b strings.Builder
-	for _, tool := range []string{"buf", "protoc-gen-go"} {
+	for _, tool := range []string{"buf", filepath.Join(pluginDir, "protoc-gen-go")} {
 		out, err := exec.Command(tool, "--version").CombinedOutput()
 		if err != nil {
-			fmt.Fprintf(&b, "%s: %v; ", tool, err)
+			fmt.Fprintf(&b, "%s: %v; ", filepath.Base(tool), err)
 			continue
 		}
-		fmt.Fprintf(&b, "%s %s; ", tool, strings.TrimSpace(string(out)))
+		fmt.Fprintf(&b, "%s %s; ", filepath.Base(tool), strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSuffix(b.String(), "; ")
 }
@@ -73,6 +101,7 @@ func runBuf(t *testing.T, args ...string) {
 	t.Helper()
 	cmd := exec.Command(bufPath(t), args...)
 	cmd.Dir = "proto"
+	cmd.Env = append(os.Environ(), "PATH="+pluginDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("buf %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
@@ -173,10 +202,9 @@ func TestGeneratedProtoIsUpToDate(t *testing.T) {
 		}
 		if string(fresh) != string(committed) {
 			t.Errorf("proto/fabric/v0/%s is stale: regenerate with `make proto` and commit the "+
-				"result in the same commit as the .proto edit.\nThis toolchain is %s; "+
-				"BLUEPRINT §10 pins buf %s and protoc-gen-go %s — if yours differ, that is the "+
-				"likely cause and regenerating would commit the wrong generator's output "+
-				"(%s)", e.Name(), toolVersions(), bufVersion, protocGenGoVersion, bufInstall)
+				"result in the same commit as the .proto edit.\nThe generator here is go.mod's "+
+				"(%s), so this is real drift and not a toolchain mismatch; §10 pins buf %s and "+
+				"protoc-gen-go %s (%s)", e.Name(), toolVersions(), bufVersion, protocGenGoVersion, bufInstall)
 		}
 		generated[e.Name()] = true
 	}

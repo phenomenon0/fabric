@@ -1,0 +1,423 @@
+// The worker's tests are about the one thing the coordinator cannot check for
+// it: the worker's bookkeeping is per ATTEMPT, not per task. The reservation
+// ledger (§8.3) is authoritative over the coordinator's view, so a worker that
+// releases the wrong attempt's capacity, or aborts the wrong attempt's handler,
+// produces an over-subscription no coordinator can see or correct.
+
+package worker
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/bus/inproc"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+)
+
+var oneCPU = map[string]int64{"cpu_milli": 1000}
+
+// harness is one worker, one in-process bus, and a stand-in coordinator that
+// answers START, COMPLETE and RENEW. Handlers are gated per payload so a test
+// can hold an attempt open across a lost lease without sleeping.
+type harness struct {
+	t        *testing.T
+	b        *inproc.Bus
+	w        *Worker
+	renewSub bus.Sub
+
+	mu       sync.Mutex
+	gate     map[string]chan struct{}
+	entered  map[string]chan struct{}
+	ctxs     map[string]context.Context
+	stubborn map[string]bool
+	closed   map[string]bool
+	lost     []string
+
+	done chan string
+}
+
+func newHarness(t *testing.T, total map[string]int64) *harness {
+	t.Helper()
+	h := &harness{
+		t: t, b: inproc.New(),
+		gate: map[string]chan struct{}{}, entered: map[string]chan struct{}{},
+		ctxs: map[string]context.Context{}, stubborn: map[string]bool{}, closed: map[string]bool{},
+		done: make(chan string, 8),
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	h.w = New(Config{
+		Bus: h.b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+		Total: total, MaxConcurrency: 4, Log: quiet,
+		OnDone: func(task string, err error) { h.done <- task },
+	})
+	if err := h.w.Register(&fabricv0.Capability{
+		Name: "test.echo", Requires: &fabricv0.Resources{Units: oneCPU},
+	}, h.handle); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// The coordinator half. START and COMPLETE land; RENEW answers with
+	// whatever the test has declared lost.
+	for _, subj := range []string{bus.SubjStart("home"), bus.SubjComplete("home")} {
+		if _, err := h.b.Subscribe(subj, "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+	}
+	sub, err := h.b.Subscribe(bus.SubjRenew("home"), "coordinator", func(m bus.Msg) {
+		h.mu.Lock()
+		ack := &fabricv0.RenewAck{Lost: append([]string(nil), h.lost...)}
+		h.mu.Unlock()
+		b, err := proto.Marshal(ack)
+		if err != nil {
+			t.Errorf("marshal ack: %v", err)
+			return
+		}
+		m.Reply(b)
+	})
+	if err != nil {
+		t.Fatalf("subscribe renew: %v", err)
+	}
+	h.renewSub = sub
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := h.w.Serve(ctx); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	t.Cleanup(func() {
+		h.releaseAll()
+		cancel()
+		h.w.Close()
+	})
+	return h
+}
+
+// handle blocks until the test releases this payload. A stubborn payload
+// ignores cancellation, which is the case that matters: a handler already
+// inside a syscall does not stop when the lease is lost, and the worker's
+// bookkeeping has to survive it returning long after its attempt was abandoned.
+func (h *harness) handle(ctx context.Context, req []byte) ([]byte, error) {
+	label := string(req)
+	h.mu.Lock()
+	g, e, stubborn := h.gate[label], h.entered[label], h.stubborn[label]
+	h.ctxs[label] = ctx
+	h.mu.Unlock()
+	if e != nil {
+		close(e)
+	}
+	if stubborn {
+		<-g
+		return []byte("ok:" + label), nil
+	}
+	select {
+	case <-g:
+		return []byte("ok:" + label), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// expect declares a payload the test will drive.
+func (h *harness) expect(label string, stubborn bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.gate[label] = make(chan struct{})
+	h.entered[label] = make(chan struct{})
+	h.stubborn[label] = stubborn
+}
+
+func (h *harness) waitEntered(label string) {
+	h.t.Helper()
+	h.mu.Lock()
+	e := h.entered[label]
+	h.mu.Unlock()
+	select {
+	case <-e:
+	case <-time.After(5 * time.Second):
+		h.t.Fatalf("handler for %s never started", label)
+	}
+}
+
+func (h *harness) release(label string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if g := h.gate[label]; g != nil && !h.closed[label] {
+		close(g)
+		h.closed[label] = true
+	}
+}
+
+func (h *harness) releaseAll() {
+	h.mu.Lock()
+	labels := make([]string, 0, len(h.gate))
+	for l := range h.gate {
+		labels = append(labels, l)
+	}
+	h.mu.Unlock()
+	for _, l := range labels {
+		h.release(l)
+	}
+}
+
+func (h *harness) taskCtx(label string) context.Context {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ctxs[label]
+}
+
+func (h *harness) setLost(ids ...string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lost = ids
+}
+
+func (h *harness) waitDone() {
+	h.t.Helper()
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		h.t.Fatal("no attempt reported")
+	}
+}
+
+// assign sends one Assign through the bus, exactly as the coordinator does, and
+// returns the ack.
+func (h *harness) assign(task, payload string, epoch, coordEpoch uint64) *fabricv0.AssignAck {
+	h.t.Helper()
+	return h.assignCap(task, "test.echo", payload, epoch, coordEpoch)
+}
+
+func (h *harness) assignCap(task, capability, payload string, epoch, coordEpoch uint64) *fabricv0.AssignAck {
+	h.t.Helper()
+	b, err := proto.Marshal(&fabricv0.Assign{
+		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
+		Task:    &fabricv0.Envelope{Id: task, Capability: capability, Payload: []byte(payload)},
+		Reserve: &fabricv0.Resources{Units: oneCPU},
+	})
+	if err != nil {
+		h.t.Fatalf("marshal assign: %v", err)
+	}
+	rb, err := h.b.Request(context.Background(), bus.SubjAssign("home", h.w.ID()), b, time.Second)
+	if err != nil {
+		h.t.Fatalf("assign: %v", err)
+	}
+	var ack fabricv0.AssignAck
+	if err := proto.Unmarshal(rb, &ack); err != nil {
+		h.t.Fatalf("ack: %v", err)
+	}
+	return &ack
+}
+
+func (h *harness) cancel(task string, epoch, coordEpoch uint64) {
+	h.t.Helper()
+	b, err := proto.Marshal(&fabricv0.Cancel{TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch})
+	if err != nil {
+		h.t.Fatalf("marshal cancel: %v", err)
+	}
+	if err := h.b.Publish(context.Background(), bus.SubjCancel("home", h.w.ID()), b); err != nil {
+		h.t.Fatalf("cancel: %v", err)
+	}
+}
+
+// The reason this file exists. A worker holds one attempt of a task, loses the
+// lease, and is handed the SAME task back as a newer attempt — which is exactly
+// what §5.3's reaper plus §8's placement produce when the first attempt stalls.
+// If the abandoned attempt releases the reservation by task id when it finally
+// returns, the ledger reports capacity the live attempt is still using and the
+// worker accepts work it cannot run. No coordinator can catch that: §8.3 makes
+// the ledger, not the coordinator's view, authoritative.
+func TestAnAbandonedAttemptDoesNotReleaseTheNewOnesReservation(t *testing.T) {
+	h := newHarness(t, oneCPU) // room for exactly one task
+	h.expect("first", true)    // stubborn: keeps running after the lease is lost
+	h.expect("second", false)
+
+	if ack := h.assign("T", "first", 1, 0); !ack.GetAccepted() {
+		t.Fatalf("first assign refused: %v", ack.GetReason())
+	}
+	h.waitEntered("first")
+
+	// The coordinator reaped the lease: the renew comes back naming it lost.
+	h.setLost("T")
+	h.w.RenewAll(context.Background(), time.Now())
+	h.setLost()
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Fatalf("after a lost lease the ledger holds %d reservations, want 0", got)
+	}
+
+	// The reaper requeued the task and placement handed it back here.
+	if ack := h.assign("T", "second", 2, 0); !ack.GetAccepted() {
+		t.Fatalf("re-assign refused: %v", ack.GetReason())
+	}
+	h.waitEntered("second")
+
+	// Now the abandoned attempt finally returns.
+	h.release("first")
+	h.waitDone()
+
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Fatalf("ledger holds %d reservations after the stale attempt returned, want 1 "+
+			"(the live attempt's): releasing by task id frees capacity that is in use", got)
+	}
+	if free := h.w.Ledger().Free()["cpu_milli"]; free != 0 {
+		t.Fatalf("free cpu_milli = %d, want 0: the second attempt is still running", free)
+	}
+	// And the ledger, not the coordinator, is what refuses the next placement.
+	ack := h.assign("U", "third", 1, 0)
+	if ack.GetAccepted() {
+		t.Fatal("a second task was accepted onto a worker with no free capacity")
+	}
+	if ack.GetError().GetCode() != "ADMISSION_REJECTED" {
+		t.Errorf("refusal code = %q, want ADMISSION_REJECTED", ack.GetError().GetCode())
+	}
+}
+
+// One Renew covers every lease the worker holds (§5.3), so its ack names a
+// subset. Aborting the whole batch — or the wrong member of it — would stop
+// work whose lease the coordinator still considers valid, and free capacity it
+// still believes is reserved.
+func TestALostLeaseAbortsOnlyTheLeaseItNamed(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 2000})
+	h.expect("t", false)
+	h.expect("u", false)
+	h.assign("T", "t", 1, 0)
+	h.assign("U", "u", 1, 0)
+	h.waitEntered("t")
+	h.waitEntered("u")
+
+	h.setLost("T")
+	h.w.RenewAll(context.Background(), time.Now())
+	h.setLost()
+	h.waitDone()
+
+	if err := h.taskCtx("t").Err(); err == nil {
+		t.Error("the lost lease's handler was not cancelled")
+	}
+	if err := h.taskCtx("u").Err(); err != nil {
+		t.Errorf("a handler whose lease was renewed was cancelled: %v", err)
+	}
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Errorf("ledger holds %d, want 1: only the lost lease's capacity is given back", got)
+	}
+}
+
+// §10's AssignAck: a refusal MUST set error.code. The coordinator branches on
+// the code, so a refusal that only fills in `reason` is one it could act on
+// only by string-matching English.
+func TestEveryRefusalCarriesACode(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("busy", false)
+
+	// Invariant XV: a coordinator that has been superseded may not place work.
+	// The first assign sets the high-water mark, the second is behind it.
+	h.assign("T", "busy", 1, 7)
+	h.waitEntered("busy")
+	stale := h.assign("U", "stale", 1, 6)
+	if stale.GetAccepted() || stale.GetError().GetCode() != "STALE_COORDINATOR" {
+		t.Errorf("stale coord_epoch: accepted=%v code=%q, want a refusal with STALE_COORDINATOR",
+			stale.GetAccepted(), stale.GetError().GetCode())
+	}
+
+	// A capability this worker does not serve: the two sides disagree about
+	// what is here.
+	unknown := h.assignCap("V", "test.nope", "nope", 1, 7)
+	if unknown.GetAccepted() || unknown.GetError().GetCode() != "SCHEMA_MISMATCH" {
+		t.Errorf("unknown capability: accepted=%v code=%q, want a refusal with SCHEMA_MISMATCH",
+			unknown.GetAccepted(), unknown.GetError().GetCode())
+	}
+
+	// And the ledger's own refusal: the worker is full.
+	full := h.assign("W", "more", 1, 7)
+	if full.GetAccepted() || full.GetError().GetCode() != "ADMISSION_REJECTED" {
+		t.Errorf("full ledger: accepted=%v code=%q, want a refusal with ADMISSION_REJECTED",
+			full.GetAccepted(), full.GetError().GetCode())
+	}
+	if full.GetFree().GetUnits()["cpu_milli"] != 0 {
+		t.Errorf("refusal reported free=%v, want cpu_milli 0: the ack is how the coordinator "+
+			"corrects the stale view that caused the refusal", full.GetFree().GetUnits())
+	}
+}
+
+// Cancel is fenced twice (§10): on the task's epoch, so a cancel aimed at an
+// attempt that is already over does not stop the one now running, and on
+// coord_epoch, so a superseded coordinator cannot stop work the current one
+// placed (Invariant XV).
+func TestCancelIsFencedOnBothEpochs(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 2000})
+	h.expect("live", false)
+	h.assign("T", "live", 4, 3)
+	h.waitEntered("live")
+
+	h.cancel("T", 3, 3) // an older attempt of the same task
+	h.cancel("T", 4, 2) // the right attempt, from a superseded coordinator
+	// Both are drops, so there is nothing to wait for; give the publish
+	// goroutines room to be wrong.
+	time.Sleep(50 * time.Millisecond)
+	if err := h.taskCtx("live").Err(); err != nil {
+		t.Fatalf("the running attempt was cancelled by a fenced-out Cancel: %v", err)
+	}
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Fatalf("ledger holds %d, want 1: a refused cancel must not release capacity", got)
+	}
+
+	h.cancel("T", 4, 3) // current coordinator, current attempt
+	select {
+	case <-h.taskCtx("live").Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a valid cancel did not stop the handler")
+	}
+	h.waitDone()
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Fatalf("ledger holds %d after a valid cancel, want 0", got)
+	}
+}
+
+// A renew that never reached the coordinator is not a lost lease. Treating a
+// transport failure as one would abort live handlers and free their capacity
+// while the coordinator still believes the leases are held — and it would hand
+// the same task to a second worker while the first is still running it.
+func TestATransportFailureAbortsNothing(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("keep", false)
+	h.assign("T", "keep", 1, 0)
+	h.waitEntered("keep")
+
+	h.renewSub.Unsubscribe() // Request now answers ErrNoResponders
+	h.w.RenewAll(context.Background(), time.Now())
+
+	if err := h.taskCtx("keep").Err(); err != nil {
+		t.Fatalf("handler cancelled after a failed renew: %v", err)
+	}
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Fatalf("ledger holds %d after a failed renew, want 1", got)
+	}
+}
+
+// The Command lane (§9.2): Do is answered on fabric.<cell>.cmd.<capability>,
+// with no task row, no lease and no ledger reservation (§4). A Command that
+// consumed capacity would let synchronous callers starve the task path.
+func TestCommandsAnswerWithoutReservingCapacity(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("cmd", false)
+	h.release("cmd")
+
+	rb, err := h.b.Request(context.Background(), bus.SubjCmd("home", "test.echo"), []byte("cmd"), time.Second)
+	if err != nil {
+		t.Fatalf("command: %v", err)
+	}
+	var rep fabricv0.Complete
+	if err := proto.Unmarshal(rb, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(rep.GetResult()); got != "ok:cmd" {
+		t.Errorf("command result = %q, want ok:cmd (error: %v)", got, rep.GetError())
+	}
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Errorf("a command reserved %d units of capacity; §4 gives it no lease and no queue", got)
+	}
+}
