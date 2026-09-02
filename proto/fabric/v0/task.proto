@@ -18,6 +18,13 @@ message Assign {
   Envelope task = 4;
   Resources reserve = 5;
   uint64 coord_epoch = 6;  // Invariant XV: coordinator authority is epoch-fenced
+  // The attrs of the capability INSTANCE placement chose (§8's CapOf). A worker
+  // may advertise one name many times — adapters/llamaswap publishes one
+  // llm.generate per model — and `reserve` above is that instance's
+  // requires_json. Without the attrs travelling with it the handler had no way
+  // to know which instance was priced, so it re-decided from the request body
+  // and could run 30 GiB of weights against a 4 GiB reservation (Invariant XI).
+  map<string, string> cap_attrs = 7;
 }
 
 message AssignAck {

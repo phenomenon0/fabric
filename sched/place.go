@@ -161,7 +161,12 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 				PayloadRef: t.RequestRef,
 				SentAt:     timestamppb.New(grant),
 			},
-			Reserve:    &fabricv0.Resources{Units: t.Requires},
+			Reserve: &fabricv0.Resources{Units: t.Requires},
+			// The instance that was scored and priced, not just the name: an
+			// adapter that advertises one capability per model has to run the
+			// model whose vram_bytes is in Reserve, or the reservation is
+			// fiction for the whole lease (Invariant XI).
+			CapAttrs:   cd.cp.GetAttrs(),
 			CoordEpoch: c.epoch,
 		})
 		if err != nil {
@@ -265,6 +270,14 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 	w := cd.w
 	if cd.cp.GetAttrs()["loaded"] == "true" {
 		s += 50
+	} else if sec, err := strconv.Atoi(cd.cp.GetAttrs()["swap_cost_s"]); err == nil && sec > 0 {
+		// Cold is not one thing. §8.2 has the adapter advertise what evicting
+		// costs precisely so the choice between two cold models is priced: a
+		// 9 GB model that reloads in 10 s and a 40 GB one that takes 60 are
+		// both "not resident", and scoring them equal sends a task to the
+		// expensive one half the time. Capped at 15 so it can never invert
+		// residency — a swap avoided always beats a cheaper swap taken.
+		s -= min(15*float64(sec)/60, 15)
 	}
 	s += 30 * localFrac(t.Inputs, w.Advert.GetCasBloom())
 	if t.Scope != "" && strings.HasPrefix(t.Scope, w.Node) {

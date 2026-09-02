@@ -180,6 +180,9 @@ type tw struct {
 	starts   map[string]int
 	release  chan struct{}
 	blocking bool
+	// cost, when set, is what the handler reports through §8.5's ReportCost —
+	// the actual, as against the estimate admission already charged.
+	cost *int64
 }
 
 type doneMsg struct {
@@ -229,8 +232,12 @@ func (w *tw) handle(ctx context.Context, req []byte) ([]byte, error) {
 	w.ctxs[label] = ctx
 	w.starts[label]++
 	release := w.release
+	report := w.cost
 	w.mu.Unlock()
 	w.ran <- label
+	if report != nil {
+		worker.ReportCost(ctx, *report)
+	}
 	select {
 	case <-release:
 	case <-ctx.Done():

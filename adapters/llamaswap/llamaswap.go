@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -31,7 +32,6 @@ import (
 type Config struct {
 	URL        string // "http://127.0.0.1:8080"
 	ConfigPath string // "~/.config/llama-swap/config.yaml"
-	HTTP       *http.Client
 	Log        *slog.Logger
 }
 
@@ -41,6 +41,12 @@ const (
 	// §6's heartbeat period, which is also the shortest interval at which a
 	// changed advert can reach the coordinator anyway.
 	refreshEvery = 5 * time.Second
+
+	// probeTimeout bounds GET /running. It shares the generation client, whose
+	// 10-minute timeout is sized for a cold swap; a residency probe that
+	// inherited it would let a wedged llama-swap hold the 5 s ticker for ten
+	// minutes and leave the advert claiming a model is resident the whole time.
+	probeTimeout = 2 * time.Second
 
 	// callTimeout bounds one generation. A cold model is a 40-60 s swap (§8.1)
 	// before a token is produced, and the timeout has to be longer than the
@@ -80,24 +86,45 @@ type adapter struct {
 // nowhere to put: an adapter that goes on polling llama-swap after its fabric
 // is closed is a goroutine leak in every test that registers one.
 func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
+	a, err := newAdapter(f, cfg)
+	if err != nil {
+		return err
+	}
+	// A residency probe that fails is a warning, not a refusal: llama-swap is a
+	// systemd user service that may still be starting, the models are real
+	// either way, and the ticker corrects the advert within 5 s of it coming
+	// up. Everything is advertised cold until then, which is the honest
+	// reading of "nothing is resident".
+	if _, err := a.refresh(ctx); err != nil {
+		a.log.Warn("fabric/llamaswap: residency unknown at register", "url", a.cfg.URL, "err", err)
+	}
+	if err := a.provide(); err != nil {
+		return err
+	}
+	go a.poll(ctx)
+	return nil
+}
+
+// newAdapter is everything Register does before it touches the network: defaults,
+// the config, and one reservation per model. Split out because a test that wants
+// to read the advert needs exactly this and nothing else, and a second copy of
+// the sizing loop in the test file is a second definition of what §8.2 reserves.
+func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 	if cfg.URL == "" {
 		cfg.URL = "http://127.0.0.1:8080"
 	}
 	if cfg.ConfigPath == "" {
 		cfg.ConfigPath = filepath.Join(os.Getenv("HOME"), ".config", "llama-swap", "config.yaml")
 	}
-	if cfg.HTTP == nil {
-		cfg.HTTP = &http.Client{Timeout: callTimeout}
-	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
 	models, err := LoadConfig(cfg.ConfigPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	a := &adapter{
-		cfg: cfg, f: f, http: cfg.HTTP, log: cfg.Log,
+		cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}, log: cfg.Log,
 		vram: map[string]int64{}, loaded: map[string]bool{},
 	}
 	for _, m := range models {
@@ -115,21 +142,9 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		a.vram[m.Name] = size
 	}
 	if len(a.models) == 0 {
-		return fmt.Errorf("fabric/llamaswap: %s names no model this node can serve", cfg.ConfigPath)
+		return nil, fmt.Errorf("fabric/llamaswap: %s names no model this node can serve", cfg.ConfigPath)
 	}
-	// A residency probe that fails is a warning, not a refusal: llama-swap is a
-	// systemd user service that may still be starting, the models are real
-	// either way, and the ticker corrects the advert within 5 s of it coming
-	// up. Everything is advertised cold until then, which is the honest
-	// reading of "nothing is resident".
-	if _, err := a.refresh(ctx); err != nil {
-		a.log.Warn("fabric/llamaswap: residency unknown at register", "url", cfg.URL, "err", err)
-	}
-	if err := a.provide(); err != nil {
-		return err
-	}
-	go a.poll(ctx)
-	return nil
+	return a, nil
 }
 
 // reserve is §8.2's rule: the model's file size plus a KV estimate.
@@ -228,6 +243,8 @@ type running struct {
 
 // refresh reads which models are resident and reports whether that changed.
 func (a *adapter) refresh(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.URL+"/running", nil)
 	if err != nil {
 		return false, err
@@ -317,10 +334,31 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 			Message: "llm.generate: no messages"}
 	}
 	model := in.GetModel()
+	// The instance placement chose wins. This adapter advertises one
+	// llm.generate per model, and §8 scored, filtered and reserved VRAM for
+	// exactly one of them (Assign.cap_attrs, §21 phase 4 round 1). Running a
+	// different model than the one that was priced spends weights the
+	// reservation never covered — the 30 GiB-against-4 GiB case Invariant XI
+	// exists to stop — so a request that disagrees is refused rather than
+	// quietly honoured.
+	if placed := fabric.Placed(ctx)["model"]; placed != "" {
+		if model != "" && model != placed {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+				Message: "llm.generate: request asks for " + model + " but placement reserved VRAM for " + placed,
+				Hint:    "constrain the submit to model=" + model + " so placement can pick that instance"}
+		}
+		model = placed
+	}
 	if model == "" {
-		// No model named: take the resident one. That is the 40-60 s answer
+		// No model named and no placement (a `Do`, which has neither a task row
+		// nor a reservation): take the resident one. That is the 40-60 s answer
 		// (§8.1), and it is the adapter's to make because only it knows what
 		// llama-swap has in VRAM right now.
+		//
+		// ponytail: a `Do` reserves nothing, so two concurrent unplaced calls
+		// can each trigger a swap llama-swap then serialises. llama-swap stays
+		// the arbiter and neither call is wrong, they are just slow; route
+		// generation through Submit the day that latency matters.
 		if model = a.resident(); model == "" {
 			model = a.models[0].Name
 		}
@@ -351,10 +389,9 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := readLimited(resp)
 		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code,
 			Retryable: resp.StatusCode >= 500,
-			Message:   "llama-swap " + resp.Status + ": " + msg}
+			Message:   "llama-swap " + resp.Status + ": " + readLimited(resp)}
 	}
 	var out chatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -388,9 +425,10 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 }
 
 // readLimited is the first 512 bytes of an error body, so a proxy that answers
-// HTML does not put a page in the task's error_json.
-func readLimited(resp *http.Response) (string, error) {
-	var buf [512]byte
-	n, err := resp.Body.Read(buf[:])
-	return string(bytes.TrimSpace(buf[:n])), err
+// HTML does not put a page in the task's error_json. One Read is not the first
+// 512 bytes — a chunked body can hand back ten — and an error message truncated
+// to whatever the first packet held is how a diagnosis gets lost.
+func readLimited(resp *http.Response) string {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return string(bytes.TrimSpace(b))
 }

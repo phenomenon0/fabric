@@ -676,10 +676,20 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 	}
 	defer tx.Rollback()
 	var attempt int64
+	// Deduped on the whole reason, not on the code. max_running and an
+	// exhausted quota are both ADMISSION_REJECTED, so on the code alone a task
+	// held first because the queue was full kept "at max_running" forever once
+	// the quota became the real blocker — an operator raises max_running,
+	// nothing changes, and the row still says why it did not. The message is
+	// stable while the world is (it names the quota and what is reserved
+	// against it), so this is not the per-cycle write storm the code-only
+	// predicate replaced.
 	err = tx.QueryRow(`UPDATE tasks SET error_json=?1, updated_at=?2
 		WHERE task_id=?3 AND state='pending'
-		  AND (error_json IS NULL OR json_extract(error_json,'$.code') IS NOT ?4)
-		RETURNING attempt`, js, ms(now), id, werr.GetCode()).Scan(&attempt)
+		  AND (error_json IS NULL
+		       OR json_extract(error_json,'$.code') IS NOT ?4
+		       OR json_extract(error_json,'$.message') IS NOT ?5)
+		RETURNING attempt`, js, ms(now), id, werr.GetCode(), werr.GetMessage()).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Not pending any more, or already carrying this exact refusal.
 		return nil
@@ -850,20 +860,30 @@ func (s *Store) RunningByWorker() (map[string]int64, error) {
 	return out, rows.Err()
 }
 
-// ReservedByQueue sums reserved_json over a queue's leased/running tasks. It is
-// recomputed every cycle and never cached: an in-memory "assumed" reservation
-// with its own expiry is the Kubernetes bug (#106361) that double-booked nodes.
-func (s *Store) ReservedByQueue(queue string) (map[string]int64, error) {
-	return s.sum("reserved_json", `WHERE queue_id=? AND state IN ('leased','running') AND reserved_json IS NOT NULL`, queue)
+// Reserved sums reserved_json over every leased/running task in the cell, not
+// just one queue's. It is recomputed every cycle and never cached: an in-memory
+// "assumed" reservation with its own expiry is the Kubernetes bug (#106361)
+// that double-booked nodes.
+//
+// Fleet-wide because that is what §7's quota keys name. `vram_bytes: 24 GB` on
+// `batch` is a statement about one physical card that all four queues draw
+// from, so a per-queue sum made §17 row 4's criterion — batch waits while
+// interactive holds VRAM — unreachable by construction: interactive's 20 GiB
+// contributed nothing to batch's quota, batch was admitted, and the refusal
+// happened later at the worker's ledger with a different state and no
+// ADMISSION_REJECTED anywhere.
+func (s *Store) Reserved() (map[string]int64, error) {
+	return s.sum("reserved_json", `WHERE state IN ('leased','running') AND reserved_json IS NOT NULL`)
 }
 
-// EligibleRequires sums requires_json over EVERY eligible row of a queue. §7's
-// quota is charged against admitted-but-unplaced work too — an eligible task is
-// a dispatch the queue has already committed to — and summing only the page
-// admission happens to read would let a backlog longer than one batch admit
-// past the quota, silently, on exactly the queues busy enough to have one.
-func (s *Store) EligibleRequires(queue string) (map[string]int64, error) {
-	return s.sum("requires_json", `WHERE queue_id=? AND state='eligible'`, queue)
+// EligibleRequires sums requires_json over EVERY eligible row. §7's quota is
+// charged against admitted-but-unplaced work too — an eligible task is a
+// dispatch already committed to — and summing only the page admission happens
+// to read would let a backlog longer than one batch admit past the quota,
+// silently, on exactly the queues busy enough to have one. Fleet-wide for the
+// same reason Reserved is.
+func (s *Store) EligibleRequires() (map[string]int64, error) {
+	return s.sum("requires_json", `WHERE state='eligible'`)
 }
 
 // ReservedByWorker is the same sum per worker: the coordinator's view of what
@@ -1080,6 +1100,14 @@ func (s *Store) Pending(now time.Time, queue string, limit int) ([]*Task, error)
 func (s *Store) Eligible(queue string, limit int) ([]*Task, error) {
 	return s.list(`WHERE state='eligible' AND queue_id=? ORDER BY priority DESC, not_before, created_at LIMIT ?`,
 		queue, limit)
+}
+
+// Blocked returns the tasks waiting on a human (§14), oldest first — the queue
+// an operator actually works through. Ordered by creation rather than priority
+// because an approval is answered in the order it was asked for, not in the
+// order the scheduler would have run them.
+func (s *Store) Blocked(limit int) ([]*Task, error) {
+	return s.list(`WHERE state='blocked' ORDER BY created_at LIMIT ?`, limit)
 }
 
 func (s *Store) list(where string, args ...any) ([]*Task, error) {

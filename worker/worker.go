@@ -120,6 +120,24 @@ func ReportCost(ctx context.Context, micro int64) {
 	s.set.Store(true)
 }
 
+// placedKey carries the attrs of the capability instance §8 chose for this
+// attempt (Assign.cap_attrs).
+type placedKey struct{}
+
+// Placed is the capability instance placement picked, as its attrs. It is the
+// authoritative answer to "which of this adapter's entries is this call for":
+// the coordinator scored one entry, reserved that entry's requires and leased
+// against it, so an adapter that re-decides from the request body can run
+// weights the fabric never booked (Invariant XI).
+//
+// Nil on the Command lane (§4: Do has no placement and no reservation) and in
+// any context this package did not build, so a handler that finds nothing here
+// is free to make its own choice.
+func Placed(ctx context.Context) map[string]string {
+	m, _ := ctx.Value(placedKey{}).(map[string]string)
+	return m
+}
+
 // workerKey carries the worker running an attempt, so a handler can read the
 // fence it is running behind.
 type workerKey struct{}
@@ -305,6 +323,54 @@ func (w *Worker) RegisterAll(name string, cs []*fabricv0.Capability, h Handler) 
 	return w.bindCmd(name)
 }
 
+// riskRank orders §14's first axis. The two-axis model is control-deck's, and
+// the order is the one its gate uses: read_only is the only rung that is never
+// gated, dangerous is always.
+var riskRank = map[string]int{
+	"read_only": 0, "low_write": 1, "medium_write": 2,
+	"high_write": 3, "sensitive": 4, "dangerous": 5,
+}
+
+// sideEffects is §14's second axis. It is a set rather than a rank because the
+// gate reads it as "does this need a human", not as an order.
+var sideEffects = map[string]bool{
+	"none": false, "reversible": false, "persistent": false, "external": false,
+	"destructive": true, "security_sensitive": true,
+}
+
+// NeedsApproval is §14's gate: Risk at or above high_write, or a side effect
+// that cannot be undone or that touches security, needs a human before the
+// capability runs.
+//
+// Fail-closed on a value this vocabulary does not know, on BOTH axes (§14, the
+// deck's gate.ts): both are free-form strings on the wire, so a newer peer — or
+// a typo — advertising side_effect="irreversible" is exactly the case the rule
+// is for, and treating only `risk` that way left the axis that names the damage
+// failing open.
+//
+// It lives here rather than in the root package because the Command lane is the
+// other place the gate has to run and this package cannot import that one; the
+// root's Submit gate calls straight through.
+//
+// ponytail: a capability that declares *nothing* passes on both axes. The
+// absence of a declaration is not an unknown value — most adapters in this repo
+// do not classify themselves yet, and treating the empty string as dangerous
+// would put every task in the fabric behind a human. Flip it the day §15's
+// adapter table is complete enough that a missing classification is a bug.
+func NeedsApproval(risk, sideEffect string) bool {
+	if sideEffect != "" {
+		need, known := sideEffects[sideEffect]
+		if !known || need {
+			return true
+		}
+	}
+	if risk == "" {
+		return false
+	}
+	rank, known := riskRank[risk]
+	return !known || rank >= riskRank["high_write"]
+}
+
 // bindCmd subscribes the Command lane with queue group <name>, so one Do
 // reaches exactly one provider of the capability (§9.2).
 //
@@ -341,9 +407,14 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 	w.mu.Lock()
 	h := w.hs[name]
 	var timeout time.Duration
+	var gated bool
 	for _, c := range w.caps {
 		if c.GetName() == name {
 			timeout = time.Duration(c.GetTimeoutMs()) * time.Millisecond
+			// Any instance of the name that needs a human gates the name: the
+			// Command lane dispatches on the name alone, so there is no
+			// instance to be less dangerous than another here.
+			gated = gated || NeedsApproval(c.GetRisk(), c.GetSideEffect())
 		}
 	}
 	w.mu.Unlock()
@@ -354,6 +425,19 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 	case h == nil:
 		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
 			Code: "NOT_FOUND", Message: "no such capability: " + name,
+		}}
+	case gated:
+		// §14's gate, on the lane §15.2 actually puts the dangerous verbs on.
+		// The approval gate is evaluated at Submit, off the advert — and a
+		// Command never becomes a task row, so there is no `blocked` state for
+		// it to wait in and nothing for a human to approve. Refusing here is
+		// the only place the classification can be enforced, and it is enforced
+		// where it already lives: a laptop client with no coordinator gets the
+		// same answer as one with.
+		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
+			Code:    "BLOCKED",
+			Message: name + " is classified as needing approval (§14)",
+			Hint:    "submit it instead: Do has no task row to block and no human to ask",
 		}}
 	case proto.Unmarshal(m.Data, &env) != nil:
 		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
@@ -875,8 +959,12 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 // the ACK and the first line of the handler still finds the task.
 func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	cost := &costSink{}
-	ctx, cancel := context.WithCancel(context.WithValue(context.WithValue(
-		WithCallEpoch(WithCallID(w.ctx, a.GetTaskId()), a.GetEpoch()), workerKey{}, w), costKey{}, cost))
+	base := WithCallEpoch(WithCallID(w.ctx, a.GetTaskId()), a.GetEpoch())
+	base = context.WithValue(context.WithValue(base, workerKey{}, w), costKey{}, cost)
+	if attrs := a.GetCapAttrs(); len(attrs) > 0 {
+		base = context.WithValue(base, placedKey{}, attrs)
+	}
+	ctx, cancel := context.WithCancel(base)
 	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
 	if lu := a.GetLeaseUntil(); lu.IsValid() {
 		at.expires = lu.AsTime()

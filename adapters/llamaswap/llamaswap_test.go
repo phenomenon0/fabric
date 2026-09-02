@@ -3,6 +3,7 @@ package llamaswap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -89,6 +90,35 @@ matrix:
 	}
 }
 
+// Indent width is the author's choice, not the schema's: llama-swap reads a
+// four-space config exactly like a two-space one. A parser that hard-codes two
+// finds no models in it, and this adapter refuses to register at all when it
+// has none — a hostile failure for a file the proxy itself is happy with.
+func TestAFourSpaceConfigParsesTheSame(t *testing.T) {
+	models, err := parseConfig(strings.NewReader(`
+macros:
+    models_dir: /models
+
+models:
+    "qwen3.5-9b":
+        cmd: >
+            /opt/llama-server -m ${models_dir}/Qwen.gguf -c 4096
+
+matrix:
+    vars:
+        q: qwen3.5-9b
+    evict_costs:
+        q: 30
+`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := []Model{{Name: "qwen3.5-9b", Path: "/models/Qwen.gguf", Ctx: 4096, SwapCost: 30}}
+	if len(models) != 1 || models[0] != want[0] {
+		t.Fatalf("parsed %+v, want %+v", models, want)
+	}
+}
+
 // swap is a stand-in llama-swap: /running says what is resident and
 // /v1/chat/completions answers in the OpenAI shape. It records the request
 // bodies, because "the handler POSTs the model name" is the one thing that
@@ -159,13 +189,23 @@ func (s *swap) lastAsk(t *testing.T) chatRequest {
 	return s.asked[len(s.asked)-1]
 }
 
+type model struct {
+	name string
+	size int64
+}
+
 // testConfig writes a config for two models whose weights files exist, so the
 // file-size half of §8.2's reservation is exercised rather than stubbed.
-func testConfig(t *testing.T, sizes map[string]int64) string {
+//
+// The models are a slice, not a map: parseConfig promises config order (the
+// advert's first entry is what an unplaced call with no resident model falls
+// back to), and a map would have shuffled the file it writes on every run.
+func testConfig(t *testing.T, models ...model) string {
 	t.Helper()
 	dir := t.TempDir()
 	body := "macros:\n  models_dir: " + dir + "\n\nmodels:\n"
-	for name, size := range sizes {
+	for _, m := range models {
+		name, size := m.name, m.size
 		path := filepath.Join(dir, name+".gguf")
 		if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
 			t.Fatalf("weights: %v", err)
@@ -184,8 +224,9 @@ func testConfig(t *testing.T, sizes map[string]int64) string {
 func openFabric(t *testing.T) *fabric.Fabric {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	dir := t.TempDir()
 	f, err := fabric.Open(ctx, fabric.Config{
-		Node: "omen", Objects: t.TempDir(), Log: quiet(),
+		Node: "omen", Objects: dir, Store: filepath.Join(dir, "fabric.db"), Log: quiet(),
 		Resources: fabric.Resources{"vram_bytes": 24 << 30},
 	})
 	if err != nil {
@@ -212,12 +253,12 @@ func TestTheAdvertIsOnePricedEntryPerModel(t *testing.T) {
 	f := openFabric(t)
 	// 4 KiB of "weights" so the reservation is file size + ctx·KV and not a
 	// round number that could come from anywhere.
-	conf := testConfig(t, map[string]int64{"big": 4096, "small": 2048})
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
 
 	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	a := lastAdapter(t, ctx, f, s.URL, conf)
+	a := testAdapter(t, ctx, f, s.URL, conf)
 
 	caps := a.caps()
 	if len(caps) != 2 {
@@ -274,7 +315,7 @@ func TestTheHandlerPostsTheModelAndAnswersInProto(t *testing.T) {
 	defer cancel()
 	s := newSwap(t, "big")
 	f := openFabric(t)
-	conf := testConfig(t, map[string]int64{"big": 4096, "small": 2048})
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
 	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -337,11 +378,11 @@ func TestResidencyIsRefreshedAndRepublishedOnlyWhenItChanges(t *testing.T) {
 	defer cancel()
 	s := newSwap(t, "big")
 	f := openFabric(t)
-	conf := testConfig(t, map[string]int64{"big": 4096, "small": 2048})
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
 	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	a := lastAdapter(t, ctx, f, s.URL, conf)
+	a := testAdapter(t, ctx, f, s.URL, conf)
 
 	if changed, err := a.refresh(ctx); err != nil || changed {
 		t.Errorf("refresh with nothing changed = %v (err %v), want no re-advert", changed, err)
@@ -391,7 +432,7 @@ func TestLiveLlamaSwapAnswers(t *testing.T) {
 	if err := Register(ctx, f, Config{URL: url, ConfigPath: conf, Log: quiet()}); err != nil {
 		t.Fatalf("register against the real llama-swap: %v", err)
 	}
-	a := lastAdapter(t, ctx, f, url, conf)
+	a := testAdapter(t, ctx, f, url, conf)
 	if len(a.caps()) < 2 {
 		t.Fatalf("real config advertises %d models; this test is about choosing between them",
 			len(a.caps()))
@@ -422,29 +463,14 @@ func TestLiveLlamaSwapAnswers(t *testing.T) {
 	t.Logf("live %s: %q", out.GetModel(), strings.TrimSpace(out.GetText()))
 }
 
-// lastAdapter rebuilds the adapter Register created, so a test can drive
-// refresh and read the advert without Register having to return a handle
-// nothing in production would use.
-func lastAdapter(t *testing.T, ctx context.Context, f *fabric.Fabric, url, conf string) *adapter {
+// testAdapter is the adapter Register built, rebuilt from the same constructor
+// so a test can drive refresh and read the advert without Register having to
+// return a handle nothing in production would use.
+func testAdapter(t *testing.T, ctx context.Context, f *fabric.Fabric, url, conf string) *adapter {
 	t.Helper()
-	models, err := LoadConfig(conf)
+	a, err := newAdapter(f, Config{URL: url, ConfigPath: conf, Log: quiet()})
 	if err != nil {
-		t.Fatalf("config: %v", err)
-	}
-	a := &adapter{
-		cfg:  Config{URL: url, ConfigPath: conf, Log: quiet()},
-		f:    f,
-		http: &http.Client{Timeout: 30 * time.Second},
-		log:  quiet(),
-		vram: map[string]int64{}, loaded: map[string]bool{},
-	}
-	for _, m := range models {
-		size, err := reserve(m)
-		if err != nil {
-			continue
-		}
-		a.models = append(a.models, m)
-		a.vram[m.Name] = size
+		t.Fatalf("adapter: %v", err)
 	}
 	if _, err := a.refresh(ctx); err != nil {
 		t.Fatalf("refresh: %v", err)
@@ -462,10 +488,114 @@ func protoCaps(caps []fabric.Capability) *fabricv0.Advert {
 	return out
 }
 
+// asFabricError unwraps: an error that crossed the worker lane arrives wrapped,
+// and a bare type assertion would fail on exactly the transported errors these
+// tests care about.
 func asFabricError(err error, out **fabric.Error) bool {
-	fe, ok := err.(*fabric.Error)
-	if ok {
-		*out = fe
+	return errors.As(err, out)
+}
+
+// swaps counts how many times the model name changed between consecutive
+// requests, which is what a swap costs on the real proxy: llama-swap evicts and
+// reloads whenever it is asked for weights other than the ones in VRAM.
+func (s *swap) swaps() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for i, a := range s.asked {
+		if i > 0 && a.Model != s.asked[i-1].Model {
+			n++
+		}
 	}
-	return ok
+	return n
+}
+
+// §8.2's whole claim, end to end: placement picks the capability instance, and
+// the instance is a model. Two tasks that name no model land on the one already
+// in VRAM (§8.1's 50-point residency term) and cost zero swaps; a task that asks
+// for the cold one costs exactly one, which is the 40-60 s the advert priced.
+//
+// The handler reads the choice from the assignment, not from the request body.
+// It has to: the VRAM in `reserve` is the reserved instance's, so a handler that
+// re-decided from the body could run 9 GiB of weights against a 4 GiB
+// reservation and llama-swap would evict work the fabric still believes is
+// resident (Invariant XI).
+func TestPlacementPicksTheModelAndTheHandlerRunsThatOne(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	ask := func(opts ...fabric.TaskOption) *fabricv0.GenerateReply {
+		t.Helper()
+		id, err := fabric.Submit(ctx, f, "llm.generate", &fabricv0.GenerateRequest{
+			Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+		}, opts...)
+		if err != nil {
+			t.Fatalf("submit: %v", err)
+		}
+		out, err := fabric.Await[*fabricv0.GenerateReply](ctx, f, id)
+		if err != nil {
+			t.Fatalf("await: %v", err)
+		}
+		return out
+	}
+
+	if got := ask().GetModel(); got != "big" {
+		t.Fatalf("unconstrained task ran on %q, want the resident big", got)
+	}
+	if got := ask().GetModel(); got != "big" {
+		t.Fatalf("second unconstrained task ran on %q, want the resident big", got)
+	}
+	if n := s.swaps(); n != 0 {
+		t.Errorf("%d swaps for two tasks the resident model could serve; §8.1's residency "+
+			"term exists so this number is zero", n)
+	}
+
+	// Constrained to the cold model: §8's filter has only one instance left, so
+	// the swap is a decision someone made, and it happens exactly once.
+	if got := ask(fabric.Attr("model", "small")).GetModel(); got != "small" {
+		t.Fatalf("task constrained to model=small ran on %q", got)
+	}
+	if n := s.swaps(); n != 1 {
+		t.Errorf("swaps = %d, want exactly 1: one cold placement is one reload", n)
+	}
+}
+
+// A request body that names a different model than placement reserved for is
+// refused, not honoured. It is the only outcome that keeps the reservation
+// honest — the coordinator booked `small`'s VRAM, and a handler that quietly ran
+// `big` would have spent memory nothing accounted for — and the refusal is a
+// schema error because it is the caller's own two fields disagreeing.
+func TestARequestThatContradictsThePlacedModelIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet()}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	id, err := fabric.Submit(ctx, f, "llm.generate", &fabricv0.GenerateRequest{
+		Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+		Model:    "big",
+	}, fabric.Attr("model", "small"))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	_, err = fabric.Await[*fabricv0.GenerateReply](ctx, f, id)
+	var ferr *fabric.Error
+	if !asFabricError(err, &ferr) || ferr.Code != fabric.ErrSchemaMismatch.Code {
+		t.Fatalf("await = %v, want SCHEMA_MISMATCH: the task reserved small and the body asks for big", err)
+	}
+	s.mu.Lock()
+	asked := len(s.asked)
+	s.mu.Unlock()
+	if asked != 0 {
+		t.Errorf("llama-swap was asked %d times; a contradicted placement must not reach the GPU", asked)
+	}
 }

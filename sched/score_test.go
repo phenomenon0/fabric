@@ -85,6 +85,20 @@ func TestEveryScoringTermCarriesTheWeightSection8GivesIt(t *testing.T) {
 			nil, nil, 0, 15, "the term is the fraction held, not a boolean"},
 		{"no inputs at all", &store.Task{}, holding("A", objA), nil, nil, 0, 0,
 			"a task with nothing to fetch has no locality to prefer, so every node ties"},
+		{"a cold model that reloads in 10 s", &store.Task{},
+			cand("A", cpu, map[string]string{"swap_cost_s": "10"}, 4, 0), nil, nil, 0, -2.5,
+			"§8.2 has the adapter price the swap so two cold candidates can be ordered"},
+		{"a cold model that reloads in a minute", &store.Task{},
+			cand("A", cpu, map[string]string{"swap_cost_s": "60"}, 4, 0), nil, nil, 0, -15,
+			"the term is capped where residency starts to matter more than which swap"},
+		{"a cold model whose reload is off the scale", &store.Task{},
+			cand("A", cpu, map[string]string{"swap_cost_s": "600"}, 4, 0), nil, nil, 0, -15,
+			"the cap holds: an unloaded model is never worse than 15 points, so a resident " +
+				"one always wins on the 50 and never on arithmetic that ran away"},
+		{"a resident model is not charged its own eviction cost", &store.Task{},
+			cand("A", cpu, map[string]string{"loaded": "true", "swap_cost_s": "60"}, 4, 0),
+			nil, nil, 0, 50,
+			"swap_cost_s is what loading it WOULD cost; it is already in VRAM"},
 		{"a worker that publishes no CAS summary", &store.Task{Inputs: []string{objA}},
 			cand("A", cpu, nil, 4, 0), nil, nil, 0, 0,
 			"an object-less or older worker scores zero, not one: it must not outrank a node " +
@@ -107,5 +121,14 @@ func TestEveryScoringTermCarriesTheWeightSection8GivesIt(t *testing.T) {
 	if hot <= cool {
 		t.Errorf("warm=%v cold=%v: a resident model must outrank a cold one that is merely "+
 			"cheaper and emptier, or every task pays the swap", hot, cool)
+	}
+
+	// And between two cold ones the swap is the tiebreak, which is the only
+	// reason the adapter reads matrix.evict_costs at all: nothing is resident,
+	// so the fabric is choosing which reload to pay for.
+	cheap := cand("A", gpu, map[string]string{"swap_cost_s": "10"}, 4, 0)
+	dear := cand("B", gpu, map[string]string{"swap_cost_s": "60"}, 4, 0)
+	if score(&store.Task{}, cheap, nil, nil, 0) <= score(&store.Task{}, dear, nil, nil, 0) {
+		t.Error("a 10 s reload must outrank a 60 s one when neither model is loaded")
 	}
 }

@@ -70,11 +70,16 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 	// (#106361) that double-booked nodes. Tasks already eligible are charged
 	// against the quota from requires_json, because they have no reserved_json
 	// until they are leased but they are a dispatch that is already committed.
-	used, err := c.st.ReservedByQueue(q.ID)
+	//
+	// Fleet-wide, not per queue: a quota key is a physical resource and every
+	// queue draws from the same card (§21, phase 4 round 1). A per-queue sum
+	// let `interactive` hold 20 GiB of VRAM that `batch`'s 24 GiB quota could
+	// not see.
+	used, err := c.st.Reserved()
 	if err != nil {
 		return err
 	}
-	waiting, err := c.st.EligibleRequires(q.ID)
+	waiting, err := c.st.EligibleRequires()
 	if err != nil {
 		return err
 	}
@@ -112,6 +117,15 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 				}); err != nil {
 					return err
 				}
+				// The head of the queue keeps its place: its requires are
+				// charged against `used` even though nothing was admitted, so
+				// the small tasks behind it can only take what is genuinely
+				// left over. Without it a trickle of 3 GiB tasks is admitted
+				// past a 20 GiB one forever, which is §17 row 4's own case
+				// (ltx-video waiting behind smaller work) starving on the
+				// admission path §7 calls "the oldest highest-priority
+				// pending".
+				res.Add(used, t.Requires)
 				continue
 			}
 		}

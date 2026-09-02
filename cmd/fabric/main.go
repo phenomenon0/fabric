@@ -1,11 +1,16 @@
 // Command fabric is the operator's window onto a running cell.
 //
-// ponytail: `workers` only. `submit` and `watch` need a task lane on the bus —
-// §9.2 names fabric.<cell>.task.submit and nothing subscribes it yet, because
-// phase 1 built Submit as a call into the coordinator's own store. Adding a
-// remote submit path here would be inventing that lane a phase early and
-// guessing at its admission and idempotency behaviour; `fabric workers` needs
-// only what already exists, which is why it is the one subcommand that ships.
+// It speaks two ways, because the fabric has two surfaces and they are not the
+// same one. `workers` reads the live advert keyspace over NATS (§9.2): that is
+// a fact about who is up right now and it lives on the bus. `blocked`,
+// `approve`, `reject` and `quota` are writes to the coordinator's ledger, which
+// is a file — §14's approval and §7's quota are both columns, and there is no
+// bus lane for either, so they take -db.
+//
+// ponytail: no `submit` or `watch`. §9.2 names fabric.<cell>.task.submit and
+// nothing subscribes it yet, because Submit is a call into the coordinator's
+// own store. Adding a remote submit path here would be inventing that lane a
+// phase early and guessing at its admission and idempotency behaviour.
 package main
 
 import (
@@ -14,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +29,7 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/store"
 )
 
 func main() {
@@ -32,26 +39,128 @@ func main() {
 	}
 }
 
+const usage = `usage: fabric [flags] <command>
+
+  workers                          live adverts, over NATS
+  blocked                          tasks waiting for a human (§14)
+  approve <task-id>                release one of them
+  reject  <task-id> <reason>       refuse it; the caller is told why
+  quota   [queue [key=n ...]]      show or set a queue's resource ceiling (§7)
+`
+
 func run() error {
 	fs := flag.NewFlagSet("fabric", flag.ExitOnError)
 	url := fs.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
 	cellN := fs.String("cell", "home", "cell name (§9.2 subject prefix)")
 	creds := fs.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
+	// The default is fabricd's own, so the two binaries agree about the file
+	// when both are run from the coordinator's working directory.
+	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: fabric [flags] workers")
+		fmt.Fprint(os.Stderr, usage)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 || fs.Arg(0) != "workers" {
+	args := fs.Args()
+	if len(args) == 0 {
 		fs.Usage()
-		return fmt.Errorf("expected one subcommand: workers")
+		return fmt.Errorf("expected a command")
 	}
 
+	switch args[0] {
+	case "workers":
+		return workers(*cellN, *url, *creds)
+	case "blocked", "approve", "reject", "quota":
+		st, err := store.Open(*db)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		switch args[0] {
+		case "blocked":
+			return blocked(st)
+		case "approve":
+			if len(args) != 2 {
+				return fmt.Errorf("usage: fabric approve <task-id>")
+			}
+			return st.Resume(time.Now(), args[1])
+		case "reject":
+			if len(args) < 3 {
+				// The reason is not optional: it is what Await hands the caller
+				// instead of a result (§14), and "rejected: " with nothing
+				// after it tells whoever is waiting nothing at all.
+				return fmt.Errorf("usage: fabric reject <task-id> <reason>")
+			}
+			return st.Reject(time.Now(), args[1], strings.Join(args[2:], " "))
+		default:
+			return quota(st, args[1:])
+		}
+	}
+	fs.Usage()
+	return fmt.Errorf("unknown command %q", args[0])
+}
+
+func blocked(st *store.Store) error {
+	ts, err := st.Blocked(200)
+	if err != nil {
+		return err
+	}
+	if len(ts) == 0 {
+		fmt.Println("nothing is waiting for a human")
+		return nil
+	}
+	for _, t := range ts {
+		fmt.Printf("%s\t%s\t%s\t%s\n", t.ID, t.Capability, t.BlockReason, t.CreatedAt.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// quota prints or sets §7's ceiling. Setting it is a read-modify-write of the
+// whole row because SetQueue writes every column: a quota set through a partial
+// struct would silently clear the weight and max_running the operator never
+// mentioned.
+func quota(st *store.Store, args []string) error {
+	qs, err := st.Queues()
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 {
+		for _, q := range qs {
+			fmt.Printf("%s\tweight=%g\tquota=%v\n", q.ID, q.Weight, q.Quota)
+		}
+		return nil
+	}
+	for _, q := range qs {
+		if q.ID != args[0] {
+			continue
+		}
+		if len(args) == 1 {
+			fmt.Printf("%s\tweight=%g\tquota=%v\n", q.ID, q.Weight, q.Quota)
+			return nil
+		}
+		q.Quota = map[string]int64{}
+		for _, kv := range args[1:] {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				return fmt.Errorf("quota takes key=n, got %q", kv)
+			}
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return fmt.Errorf("quota %s: %w", k, err)
+			}
+			q.Quota[k] = n
+		}
+		return st.SetQueue(q)
+	}
+	return fmt.Errorf("no queue %q", args[0])
+}
+
+func workers(cell, url, creds string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	b, err := natsbus.Open(ctx, natsbus.Config{Cell: *cellN, URL: *url, Creds: *creds})
+	b, err := natsbus.Open(ctx, natsbus.Config{Cell: cell, URL: url, Creds: creds})
 	if err != nil {
 		return err
 	}
@@ -68,7 +177,7 @@ func run() error {
 		mu  sync.Mutex
 		ads []*fabricv0.Advert
 	)
-	sub, err := b.Watch(bus.KeyWorkers(*cellN), func(_ string, val []byte, gone bool) {
+	sub, err := b.Watch(bus.KeyWorkers(cell), func(_ string, val []byte, gone bool) {
 		if gone {
 			return
 		}

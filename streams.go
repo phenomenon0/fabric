@@ -816,5 +816,5 @@ func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx con
 	}); err != nil {
 		return err
 	}
-	return f.advertise(cap)
+	return f.advertise()
 }

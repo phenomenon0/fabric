@@ -70,8 +70,7 @@ type Fabric struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu   sync.Mutex
-	caps map[string]Capability
+	mu sync.Mutex
 }
 
 // Open builds the fabric. The coordinator is started before the worker so the
@@ -100,7 +99,7 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		cfg.Objects = DefaultObjectDir(cfg.Store)
 	}
 
-	f := &Fabric{cfg: cfg, bus: cfg.Bus, caps: map[string]Capability{}}
+	f := &Fabric{cfg: cfg, bus: cfg.Bus}
 	f.ctx, f.cancel = context.WithCancel(ctx)
 
 	// The CAS is opened before anything can be submitted or placed: §11's
@@ -354,8 +353,18 @@ func ProvideAll[I, O proto.Message](f *Fabric, caps []Capability, h func(ctx con
 	}); err != nil {
 		return err
 	}
-	return f.advertise(caps[0])
+	return f.advertise()
 }
+
+// Placed is the capability instance §8 chose for the task this handler is
+// running, as its attrs — the entry whose Requires were reserved and leased.
+// An adapter that advertises one entry per model (adapters/llamaswap) reads the
+// model out of it rather than out of the request, because the request's is what
+// the caller asked for and this is what the fabric booked.
+//
+// Nil on the Command lane: Do takes no reservation, so there is nothing for the
+// handler's own choice to contradict.
+func Placed(ctx context.Context) map[string]string { return worker.Placed(ctx) }
 
 // ReportCost is §8.5's actual, from inside a handler: the micro-USD this call
 // really cost, which the worker puts on Complete.cost_micro and the coordinator
@@ -389,13 +398,10 @@ func capProto(cap Capability, zi, zo proto.Message) *fabricv0.Capability {
 	}
 }
 
-// advertise records the capability locally and heartbeats immediately: a
-// Submit on the next line has to be able to find it, and waiting for the
-// heartbeat tick would make that a race that only shows up on a fast machine.
-func (f *Fabric) advertise(cap Capability) error {
-	f.mu.Lock()
-	f.caps[cap.Name] = cap
-	f.mu.Unlock()
+// advertise heartbeats immediately: a Submit on the next line has to be able to
+// find the capability, and waiting for the heartbeat tick would make that a
+// race that only shows up on a fast machine.
+func (f *Fabric) advertise() error {
 	return f.w.Heartbeat(f.ctx, f.cfg.Now())
 }
 
@@ -596,6 +602,13 @@ func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Cap
 			found = c
 			continue
 		}
+		// §14's gate is read off whatever this returns, and `found` is the
+		// first provider in worker_id order — so two nodes providing one
+		// capability, one of them on an older build that has not classified
+		// itself, decided whether a destructive verb needs a human by which id
+		// sorted first. The strictest classification any provider claims wins:
+		// a disagreement about danger is not a tie to break arbitrarily.
+		found = stricter(found, c)
 		// Two providers that disagree about the request shape cannot both be
 		// described by one task row: the row carries exactly one request_fp,
 		// and placement refuses every candidate that does not match it. Say so
@@ -725,9 +738,17 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 			}
 			return zero, &Error{Code: ErrWorkerLost.Code, Message: "task " + t.State + " with no error recorded"}
 		case t.State == StateBlocked:
+			// The hint is the reason's, not one reason's: §14's approval block
+			// is now the common one, and telling an operator waiting on a
+			// human that their task was interrupted mid-run sends them to the
+			// wrong section of the spec.
+			hint := "a non-idempotent capability whose lease expired is never re-run (§5.3)"
+			if t.BlockReason == BlockApprovalRequired {
+				hint = "waiting for a human (§14); release it with fabric.Resume or `fabric approve`"
+			}
 			return zero, &Error{
 				Code: ErrBlocked.Code, Message: "task blocked: " + t.BlockReason,
-				Hint: "a non-idempotent capability whose lease expired is never re-run (§5.3)",
+				Hint: hint,
 			}
 		}
 		select {
@@ -830,44 +851,12 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 // text and what an operator's tooling branches on.
 const BlockApprovalRequired = "APPROVAL_REQUIRED"
 
-// riskRank orders §14's first axis. The two-axis model is control-deck's, and
-// the order is the one its gate uses: read_only is the only rung that is never
-// gated, dangerous is always.
-var riskRank = map[Risk]int{
-	RiskReadOnly: 0, RiskLowWrite: 1, RiskMediumWrite: 2,
-	RiskHighWrite: 3, RiskSensitive: 4, RiskDangerous: 5,
-}
-
-// needsApproval is §14's gate: Risk at or above high_write, or a side effect
-// that cannot be undone or that touches security, needs a human before the task
-// is admitted.
-//
-// Fail-closed on a value this vocabulary does not know (§14, the deck's
-// gate.ts): a newer peer advertising a risk level this build has never heard of
-// is treated as the worst case, because the alternative is that a rung added
-// precisely to be dangerous is the one that slips through.
-//
-// ponytail: a capability that declares *nothing* passes. The absence of a
-// declaration is not an unknown value — no adapter in this repo classifies
-// itself yet, and treating the empty string as dangerous would put every task
-// in the fabric behind a human. Flip it the day the adapter table (§15) is
-// complete enough that a missing classification is a bug rather than the norm.
+// needsApproval is §14's gate. The rule itself lives in `worker` because the
+// Command lane has to run it too and that package cannot import this one; this
+// is the Submit end of the same gate.
 func needsApproval(risk Risk, se SideEffect) bool {
-	switch se {
-	case SideEffectDestructive, SideEffectSecuritySensitive:
-		return true
-	}
-	if risk == "" {
-		return false
-	}
-	rank, known := riskRank[risk]
-	return !known || rank >= riskRank[RiskHighWrite]
+	return worker.NeedsApproval(string(risk), string(se))
 }
-
-// Approve is §14's answer: the human said yes. It is Resume under the name §14
-// uses, because "approve" and "resume" are the same edge out of `blocked` and a
-// second implementation would be a second place for the dedupe key to drift.
-func Approve(ctx context.Context, f *Fabric, id TaskID) error { return Resume(ctx, f, id) }
 
 // Resume is §5.1's blocked --approve/resume--> eligible edge: the human answer
 // to a task the reaper parked because its capability is not idempotent and its
@@ -1005,4 +994,16 @@ func (f *Fabric) translate(err error) error {
 		return &Error{Code: ErrLeaseLost.Code, Message: err.Error()}
 	}
 	return err
+}
+
+// stricter is §14's resolution when several providers of one capability
+// disagree about how dangerous it is: take the worse claim on each axis. The
+// gate exists to stop a side effect nobody wanted, and a provider saying "this
+// is destructive" is evidence the others' silence is not.
+func stricter(a, b *fabricv0.Capability) *fabricv0.Capability {
+	if !needsApproval(Risk(a.GetRisk()), SideEffect(a.GetSideEffect())) &&
+		needsApproval(Risk(b.GetRisk()), SideEffect(b.GetSideEffect())) {
+		return b
+	}
+	return a
 }

@@ -24,13 +24,20 @@ const (
 )
 
 type Assign struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
-	LeaseUntil    *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=lease_until,json=leaseUntil" json:"lease_until,omitempty"`
-	Task          *Envelope              `protobuf:"bytes,4,opt,name=task" json:"task,omitempty"`
-	Reserve       *Resources             `protobuf:"bytes,5,opt,name=reserve" json:"reserve,omitempty"`
-	CoordEpoch    uint64                 `protobuf:"varint,6,opt,name=coord_epoch,json=coordEpoch" json:"coord_epoch,omitempty"` // Invariant XV: coordinator authority is epoch-fenced
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	TaskId     string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch      uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	LeaseUntil *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=lease_until,json=leaseUntil" json:"lease_until,omitempty"`
+	Task       *Envelope              `protobuf:"bytes,4,opt,name=task" json:"task,omitempty"`
+	Reserve    *Resources             `protobuf:"bytes,5,opt,name=reserve" json:"reserve,omitempty"`
+	CoordEpoch uint64                 `protobuf:"varint,6,opt,name=coord_epoch,json=coordEpoch" json:"coord_epoch,omitempty"` // Invariant XV: coordinator authority is epoch-fenced
+	// The attrs of the capability INSTANCE placement chose (§8's CapOf). A worker
+	// may advertise one name many times — adapters/llamaswap publishes one
+	// llm.generate per model — and `reserve` above is that instance's
+	// requires_json. Without the attrs travelling with it the handler had no way
+	// to know which instance was priced, so it re-decided from the request body
+	// and could run 30 GiB of weights against a 4 GiB reservation (Invariant XI).
+	CapAttrs      map[string]string `protobuf:"bytes,7,rep,name=cap_attrs,json=capAttrs" json:"cap_attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -105,6 +112,13 @@ func (x *Assign) GetCoordEpoch() uint64 {
 		return x.CoordEpoch
 	}
 	return 0
+}
+
+func (x *Assign) GetCapAttrs() map[string]string {
+	if x != nil {
+		return x.CapAttrs
+	}
+	return nil
 }
 
 type AssignAck struct {
@@ -709,7 +723,7 @@ var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
 	"\n" +
-	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xee\x01\n" +
+	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe9\x02\n" +
 	"\x06Assign\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12;\n" +
@@ -718,7 +732,11 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x04task\x18\x04 \x01(\v2\x13.fabric.v0.EnvelopeR\x04task\x12.\n" +
 	"\areserve\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\areserve\x12\x1f\n" +
 	"\vcoord_epoch\x18\x06 \x01(\x04R\n" +
-	"coordEpoch\"\xc0\x01\n" +
+	"coordEpoch\x12<\n" +
+	"\tcap_attrs\x18\a \x03(\v2\x1f.fabric.v0.Assign.CapAttrsEntryR\bcapAttrs\x1a;\n" +
+	"\rCapAttrsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc0\x01\n" +
 	"\tAssignAck\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1a\n" +
@@ -774,7 +792,7 @@ func file_fabric_v0_task_proto_rawDescGZIP() []byte {
 	return file_fabric_v0_task_proto_rawDescData
 }
 
-var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_fabric_v0_task_proto_goTypes = []any{
 	(*Assign)(nil),                // 0: fabric.v0.Assign
 	(*AssignAck)(nil),             // 1: fabric.v0.AssignAck
@@ -785,24 +803,26 @@ var file_fabric_v0_task_proto_goTypes = []any{
 	(*RenewAck)(nil),              // 6: fabric.v0.RenewAck
 	(*Complete)(nil),              // 7: fabric.v0.Complete
 	(*Progress)(nil),              // 8: fabric.v0.Progress
-	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
-	(*Envelope)(nil),              // 10: fabric.v0.Envelope
-	(*Resources)(nil),             // 11: fabric.v0.Resources
-	(*Error)(nil),                 // 12: fabric.v0.Error
+	nil,                           // 9: fabric.v0.Assign.CapAttrsEntry
+	(*timestamppb.Timestamp)(nil), // 10: google.protobuf.Timestamp
+	(*Envelope)(nil),              // 11: fabric.v0.Envelope
+	(*Resources)(nil),             // 12: fabric.v0.Resources
+	(*Error)(nil),                 // 13: fabric.v0.Error
 }
 var file_fabric_v0_task_proto_depIdxs = []int32{
-	9,  // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
-	10, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
-	11, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
-	11, // 3: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
-	12, // 4: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
-	4,  // 5: fabric.v0.Renew.leases:type_name -> fabric.v0.LeaseRef
-	12, // 6: fabric.v0.Complete.error:type_name -> fabric.v0.Error
-	7,  // [7:7] is the sub-list for method output_type
-	7,  // [7:7] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	10, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
+	11, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
+	12, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
+	9,  // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
+	12, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
+	13, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
+	4,  // 6: fabric.v0.Renew.leases:type_name -> fabric.v0.LeaseRef
+	13, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
+	8,  // [8:8] is the sub-list for method output_type
+	8,  // [8:8] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_fabric_v0_task_proto_init() }
@@ -823,7 +843,7 @@ func file_fabric_v0_task_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_v0_task_proto_rawDesc), len(file_fabric_v0_task_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

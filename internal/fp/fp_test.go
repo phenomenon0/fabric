@@ -48,7 +48,10 @@ var frozen = []struct {
 	// about Advert must not silently agree about Assign.
 	// Rotated once more by the Envelope fields above: task.proto imports
 	// envelope.proto too.
-	{&fabricv0.Assign{}, "d5a2a290e4aff65107a31a4a7590a28d5c4c3ead52327548115dca7c68b5a11a"},
+	// Rotated by phase 4 round 1: Assign gained `cap_attrs`, the attrs of the
+	// capability instance placement chose (§8.2 — the model that was priced is
+	// now the model that runs).
+	{&fabricv0.Assign{}, "e4a64ac0b6f1016528355623f08ea2c088e3323ad2ee1c4dfb1c684c0b1bdfc7"},
 	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 

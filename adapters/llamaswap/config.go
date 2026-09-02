@@ -69,7 +69,13 @@ func parseConfig(r io.Reader) ([]Model, error) {
 	blocks := map[string]string{} // model name -> its whole block, verbatim
 	var order []string
 
+	// child is the indent of a section's own keys, learned from the first
+	// indented line under each top-level header rather than assumed to be two
+	// spaces: YAML says nothing about the width, and a config indented with four
+	// parsed as zero models — the adapter then refused to register at all,
+	// against a file llama-swap itself reads happily.
 	var section, sub, model string
+	var child int
 	for _, line := range strings.Split(string(b), "\n") {
 		line = strings.TrimRight(line, "\r")
 		trimmed := strings.TrimSpace(line)
@@ -77,15 +83,19 @@ func parseConfig(r io.Reader) ([]Model, error) {
 			continue
 		}
 		indent := len(line) - len(strings.TrimLeft(line, " "))
-		switch {
-		case indent == 0:
-			section, sub, model = strings.TrimSuffix(trimmed, ":"), "", ""
+		if indent == 0 {
+			section, sub, model, child = strings.TrimSuffix(trimmed, ":"), "", "", 0
 			continue
-		case section == "macros" && indent == 2:
+		}
+		if child == 0 {
+			child = indent
+		}
+		switch {
+		case section == "macros" && indent == child:
 			if k, v, ok := kv(trimmed); ok {
 				macros[k] = v
 			}
-		case section == "models" && indent == 2:
+		case section == "models" && indent == child:
 			model = strings.Trim(strings.TrimSuffix(trimmed, ":"), `"' `)
 			if _, seen := blocks[model]; !seen && model != "" {
 				order = append(order, model)
@@ -93,7 +103,7 @@ func parseConfig(r io.Reader) ([]Model, error) {
 			}
 		case section == "models" && model != "":
 			blocks[model] += line + "\n"
-		case section == "matrix" && indent == 2:
+		case section == "matrix" && indent == child:
 			sub = strings.TrimSuffix(trimmed, ":")
 		case section == "matrix" && sub == "vars":
 			if k, v, ok := kv(trimmed); ok {
@@ -142,6 +152,11 @@ func parseConfig(r io.Reader) ([]Model, error) {
 
 // kv splits "key: value", dropping a trailing comment and surrounding quotes.
 // A folded scalar ("cmd: >") has no value and is not one.
+//
+// ponytail: which means a macro *written* as a folded block is not read, and any
+// ${name} referring to it survives unexpanded into the model's path — the model
+// is then unsizeable and skipped with a warning rather than advertised wrong.
+// Read the continuation lines the day a real config defines a macro that way.
 func kv(line string) (string, string, bool) {
 	k, v, ok := strings.Cut(line, ":")
 	if !ok {

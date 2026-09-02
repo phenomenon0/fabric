@@ -21,6 +21,10 @@ import (
 // works — a task that is "blocked" in the table but whose side effect already
 // happened is not gated at all.
 func openRisky(t *testing.T) (*fabric.Fabric, *atomic.Int64) {
+	return openClassified(t, fabric.RiskHighWrite, fabric.SideEffectDestructive)
+}
+
+func openClassified(t *testing.T, risk fabric.Risk, se fabric.SideEffect) (*fabric.Fabric, *atomic.Int64) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	f, err := fabric.Open(ctx, fabric.Config{
@@ -38,7 +42,7 @@ func openRisky(t *testing.T) (*fabric.Fabric, *atomic.Int64) {
 	var ran atomic.Int64
 	err = fabric.Provide(f, fabric.Capability{
 		Name: "system.reboot", Idempotent: true,
-		Risk: fabric.RiskHighWrite, SideEffect: fabric.SideEffectDestructive,
+		Risk: risk, SideEffect: se,
 	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
 		ran.Add(1)
 		return &fabricv0.Envelope{Id: in.GetId()}, nil
@@ -96,7 +100,7 @@ func TestADestructiveCapabilityWaitsForAHumanBeforeItRuns(t *testing.T) {
 		t.Fatalf("journal = %v, want it to end in BLOCKED", types)
 	}
 
-	if err := fabric.Approve(ctx, f, id); err != nil {
+	if err := fabric.Resume(ctx, f, id); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
 	out, err := fabric.Await[*fabricv0.Envelope](ctx, f, id)
@@ -112,8 +116,8 @@ func TestADestructiveCapabilityWaitsForAHumanBeforeItRuns(t *testing.T) {
 	// The answer is a one-shot. A console that retries its approve must not
 	// find a second task to run.
 	var ferr *fabric.Error
-	if err := fabric.Approve(ctx, f, id); !errors.As(err, &ferr) || ferr.Code != "NOT_FOUND" {
-		t.Errorf("second approve = %v, want NOT_FOUND", err)
+	if err := fabric.Resume(ctx, f, id); !errors.As(err, &ferr) || ferr.Code != "NOT_FOUND" {
+		t.Errorf("second resume = %v, want NOT_FOUND", err)
 	}
 
 	// The other answer.
@@ -153,5 +157,70 @@ func TestAnUnclassifiedCapabilityIsNotGated(t *testing.T) {
 	}
 	if _, err := fabric.Await[*fabricv0.Envelope](ctx, f, id); err != nil {
 		t.Fatalf("await: %v; an unclassified capability that needs approval never runs", err)
+	}
+}
+
+// §14's gate fails closed on a value it does not recognise, on both axes. Risk
+// and side_effect are free-form strings on the wire (worker.proto), so a peer
+// on a newer build — or a typo in an adapter — is how an unknown value actually
+// arrives, and the rung most likely to be added later is a dangerous one. If
+// either axis fell through to "not gated", the capability whose classification
+// this build cannot read would be the one that runs unsupervised.
+func TestACapabilityClassifiedInWordsThisBuildDoesNotKnowIsGated(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		risk fabric.Risk
+		se   fabric.SideEffect
+	}{
+		{"unknown risk", fabric.Risk("catastrophic"), fabric.SideEffectNone},
+		{"unknown side effect", fabric.RiskLowWrite, fabric.SideEffect("irreversible")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			f, ran := openClassified(t, tc.risk, tc.se)
+
+			id, err := fabric.Submit(ctx, f, "system.reboot", &fabricv0.Envelope{Id: "ipad-b"})
+			if err != nil {
+				t.Fatalf("submit: %v", err)
+			}
+			st, err := fabric.Status(f, id)
+			if err != nil {
+				t.Fatalf("status: %v", err)
+			}
+			if st.State != "blocked" || st.BlockReason != fabric.BlockApprovalRequired {
+				t.Fatalf("state = %q / %q, want blocked / %s: a classification this build "+
+					"cannot read is the case §14's fail-closed rule exists for",
+					st.State, st.BlockReason, fabric.BlockApprovalRequired)
+			}
+			if n := ran.Load(); n != 0 {
+				t.Fatalf("handler ran %d times for a capability nobody approved", n)
+			}
+		})
+	}
+}
+
+// §15.2 puts system.reboot and every other destructive verb on `Do`, never on
+// Submit — so a gate that only runs at Submit protects nothing in the mapping
+// it was written for. Do has no task row, so there is no `blocked` state to
+// wait in and nobody to ask: the honest answer is a refusal at the worker,
+// where the classification already is.
+func TestADestructiveCapabilityCannotBeRunAsACommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f, ran := openRisky(t)
+
+	_, err := fabric.Do[*fabricv0.Envelope](ctx, f, "system.reboot", &fabricv0.Envelope{Id: "ipad-b"})
+	var ferr *fabric.Error
+	if !errors.As(err, &ferr) || ferr.Code != "BLOCKED" {
+		t.Fatalf("Do on a destructive capability = %v, want a BLOCKED fabric.Error", err)
+	}
+	if n := ran.Load(); n != 0 {
+		t.Fatalf("handler ran %d times: an unapproved reboot happened, which is the whole "+
+			"thing §14 exists to stop", n)
+	}
+	if !strings.Contains(ferr.Hint, "ubmit") {
+		t.Errorf("hint = %q; a caller refused here has to be told where the approval lane is",
+			ferr.Hint)
 	}
 }
