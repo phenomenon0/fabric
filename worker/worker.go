@@ -444,6 +444,15 @@ func (w *Worker) onAssign(m bus.Msg) {
 		// serves: the two disagree about what is here, which is what
 		// SCHEMA_MISMATCH names. Retryable, because another node may have it.
 		refuse(ack, "SCHEMA_MISMATCH", true, "no such capability: "+a.GetTask().GetCapability())
+	case w.cfg.MaxConcurrency > 0 && uint32(w.ledger.Held()) >= w.cfg.MaxConcurrency:
+		// §6 advertises max_concurrency and §8 scores against it, but nothing
+		// enforced it: a capability whose Requires is empty reserves nothing,
+		// so the ledger accepted an unbounded number of them and the advertised
+		// limit was a number the coordinator was told and the worker ignored.
+		// Refused here for the same reason the ledger refuses (Invariant II):
+		// the worker is what knows what it is running.
+		refuse(ack, "ADMISSION_REJECTED", true, "worker is at max_concurrency "+
+			strconv.FormatUint(uint64(w.cfg.MaxConcurrency), 10))
 	default:
 		w.observeCoord(a.GetCoordEpoch())
 		if err := w.ledger.Reserve(a.GetTaskId(), a.GetReserve().GetUnits()); err != nil {

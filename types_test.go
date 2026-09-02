@@ -142,6 +142,7 @@ func TestStateAndEventVocabulariesMatchTheSpec(t *testing.T) {
 		{"Event", "EventResumed", "RESUMED", EventResumed},
 		{"Event", "EventCancelled", "CANCELLED", EventCancelled},
 		{"Event", "EventLeaseExpired", "LEASE_EXPIRED", EventLeaseExpired},
+		{"Event", "EventHeld", "HELD", EventHeld},
 	} {
 		if v.actual != v.spec {
 			t.Errorf("%s = %q, but §5.1/§5.2 spells it %q — store/, sched/ and worker/ "+

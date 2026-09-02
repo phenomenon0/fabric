@@ -110,9 +110,15 @@ func dsn(path string, readOnly bool) string {
 	return "file:" + path + "?" + q.Encode()
 }
 
+// Close releases both pools, read pool first. Order matters: SQLite deletes
+// the -wal and -shm sidecars when the *last* connection to the database closes,
+// and a read-only connection cannot do that cleanup. Closing the writer first
+// left the read pool as the last holder, so every Close leaked two files next
+// to the database — which is a t.TempDir cleanup racing a live handle, not a
+// test bug.
 func (s *Store) Close() error {
-	err := s.w.Close()
-	if err2 := s.r.Close(); err == nil {
+	err := s.r.Close()
+	if err2 := s.w.Close(); err == nil {
 		err = err2
 	}
 	return err

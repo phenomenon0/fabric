@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
@@ -112,6 +115,25 @@ func (f *fx) get(id string) *store.Task {
 		f.t.Fatalf("get %s: %v", id, err)
 	}
 	return t
+}
+
+// waitState blocks until a task reaches a state. It exists because a worker's
+// START travels over the bus and is applied on the coordinator's goroutine, so
+// "the handler is running" (waitRan) and "the store says running" are not the
+// same instant — and a test that measures writes has to know the earlier ones
+// have landed.
+func (f *fx) waitState(id, want string) {
+	f.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := f.get(id); got.State == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("task %s never reached %q", id, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func (f *fx) countEvents(id, typ string) int {
@@ -344,8 +366,9 @@ func TestCrashedWorkerReleasesItsTaskWithinThirtyFiveSeconds(t *testing.T) {
 	if got.State != "pending" {
 		t.Fatalf("state = %q, want pending", got.State)
 	}
-	if want := reapedAt.Add(time.Second); !got.NotBefore.Equal(want) {
-		t.Errorf("not_before = %v, want %v (attempt¹ = 1 s)", got.NotBefore, want)
+	lo, hi := reapedAt.Add(900*time.Millisecond), reapedAt.Add(1100*time.Millisecond)
+	if got.NotBefore.Before(lo) || got.NotBefore.After(hi) {
+		t.Errorf("not_before = %v, want within [%v,%v] (attempt¹ = 1 s ± 10 %%, §5.1)", got.NotBefore, lo, hi)
 	}
 	if got.LeaseOwner != "" || !got.LeaseUntil.IsZero() {
 		t.Errorf("the reaper left owner=%q until=%v; the lease must be released", got.LeaseOwner, got.LeaseUntil)
@@ -445,13 +468,11 @@ func TestBatchedRenewLosesOnlyTheReassignedLease(t *testing.T) {
 		t.Fatalf("first re-leased to %q at epoch %d, want B at epoch 2", got.LeaseOwner, got.LeaseEpoch)
 	}
 
-	// One Renew for both leases.
-	before := f.st.Txns()
+	// One Renew for both leases. (That it is *one transaction* is
+	// TestOneRenewCoversEveryLeaseInOneTransaction; measuring it here would
+	// race B's START and A's own Complete for the lease it is about to lose,
+	// both of which this test exists to provoke.)
 	a.w.RenewAll(f.ctx, f.clk.Now())
-	if n := f.st.Txns() - before; n != 1 {
-		t.Errorf("a Renew covering two leases took %d write transactions, want 1; "+
-			"per-task renew is one fsync per running task per tick (§5.3)", n)
-	}
 
 	// The lost one is cancelled locally; the kept one is not, and its lease is
 	// extended — both decided in the one transaction.
@@ -526,3 +547,196 @@ func (f *fx) submitCost(label string, est int64) string {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+// §17 row 1 again, with the row live under the winner when the loser reports.
+//
+// TestStalledWorkerLosesTheRaceAndItsCommit lets B finish first, which means
+// the row is already `succeeded` when A's Complete lands — and COMMIT's
+// `state IN ('leased','running')` predicate refuses that on its own, with or
+// without the fence. Deleting `lease_epoch=? AND lease_owner=?` from the
+// statement leaves that test green, so as a gate for Invariant I it was
+// jewelry. Here B is still running when A reports, so the fence is the only
+// thing between A's result and B's task.
+func TestALateCommitCannotLandOnALiveAttempt(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, map[string]string{"loaded": "true"}, true, true)
+	b := f.addWorker("B", oneCPU, nil, true, true) // blocking too: B does not finish
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+
+	f.clk.Advance(31 * time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle() // reap: back to pending, epoch left at 1
+	f.clk.Advance(2 * time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle() // admit and re-lease to B at epoch 2
+	b.waitRan("job")
+
+	// A wakes and commits its result. It is still inside its own handler's
+	// idea of the task; nothing has told it the lease is gone.
+	a.releaseAll()
+	d := a.waitDone()
+	if worker.Code(d.err) != "LEASE_LOST" {
+		t.Fatalf("A's Complete against B's live lease = %v (code %q), want LEASE_LOST",
+			d.err, worker.Code(d.err))
+	}
+
+	got := f.get(id)
+	if got.LeaseOwner != "B" || got.LeaseEpoch != 2 {
+		t.Errorf("owner/epoch = %s/%d, want B/2: A's commit moved the lease", got.LeaseOwner, got.LeaseEpoch)
+	}
+	if got.State == "succeeded" || !got.FinalizedAt.IsZero() {
+		t.Errorf("state = %q finalized_at = %v; A finished a task it no longer owns and B is "+
+			"still running it", got.State, got.FinalizedAt)
+	}
+	if got.Result != nil {
+		t.Errorf("result = %q; the caller would be handed an answer computed from an "+
+			"abandoned attempt", got.Result)
+	}
+	if n := f.countEvents(id, "COMPLETED"); n != 0 {
+		t.Errorf("COMPLETED events = %d before anyone finished, want 0", n)
+	}
+}
+
+// §5.3 fences PROGRESS under the same predicate as RENEW, and nothing tested
+// it: an unfenced progress report is a stalled worker writing into the journal
+// of an attempt that is now somebody else's, which is exactly the stream a
+// caller is watching to decide whether the work is alive.
+func TestProgressIsFencedLikeEveryOtherWorkerWrite(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, nil, true, true)
+
+	id := f.submit("job", true, 3)
+	f.cycle()
+	a.waitRan("job")
+	if code := f.progress(id, "A", 1, "half way"); code != "" {
+		t.Fatalf("the lease holder's progress was refused with %q", code)
+	}
+	if n := f.countEvents(id, "PROGRESS"); n != 1 {
+		t.Fatalf("PROGRESS events = %d, want 1", n)
+	}
+
+	// Same worker, an epoch it no longer holds.
+	if code := f.progress(id, "A", 2, "still here"); code != "LEASE_LOST" {
+		t.Errorf("progress at a stale epoch = %q, want LEASE_LOST", code)
+	}
+	// Right epoch, wrong owner: the epoch alone is 1 for every task's first
+	// attempt, which is why §10 put worker_id on Progress.
+	if code := f.progress(id, "B", 1, "not mine"); code != "LEASE_LOST" {
+		t.Errorf("progress from a non-owner = %q, want LEASE_LOST", code)
+	}
+	if n := f.countEvents(id, "PROGRESS"); n != 1 {
+		t.Errorf("PROGRESS events = %d, want still 1: a refused report must not journal", n)
+	}
+}
+
+// progress sends one PROGRESS the way a worker does and returns the §4.2 code
+// the coordinator refused it with, or "" if it landed.
+func (f *fx) progress(id, worker string, epoch uint64, note string) string {
+	f.t.Helper()
+	b, err := proto.Marshal(&fabricv0.Progress{
+		TaskId: id, Epoch: epoch, WorkerId: worker, Note: note,
+	})
+	if err != nil {
+		f.t.Fatalf("marshal progress: %v", err)
+	}
+	rb, err := f.bus.Request(f.ctx, bus.SubjProgress("home"), b, 5*time.Second)
+	if err != nil {
+		f.t.Fatalf("progress request: %v", err)
+	}
+	if len(rb) == 0 {
+		return ""
+	}
+	var werr fabricv0.Error
+	if err := proto.Unmarshal(rb, &werr); err != nil {
+		f.t.Fatalf("unmarshal error reply: %v", err)
+	}
+	return werr.GetCode()
+}
+
+// §5.1 draws blocked --approve/resume--> eligible, and until this stage nothing
+// implemented it: the reaper parked every interrupted non-idempotent task and
+// no code path anywhere could take one out again. The point of blocking rather
+// than failing is that a human can still say "yes, it is safe" — which is worth
+// nothing if saying so does not run the task.
+func TestAResumedBlockedTaskRunsExactlyOnceMore(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", oneCPU, map[string]string{"loaded": "true"}, false, true)
+	b := f.addWorker("B", oneCPU, nil, false, false)
+
+	id := f.submit("reboot", false, 3)
+	f.cycle()
+	a.waitRan("reboot")
+
+	f.clk.Advance(31 * time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle()
+	if got := f.get(id); got.State != "blocked" {
+		t.Fatalf("state = %q, want blocked", got.State)
+	}
+
+	if err := f.st.Resume(f.clk.Now(), id); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	f.clk.Advance(time.Second)
+	a.heartbeat()
+	b.heartbeat()
+	f.cycle()
+	b.waitRan("reboot")
+	if d := b.waitDone(); d.err != nil {
+		t.Fatalf("B's Complete for the resumed task: %v", d.err)
+	}
+
+	got := f.get(id)
+	if got.State != "succeeded" {
+		t.Fatalf("state = %q, want succeeded", got.State)
+	}
+	if got.Attempt != 2 {
+		t.Errorf("attempt = %d, want 2: the resume is the second attempt, not a fresh task", got.Attempt)
+	}
+	if n := a.runsOf("reboot") + b.runsOf("reboot"); n != 2 {
+		t.Errorf("the handler ran %d times across both workers, want exactly 2 — the interrupted "+
+			"one and the approved one", n)
+	}
+}
+
+// §5.3's batched RENEW is a throughput claim, and the only way to check a claim
+// about writes is to count them: one transaction per worker per tick no matter
+// how many leases it holds. Per-task renew is one fsync per running task per
+// 10 s, which is what caps a ledger near 20k running tasks.
+//
+// Nothing else writes while this measures: both handlers are parked, no lease
+// is lost, and every earlier write has been waited for.
+func TestOneRenewCoversEveryLeaseInOneTransaction(t *testing.T) {
+	f := newFx(t)
+	a := f.addWorker("A", map[string]int64{"cpu_milli": 2000}, nil, true, true)
+
+	first := f.submit("first", true, 3)
+	f.cycle()
+	a.waitRan("first")
+	second := f.submit("second", true, 3)
+	f.cycle()
+	a.waitRan("second")
+	f.waitState(first, "running")
+	f.waitState(second, "running")
+
+	f.clk.Advance(5 * time.Second)
+	before := f.st.Txns()
+	a.w.RenewAll(f.ctx, f.clk.Now())
+	if n := f.st.Txns() - before; n != 1 {
+		t.Errorf("a Renew covering two leases took %d write transactions, want 1; "+
+			"per-task renew is one fsync per running task per tick (§5.3)", n)
+	}
+	want := f.clk.Now().Add(sched.LeaseTTL)
+	for _, id := range []string{first, second} {
+		if got := f.get(id).LeaseUntil; !got.Equal(want) {
+			t.Errorf("lease_until = %v, want %v: one transaction still has to extend every "+
+				"lease in it", got, want)
+		}
+	}
+}

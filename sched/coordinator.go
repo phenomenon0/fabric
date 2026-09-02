@@ -61,7 +61,7 @@ type Coordinator struct {
 	// LEASE it is fenced against" an ordering rather than a race: a message
 	// that arrives while a cycle is running is run after it, not during.
 	inbound chan func()
-	cycles  chan chan struct{}
+	cycles  chan chan error
 	stopped chan struct{}
 
 	subs []bus.Sub
@@ -82,7 +82,7 @@ func New(cfg Config) *Coordinator {
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
 		every: cfg.Interval, epoch: cfg.CoordEpoch, log: cfg.Log,
 		inbound: make(chan func()),
-		cycles:  make(chan chan struct{}),
+		cycles:  make(chan chan error),
 		stopped: make(chan struct{}),
 	}
 }
@@ -134,17 +134,23 @@ func (c *Coordinator) run(ctx context.Context) {
 		case f := <-c.inbound:
 			f()
 		case done := <-c.cycles:
-			c.cycle(ctx)
-			close(done)
+			done <- c.cycle(ctx)
 		case <-tick:
-			c.cycle(ctx)
+			// The ticker's cycle has nobody to report to; cycle() already
+			// logged whatever went wrong and the next tick retries.
+			_ = c.cycle(ctx)
 		}
 	}
 }
 
-// CycleNow runs one cycle on the coordinator's goroutine and waits for it.
+// CycleNow runs one cycle on the coordinator's goroutine and waits for it,
+// returning what the cycle hit. The error is forwarded rather than logged and
+// dropped because CycleNow's only caller is a test driving the scheduler by
+// hand: swallowing it made "the cycle ran" and "the cycle ran and the store was
+// broken" the same answer, which is a test suite that stays green through a
+// dead database.
 func (c *Coordinator) CycleNow(ctx context.Context) error {
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	select {
 	case c.cycles <- done:
 	case <-c.stopped:
@@ -153,28 +159,46 @@ func (c *Coordinator) CycleNow(ctx context.Context) error {
 		return ctx.Err()
 	}
 	select {
-	case <-done:
-		return nil
+	case err := <-done:
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// cycle is the whole scheduler: expire, admit, place. Reaping runs first so a
-// task whose worker died is a placement candidate in the same cycle.
-func (c *Coordinator) cycle(ctx context.Context) {
+// cycle is the whole scheduler: expire, admit, place. Reaping runs first
+// because it is what frees capacity: it clears reserved_json on every expired
+// lease, and placement derives free capacity from that column, so a reap in the
+// same cycle is the difference between placing against a dead worker's
+// reservations and placing against the truth. (The reaped task itself is not
+// placeable this cycle — §5.1 sends a retry back through pending, and admission
+// has already run by the time it lands there.)
+//
+// All three phases run even if an earlier one failed — they are independent
+// enough that a store hiccup in admission is no reason to stop placing what is
+// already eligible — and the first error is returned for the caller that has
+// somewhere to put it.
+func (c *Coordinator) cycle(ctx context.Context) error {
 	now := c.now()
+	var firstErr error
+	fail := func(what string, err error) {
+		c.log.Error("fabric/sched: "+what, "err", err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	if reaped, err := c.reap(now); err != nil {
-		c.log.Error("fabric/sched: reap", "err", err)
+		fail("reap", err)
 	} else if len(reaped) > 0 {
 		c.log.Info("fabric/sched: reaped", "n", len(reaped))
 	}
 	if err := c.admit(now); err != nil {
-		c.log.Error("fabric/sched: admit", "err", err)
+		fail("admit", err)
 	}
 	if err := c.place(ctx, now); err != nil {
-		c.log.Error("fabric/sched: place", "err", err)
+		fail("place", err)
 	}
+	return firstErr
 }
 
 // ---- bus -----------------------------------------------------------------

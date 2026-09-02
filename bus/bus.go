@@ -20,6 +20,12 @@ import (
 // one round trip instead of waiting out the timeout, and so does inproc.
 var ErrNoResponders = errors.New("fabric/bus: no responders")
 
+// ErrNoReply is the other half of that distinction: something was subscribed,
+// it ran, and it answered nothing. That is a broken provider, not a slow one,
+// and returning a timeout for it made a bug that is instant look like a
+// network problem worth retrying (Invariant VIII).
+var ErrNoReply = errors.New("fabric/bus: handler sent no reply")
+
 // Msg is one delivery. Reply is nil unless the message came from Request.
 type Msg struct {
 	Subject string

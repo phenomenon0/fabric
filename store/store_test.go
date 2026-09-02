@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -190,9 +191,15 @@ func TestReapBlocksNonIdempotentAndBacksOffIdempotent(t *testing.T) {
 	if got.State != "pending" {
 		t.Errorf("idempotent task = %s, want pending: retries re-enter through admission", got.State)
 	}
-	// attempt⁴ seconds, no jitter in the set-based statement.
-	if want := expiry.Add(time.Second); !got.NotBefore.Equal(want) {
-		t.Errorf("not_before = %v, want %v (now + attempt⁴ s)", got.NotBefore, want)
+	// §5.1's curve: attempt⁴ seconds ± 10 %, jittered per row so a hundred
+	// tasks reaped off one dead worker do not all become admissible in the
+	// same cycle and re-stampede whatever survived.
+	lo, hi := expiry.Add(900*time.Millisecond), expiry.Add(1100*time.Millisecond)
+	if got.NotBefore.Before(lo) || got.NotBefore.After(hi) {
+		t.Errorf("not_before = %v, want within [%v,%v] (now + attempt⁴ s ± 10 %%)", got.NotBefore, lo, hi)
+	}
+	if got.NotBefore.Equal(expiry.Add(time.Second)) {
+		t.Logf("not_before landed exactly on the un-jittered value; that is 1-in-21, not a failure")
 	}
 	// The epoch is not reset, which is what makes the dead owner's late COMMIT
 	// still fail the fence.
@@ -670,5 +677,236 @@ func TestTheJournalDedupesRepeatedWritesOfOneFact(t *testing.T) {
 	}
 	if got := countEvents(t, s, id, "RENEWED"); got != 1 {
 		t.Errorf("RENEWED events = %d after a renewal that lost the lease, want 1", got)
+	}
+}
+
+// spent reads one queue's window counter.
+func spent(t *testing.T, s *Store, queue string) int64 {
+	t.Helper()
+	qs, err := s.Queues()
+	if err != nil {
+		t.Fatalf("queues: %v", err)
+	}
+	for _, q := range qs {
+		if q.ID == queue {
+			return q.SpentMicro
+		}
+	}
+	t.Fatalf("no queue %q", queue)
+	return 0
+}
+
+// §8.5 is a budget for work. A task that was charged at admission and is then
+// cancelled or expired before any worker ran it is work that never happened, so
+// the money has to come back: without the refund the window's counter only ever
+// goes up on cancelled traffic, and after enough of it the queue starts
+// refusing tasks it has the budget for — a starvation with no visible cause.
+//
+// The line is "did an attempt start", not "is it terminal": a task cancelled
+// mid-flight had a worker running it, and a metered provider has already
+// charged for that.
+func TestCancelRefundsOnlyWhatWasChargedAndNeverRan(t *testing.T) {
+	s := open(t)
+	if err := s.SetQueue(Queue{ID: "batch", Weight: 1,
+		BudgetMicro: ptr[int64](1000), BudgetWindowMS: ptr[int64](60_000)}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	charge := func(id string, est int64) {
+		t.Helper()
+		if ok, _, err := s.Spend(t0, "batch", est); err != nil || !ok {
+			t.Fatalf("spend: ok=%v err=%v", ok, err)
+		}
+		mustAdmit(t, s, id)
+	}
+
+	// Charged, admitted, never leased: the whole estimate comes back.
+	waiting := submit(t, s, Submission{EstCostMicro: 100, Idempotent: true})
+	charge(waiting, 100)
+	if err := s.Cancel(t0, waiting, "changed my mind"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if got := spent(t, s, "batch"); got != 0 {
+		t.Errorf("spent = %d after cancelling a task that never ran, want 0", got)
+	}
+
+	// Charged, admitted, leased: an attempt started, so the estimate stands.
+	// §8.5 corrects it from Complete.cost_micro, which a cancel does not have.
+	started := submit(t, s, Submission{EstCostMicro: 100, Idempotent: true})
+	charge(started, 100)
+	if _, err := s.Lease(t0, started, "omen/a", t0.Add(30*time.Second), nil); err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	if err := s.Cancel(t0, started, "too slow"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if got := spent(t, s, "batch"); got != 100 {
+		t.Errorf("spent = %d after cancelling an attempt that had started, want 100", got)
+	}
+
+	// Never charged (still pending, admission never reached it): nothing to
+	// give back, and the refund must not invent a credit.
+	pending := submit(t, s, Submission{EstCostMicro: 100, Idempotent: true})
+	if err := s.Cancel(t0, pending, "never mind"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if got := spent(t, s, "batch"); got != 100 {
+		t.Errorf("spent = %d after cancelling an uncharged task, want it unchanged at 100", got)
+	}
+
+	// The deadline sweep is the same rule, applied set-wise.
+	expiring := submit(t, s, Submission{EstCostMicro: 250, Idempotent: true, Deadline: t0.Add(time.Second)})
+	charge(expiring, 250)
+	if got := spent(t, s, "batch"); got != 350 {
+		t.Fatalf("spent = %d before the sweep, want 350", got)
+	}
+	if ids, err := s.ExpireDeadlines(t0.Add(2 * time.Second)); err != nil || len(ids) != 1 {
+		t.Fatalf("expire: ids=%v err=%v", ids, err)
+	}
+	if got := spent(t, s, "batch"); got != 100 {
+		t.Errorf("spent = %d after the deadline sweep, want 100: an expired task never ran", got)
+	}
+}
+
+// §5.1 draws two edges out of blocked and the reaper is the only thing that
+// puts a task there, so with neither edge implemented every interrupted
+// non-idempotent task was permanent. These are §14's approve and reject, at the
+// level that owns the state.
+func TestBlockedTaskCanBeResumedOrRejectedAndOnlyOnce(t *testing.T) {
+	s := open(t)
+	block := func() string {
+		t.Helper()
+		id := submit(t, s, Submission{Idempotent: false, MaxAttempts: 3})
+		mustAdmit(t, s, id)
+		if _, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), nil); err != nil {
+			t.Fatalf("lease: %v", err)
+		}
+		if _, err := s.Reap(t0.Add(31 * time.Second)); err != nil {
+			t.Fatalf("reap: %v", err)
+		}
+		if got := mustGet(t, s, id); got.State != "blocked" {
+			t.Fatalf("state = %q, want blocked", got.State)
+		}
+		return id
+	}
+
+	approved := block()
+	if err := s.Resume(t0.Add(time.Minute), approved); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	got := mustGet(t, s, approved)
+	if got.State != "eligible" {
+		t.Errorf("state = %q, want eligible: §5.1 resumes to placement, not back through admission", got.State)
+	}
+	if got.BlockReason != "" {
+		t.Errorf("block_reason = %q, want it cleared: the task is no longer blocked", got.BlockReason)
+	}
+	if !got.FinalizedAt.IsZero() {
+		t.Errorf("finalized_at = %v on a resumed task", got.FinalizedAt)
+	}
+	if n := countEvents(t, s, approved, "RESUMED"); n != 1 {
+		t.Errorf("RESUMED events = %d, want 1", n)
+	}
+	// Two approvals of the same task move it once. The state predicate is the
+	// fence here: the lease that produced the block is long gone.
+	if err := s.Resume(t0.Add(2*time.Minute), approved); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second resume = %v, want ErrNotFound", err)
+	}
+
+	refused := block()
+	if err := s.Reject(t0.Add(time.Minute), refused, "not safe to rerun"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	got = mustGet(t, s, refused)
+	if got.State != "failed" {
+		t.Errorf("state = %q, want failed (§5.1's blocked --reject--> failed)", got.State)
+	}
+	if got.FinalizedAt.IsZero() {
+		t.Error("a rejected task has no finalized_at; failed is terminal")
+	}
+	if got.Error.GetCode() != "CANCELLED" || got.Error.GetMessage() != "rejected: not safe to rerun" {
+		t.Errorf("error = %v, want the human's reason on the row (Invariant VIII)", got.Error)
+	}
+	if err := s.Reject(t0.Add(2*time.Minute), refused, "again"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second reject = %v, want ErrNotFound", err)
+	}
+	// And neither edge touches a task that was never blocked.
+	live := submit(t, s, Submission{Idempotent: true})
+	if err := s.Resume(t0, live); !errors.Is(err, ErrNotFound) {
+		t.Errorf("resume of a pending task = %v, want ErrNotFound", err)
+	}
+}
+
+// §7 and §8.5 refuse a task at admission every cycle for as long as the queue
+// is full. Recording that unconditionally rewrote error_json and updated_at on
+// every held task twelve times a minute, and recorded nothing a watcher could
+// wake on. Hold writes once per reason and journals it once.
+func TestHoldWritesTheReasonOnceAndJournalsIt(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true})
+	full := &fabricv0.Error{Code: "ADMISSION_REJECTED", Retryable: true, Message: "queue batch is at max_running"}
+	for i := 0; i < 5; i++ {
+		if err := s.Hold(t0.Add(time.Duration(i)*5*time.Second), id, full); err != nil {
+			t.Fatalf("hold: %v", err)
+		}
+	}
+	got := mustGet(t, s, id)
+	if got.State != "pending" {
+		t.Errorf("state = %q, want pending: a refusal is backpressure, not a failure", got.State)
+	}
+	if got.Error.GetCode() != "ADMISSION_REJECTED" {
+		t.Errorf("error = %v, want the refusal on the row", got.Error)
+	}
+	if !got.UpdatedAt.Equal(t0) {
+		t.Errorf("updated_at = %v, want %v: re-recording the same refusal is not a change to the task",
+			got.UpdatedAt, t0)
+	}
+	if n := countEvents(t, s, id, "HELD"); n != 1 {
+		t.Errorf("HELD events = %d after five identical refusals, want 1; the journal must not "+
+			"grow at cycle rate", n)
+	}
+	// A different reason is a different fact, so it is recorded.
+	if err := s.Hold(t0.Add(time.Minute), id, &fabricv0.Error{Code: "BUDGET_EXCEEDED", Retryable: true}); err != nil {
+		t.Fatalf("hold budget: %v", err)
+	}
+	if n := countEvents(t, s, id, "HELD"); n != 2 {
+		t.Errorf("HELD events = %d after the reason changed, want 2", n)
+	}
+	if got := mustGet(t, s, id); got.Error.GetCode() != "BUDGET_EXCEEDED" {
+		t.Errorf("error = %v, want the newest reason", got.Error)
+	}
+	// And a task that is no longer pending is not annotated at all.
+	mustAdmit(t, s, id)
+	if err := s.Hold(t0.Add(2*time.Minute), id, full); err != nil {
+		t.Fatalf("hold after admit: %v", err)
+	}
+	if got := mustGet(t, s, id); got.Error != nil {
+		t.Errorf("an admitted task carries %v; ADMIT cleared it and Hold must not put it back", got.Error)
+	}
+}
+
+// Close has to leave the directory as it found it. SQLite deletes -wal and -shm
+// when the last connection to the database closes, and a read-only connection
+// cannot do that cleanup — so closing the writer first left both files behind
+// and every t.TempDir cleanup was racing a live handle.
+func TestCloseLeavesNoWALSidecars(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fabric.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	id := submit(t, s, Submission{Idempotent: true})
+	// The read through the second pool is the point: with no reader connection
+	// open, the writer is the last one out either way and the bug hides.
+	if _, err := s.Get(id); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !os.IsNotExist(err) {
+			t.Errorf("%s survived Close (stat err %v)", filepath.Base(path+suffix), err)
+		}
 	}
 }

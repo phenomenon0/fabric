@@ -540,6 +540,32 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 	return nil
 }
 
+// Resume is §5.1's blocked --approve/resume--> eligible edge: the human answer
+// to a task the reaper parked because its capability is not idempotent and its
+// lease expired (Invariant XII). It is the half of §14's approval flow that
+// this stage can have — the decision, without the HTTP surface that carries it
+// — and without it `blocked` is a state with no exit, so every interrupted
+// system.reboot in the table stays there for the life of the process.
+//
+// NOT_FOUND when the task is not blocked, which is also how two approvals of
+// the same task resolve: the first moves it, the second is told it did not.
+func Resume(ctx context.Context, f *Fabric, id TaskID) error {
+	if f.st == nil {
+		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
+	}
+	return f.translate(f.st.Resume(f.cfg.Now(), string(id)))
+}
+
+// Reject is the other edge, blocked --reject--> failed: the human said no. The
+// task is finalized with CANCELLED and the reason, so a caller in Await stops
+// waiting instead of being told nothing.
+func Reject(ctx context.Context, f *Fabric, id TaskID, reason string) error {
+	if f.st == nil {
+		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
+	}
+	return f.translate(f.st.Reject(f.cfg.Now(), string(id), reason))
+}
+
 // ---- do ------------------------------------------------------------------
 
 // Do is a Command: §4's "synchronous, at-most-once, no queue, no lease". It is
@@ -580,6 +606,14 @@ func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Me
 		return zero, &Error{
 			Code: ErrNoWorker.Code, Retryable: true,
 			Message: "no worker provides " + cap,
+		}
+	case errors.Is(err, bus.ErrNoReply):
+		// A provider was subscribed, it ran, and it answered nothing. That is
+		// the worker losing the call, not the network losing it: retrying is
+		// right, calling it a timeout is not (§4.2).
+		return zero, &Error{
+			Code: ErrWorkerLost.Code, Retryable: true,
+			Message: "worker answering " + cap + " sent no reply",
 		}
 	case errors.Is(err, context.Canceled):
 		return zero, &Error{Code: ErrCancelled.Code, Message: err.Error()}

@@ -35,6 +35,12 @@ func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payloa
 	return err
 }
 
+// ponytail: no retention. task_events grows forever — §5.2 gives it no TTL and
+// nothing in phase 1 prunes it, which is fine while the journal is a few rows
+// per task on one box and is not fine once this coordinator has run for a year.
+// The prune is one DELETE against finalized_at older than a cutoff, on the same
+// cycle as the reaper; it needs a policy (§20) more than it needs code.
+
 // Events returns a task's journal rows after seq.
 func (s *Store) Events(id string, afterSeq uint64) ([]Event, error) {
 	rows, err := s.r.Query(`SELECT task_id, seq, ts, epoch, type, COALESCE(payload_json,'')

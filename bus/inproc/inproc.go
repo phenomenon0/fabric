@@ -25,6 +25,16 @@ import (
 type Bus struct {
 	mu   sync.Mutex
 	subs map[string][]*sub
+	// next is the round-robin cursor per subject. Every Request subject in
+	// §9.2 that can have more than one subscriber is a queue group — the
+	// command lane groups on the capability name — so "one of them" is the
+	// semantics, and always picking subs[0] made a two-provider cell a
+	// one-provider cell with a spare.
+	//
+	// ponytail: one cursor per subject, not per group. The only subject here
+	// that is ever subscribed by two different groups would need per-group
+	// fan-out, and §9.2 has none.
+	next map[string]int
 	kv   map[string][]byte
 	obj  map[string][]byte
 	// watchers fire on Announce. §9.2 puts worker adverts in a KV with a TTL
@@ -37,7 +47,6 @@ type Bus struct {
 type sub struct {
 	b       *Bus
 	subject string
-	group   string
 	h       func(bus.Msg)
 }
 
@@ -48,7 +57,8 @@ type watcher struct {
 }
 
 func New() *Bus {
-	return &Bus{subs: map[string][]*sub{}, kv: map[string][]byte{}, obj: map[string][]byte{}}
+	return &Bus{subs: map[string][]*sub{}, next: map[string]int{},
+		kv: map[string][]byte{}, obj: map[string][]byte{}}
 }
 
 func (s *sub) Unsubscribe() error {
@@ -76,8 +86,10 @@ func (w *watcher) Unsubscribe() error {
 	return nil
 }
 
+// Subscribe ignores queueGroup: see Bus.next — every multi-subscriber Request
+// subject in §9.2 is one group, so round-robin over the subject is the group.
 func (b *Bus) Subscribe(subject, queueGroup string, h func(bus.Msg)) (bus.Sub, error) {
-	s := &sub{b: b, subject: subject, group: queueGroup, h: h}
+	s := &sub{b: b, subject: subject, h: h}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.subs[subject] = append(b.subs[subject], s)
@@ -90,16 +102,28 @@ func (b *Bus) listeners(subject string) []*sub {
 	return append([]*sub(nil), b.subs[subject]...)
 }
 
-// Request delivers to the first subscriber and returns its reply.
+// pick takes the next subscriber for a request subject, round-robin.
+func (b *Bus) pick(subject string, n int) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	i := b.next[subject] % n
+	b.next[subject] = i + 1
+	return i
+}
+
+// Request delivers to one subscriber, round-robin, and returns its reply.
 //
-// The handler runs on the caller's goroutine, not a new one. That is
-// deliberate: the coordinator's placement cycle is serial (§8), and running the
-// worker's Assign handler inline means the worker's ACK is complete — its
-// ledger reservation made — before LEASE runs, with no scheduling window in
-// between for the worker's own START to overtake the LEASE it is fenced
-// against. A handler must therefore not call back into the same chain
-// synchronously; worker/ spawns its run goroutine after replying, which is what
-// a real transport forces anyway.
+// The handler runs on its own goroutine and this waits on the reply, ctx, or
+// timeout — whichever comes first. Running it inline was cheaper and made
+// `timeout` a parameter the function never read: a handler that blocks (which
+// every §4 Command handler may) hung the caller past its own deadline with no
+// way out, and Do's ErrTimeout branch was unreachable.
+//
+// The ordering that inline delivery bought is not lost with it. The coordinator
+// places serially and every worker-originated write goes through its cycle
+// goroutine (sched.serial), so a worker's START cannot be applied until the
+// placement cycle that leased the task has returned — that ordering lives in
+// the coordinator, which is where a real transport leaves it too.
 func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout time.Duration) ([]byte, error) {
 	ls := b.listeners(subject)
 	if len(ls) == 0 {
@@ -108,31 +132,70 @@ func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var (
-		mu    sync.Mutex
-		reply []byte
-		got   bool
-	)
-	ls[0].h(bus.Msg{Subject: subject, Data: data, Reply: func(r []byte) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !got {
-			reply, got = r, true
+	h := ls[b.pick(subject, len(ls))].h
+	// Buffered, and only the first reply is kept: a handler that answers twice
+	// (or answers after this call gave up) must not block on a send nobody is
+	// receiving. Invariant V — no unbounded buffers, and no leaked goroutines.
+	//
+	// The reply is wrapped rather than sent as bytes because nil IS a reply
+	// here: §9.2's fenced writes answer "it landed" with zero bytes, so the
+	// channel has to carry "answered" separately from what was answered.
+	done := make(chan reply, 1)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		h(bus.Msg{Subject: subject, Data: data, Reply: func(r []byte) {
+			select {
+			case done <- reply{r}:
+			default:
+			}
+		}})
+	}()
+
+	var late <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		late = t.C
+	}
+	select {
+	case r := <-done:
+		return r.data, nil
+	case <-returned:
+		// The handler finished without replying — a different bug from a slow
+		// one, and instant, so reporting it as a timeout would have sent the
+		// caller off to retry a provider that is simply broken.
+		select {
+		case r := <-done:
+			return r.data, nil
+		default:
+			return nil, bus.ErrNoReply
 		}
-	}})
-	mu.Lock()
-	defer mu.Unlock()
-	if !got {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-late:
 		return nil, context.DeadlineExceeded
 	}
-	return reply, nil
 }
 
-// Publish is fire-and-forget to every subscriber, each on its own goroutine so
-// a slow handler cannot block the publisher.
+// reply exists so a nil answer and no answer are two different values.
+type reply struct{ data []byte }
+
+// Publish delivers to every subscriber synchronously, before it returns.
+//
+// A goroutine per subscriber was one line shorter and made every Publish
+// unobservable: fabric.Cancel publishes a Cancel and returns, and the only way
+// a caller — or a test — could tell whether the worker had been told was to
+// sleep and hope. Delivery here is a handler that decodes and hands off (§9.2's
+// cancel lane sets a flag and cancels a context), so "synchronous" costs
+// microseconds and buys an ordering.
+//
+// ponytail: a subscriber that blocks in its handler blocks the publisher. The
+// two publish handlers in this fabric do not; the day one does, it is a
+// goroutine plus a WaitGroup here, not a redesign.
 func (b *Bus) Publish(ctx context.Context, subject string, data []byte) error {
 	for _, s := range b.listeners(subject) {
-		go s.h(bus.Msg{Subject: subject, Data: data})
+		s.h(bus.Msg{Subject: subject, Data: data})
 	}
 	return nil
 }

@@ -128,17 +128,25 @@ func TestStatusNamesTheBudgetThatIsHoldingATask(t *testing.T) {
 		t.Fatalf("submit second: %v", err)
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
-	var st TaskStatus
-	for time.Now().Before(deadline) {
-		st, err = Status(f, second)
-		if err != nil {
-			t.Fatalf("status: %v", err)
-		}
-		if st.Reason != nil {
+	// Wait on the journal, not on a poll loop. That the refusal produces an
+	// event is the point: §7 says the refusal is visible in Watch, and a
+	// caller with nothing to wake on has no way to tell "held" from "nobody
+	// has looked at it yet" except by asking again on a timer.
+	evs, err := Watch(ctx, f, second)
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	for e := range evs {
+		if e.Type == EventHeld {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		if e.Type == EventAdmitted {
+			t.Fatal("the second task was admitted; 2000 micro-USD went through a 1500 budget")
+		}
+	}
+	st, err := Status(f, second)
+	if err != nil {
+		t.Fatalf("status: %v", err)
 	}
 	if st.Reason == nil {
 		t.Fatalf("second task = %+v, want a refusal recorded", st)
@@ -151,5 +159,76 @@ func TestStatusNamesTheBudgetThatIsHoldingATask(t *testing.T) {
 	}
 	if st.Reason.RetryAfter <= 0 {
 		t.Errorf("retry-after = %v, want the rest of the window", st.Reason.RetryAfter)
+	}
+}
+
+// §5.1 draws two edges out of blocked and §14 makes them the approval decision.
+// Through §4's API they are the difference between "a human can still resume
+// it" as a comment and as a thing a human can do: without them the reaper's
+// blocked state is a one-way door and every interrupted non-idempotent task in
+// the table stays there for the life of the process.
+func TestBlockedTasksCanBeResumedOrRejectedThroughTheAPI(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	started := make(chan string, 8)
+	f := openInternal(t, Capability{
+		Name: "test.reboot", Idempotent: false, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		started <- in.GetId()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	ids := map[string]TaskID{}
+	for _, name := range []string{"resume-me", "reject-me"} {
+		id, err := Submit(ctx, f, "test.reboot", &fabricv0.Envelope{Id: name})
+		if err != nil {
+			t.Fatalf("submit %s: %v", name, err)
+		}
+		ids[name] = id
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("both handlers never started")
+		}
+	}
+	if _, err := f.st.Reap(time.Now().Add(sched.LeaseTTL + time.Second)); err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+	for name, id := range ids {
+		if st, err := Status(f, id); err != nil || st.State != StateBlocked {
+			t.Fatalf("%s = %+v (err %v), want blocked", name, st, err)
+		}
+	}
+
+	if err := Resume(ctx, f, ids["resume-me"]); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// The decision is taken once. A second approval of the same task — a
+	// double-clicked button, a retried request — must not queue a second run
+	// of the very capability that is not safe to run twice.
+	err := Resume(ctx, f, ids["resume-me"])
+	if e, ok := err.(*Error); !ok || e.Code != ErrNotFound.Code {
+		t.Errorf("second resume = %v, want NOT_FOUND", err)
+	}
+
+	if err := Reject(ctx, f, ids["reject-me"], "not safe to repeat"); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	// A rejected task is finished, so the caller stops waiting instead of
+	// being left on a task nothing will ever move.
+	_, err = Await[*fabricv0.Envelope](ctx, f, ids["reject-me"])
+	e, ok := err.(*Error)
+	if !ok || e.Code != ErrCancelled.Code {
+		t.Fatalf("await after reject = %v (%T), want CANCELLED", err, err)
+	}
+	if !strings.Contains(e.Message, "not safe to repeat") {
+		t.Errorf("await message = %q, want the human's reason in it", e.Message)
+	}
+	if st, _ := Status(f, ids["reject-me"]); st.State != StateFailed {
+		t.Errorf("state = %q, want failed (§5.1's blocked --reject--> failed)", st.State)
 	}
 }

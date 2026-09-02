@@ -48,16 +48,6 @@ type Task struct {
 	Error          *fabricv0.Error
 }
 
-// Terminal is River's finalized_at invariant read in Go: exactly the three
-// states the CHECK constraint requires a finalized_at for.
-func (t *Task) Terminal() bool {
-	switch t.State {
-	case "succeeded", "failed", "cancelled":
-		return true
-	}
-	return false
-}
-
 // Submission is what Submit inserts. The coordinator fills Requires, Idempotent
 // and EstCostMicro from the capability's advert before calling.
 type Submission struct {
@@ -427,7 +417,11 @@ func (s *Store) Commit(now time.Time, id string, epoch uint64, worker string, re
 		if err != nil {
 			return nil, err
 		}
-		if n, _ := r.RowsAffected(); n == 1 && cost != nil {
+		n, err := r.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 1 && cost != nil {
 			// Correct the window counter from the actual (§8.5). The estimate
 			// was added at admission; only the difference moves.
 			if _, err := tx.Exec(`UPDATE queues SET spent_micro = MAX(0, spent_micro + ? -
@@ -500,8 +494,14 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 		      WHEN idempotent=0            THEN 'blocked'
 		      WHEN attempt >= max_attempts THEN 'failed'
 		      ELSE 'pending' END,
+		    -- ± 10 %, per §5.1's curve. §5.3's snippet writes the bare
+		    -- attempt⁴ and Backoff() (the FAIL path to the same pending state)
+		    -- writes the jitter; of the two, §5.1 is the rule and the one the
+		    -- jitter exists for. random() is evaluated per row, so a hundred
+		    -- tasks reaped off one dead worker no longer all become admissible
+		    -- in the same cycle.
 		    not_before   = CASE WHEN idempotent=1 AND attempt < max_attempts
-		                        THEN ?1 + attempt*attempt*attempt*attempt*1000 END,
+		                        THEN ?1 + attempt*attempt*attempt*attempt*1000*(90+abs(random()%21))/100 END,
 		    finalized_at = CASE WHEN idempotent=1 AND attempt >= max_attempts THEN ?1 END,
 		    block_reason = CASE WHEN idempotent=0 THEN 'INTERRUPTED_NON_IDEMPOTENT' END,
 		    -- json('false'), not the literal 0 §5.3 writes: json_object would
@@ -572,6 +572,18 @@ func (s *Store) Cancel(now time.Time, id, reason string) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Refund first, while the row still says what it was. A task charged at
+	// admission (§8.5, once, on attempt 0) that is cancelled before anything
+	// ran is money the queue never spent, and leaving it on the counter means
+	// the window eventually refuses tasks it has the budget for. `eligible AND
+	// attempt=0` is exactly "charged, and no attempt has started": a pending
+	// task was never charged, and attempt>0 means a worker did run it.
+	if _, err = tx.Exec(`UPDATE queues
+		SET spent_micro = MAX(0, spent_micro - (SELECT est_cost_micro FROM tasks WHERE task_id=?1))
+		WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?1 AND state='eligible' AND attempt=0)`,
+		id); err != nil {
+		return err
+	}
 	var epoch uint64
 	err = tx.QueryRow(`UPDATE tasks
 		SET state='cancelled', finalized_at=?, error_json=?, lease_owner=NULL, lease_until=NULL,
@@ -595,20 +607,114 @@ func (s *Store) Cancel(now time.Time, id, reason string) error {
 	return nil
 }
 
-// Reject records an admission refusal on a task that stays pending (§7, §8.5).
+// Hold records an admission refusal on a task that stays pending (§7, §8.5).
 // It is Invariant VIII on the admission path: the reason is on the row, so
 // Watch and Get show why a task is not moving instead of it silently sitting
-// there. It is not a task_event because §5.2's twelve types have no rejection
-// member and a thirteenth would be a wire vocabulary change; error_json is
-// cleared by ADMIT when the task finally goes through.
-func (s *Store) Reject(now time.Time, id string, werr *fabricv0.Error) error {
+// there. ADMIT clears error_json when the task finally goes through.
+//
+// The write is conditional on the reason being new. Admission runs every 5 s
+// and a queue at max_running refuses the same backlog every cycle, so the
+// unconditional UPDATE this replaces rewrote error_json and bumped updated_at
+// on every held task twelve times a minute for as long as the queue was full —
+// a write storm, and an updated_at that says a task changed when nothing did.
+//
+// The HELD event is what makes §7's "the refusal is visible in Watch" true: a
+// caller blocked on Await for a task held by the budget got no journal row at
+// all and had nothing to wake on. It is deduped per code per attempt, so a
+// refusal that persists is one event and not one per cycle.
+func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 	js, err := errJSON(werr)
 	if err != nil {
 		return err
 	}
-	_, err = s.w.Exec(`UPDATE tasks SET error_json=?, updated_at=? WHERE task_id=? AND state='pending'`,
-		js, ms(now), id)
-	return err
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var attempt int64
+	err = tx.QueryRow(`UPDATE tasks SET error_json=?1, updated_at=?2
+		WHERE task_id=?3 AND state='pending'
+		  AND (error_json IS NULL OR json_extract(error_json,'$.code') IS NOT ?4)
+		RETURNING attempt`, js, ms(now), id, werr.GetCode()).Scan(&attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Not pending any more, or already carrying this exact refusal.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := appendEvent(tx, id, now, 0, "HELD", `{"code":"`+werr.GetCode()+`"}`,
+		"hold:"+id+":"+werr.GetCode()+":"+strconv.FormatInt(attempt, 10)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
+}
+
+// Resume is §5.1's blocked --approve/resume--> eligible edge, and §14's
+// approval answer. Without it `blocked` is a hole in the state machine: the
+// reaper parks every interrupted non-idempotent task there and nothing in the
+// process can ever take one out again, so "a human can still resume it" was a
+// comment rather than a code path.
+//
+// It goes straight to eligible, as §5.1 draws it, not back through pending:
+// the queue admitted this task and charged its estimate already, and a human
+// saying "yes, run it" is a decision about this task, not a request to
+// re-argue the queue's admission for it.
+//
+// Not fenced on the lease: the lease that produced the block is gone by
+// definition. The state predicate is the fence — two approvals of the same
+// task move it once, and the second gets ErrNotFound.
+func (s *Store) Resume(now time.Time, id string) error {
+	return s.unblock(now, id, `UPDATE tasks SET state='eligible', block_reason=NULL, error_json=NULL, updated_at=?1
+		WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch`,
+		"RESUMED", "", "approval:"+id, ms(now), id)
+}
+
+// Reject is §5.1's blocked --reject--> failed edge: the human said no. The
+// recorded code is CANCELLED — §4.2 has no "a person refused it" member, and of
+// the thirteen that is the one that means a decision, not a fault, ended this
+// task. The state is failed rather than cancelled because §5.1 says so:
+// cancelled is the caller withdrawing, this is the approval being denied.
+func (s *Store) Reject(now time.Time, id, reason string) error {
+	js, err := errJSON(&fabricv0.Error{Code: "CANCELLED", Message: "rejected: " + reason})
+	if err != nil {
+		return err
+	}
+	return s.unblock(now, id, `UPDATE tasks SET state='failed', finalized_at=?1, error_json=?3,
+		block_reason=NULL, updated_at=?1 WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch`,
+		"FAILED", `{"code":"CANCELLED","reason":"rejected"}`, "reject:"+id, ms(now), id, js)
+}
+
+// unblock is the shared body of Resume and Reject: one UPDATE guarded on
+// state='blocked', its journal row, and ErrNotFound when the row was not
+// blocked. Two copies of that would be two places for the guard to drift.
+func (s *Store) unblock(now time.Time, id, stmt, evType, payload, dedupeKey string, args ...any) error {
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var epoch uint64
+	err = tx.QueryRow(stmt, args...).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := appendEvent(tx, id, now, epoch, evType, payload, dedupeKey); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
 }
 
 // ---- §7 queue mechanics --------------------------------------------------
@@ -626,7 +732,7 @@ const stride = 1 << 20
 // (§8's cycle derives free capacity from reserved_json), because a Resources
 // comparison is not expressible here.
 func (s *Store) Pick(skip map[string]bool) (string, error) {
-	rows, err := s.w.Query(`SELECT queue_id FROM queues q
+	rows, err := s.r.Query(`SELECT queue_id FROM queues q
 		WHERE EXISTS (SELECT 1 FROM tasks WHERE queue_id=q.queue_id AND state='eligible')
 		  AND (q.max_running IS NULL OR
 		       (SELECT COUNT(*) FROM tasks WHERE queue_id=q.queue_id AND state IN ('leased','running')) < q.max_running)
@@ -757,6 +863,18 @@ func (s *Store) sumReserved(where string, args ...any) (map[string]int64, error)
 // reports how long until the window resets, which is BUDGET_EXCEEDED's
 // RetryAfter.
 func (s *Store) Spend(now time.Time, queue string, micro int64) (ok bool, retryAfter time.Duration, err error) {
+	// Unbounded queues are the default (§7's table gives none of them a
+	// budget), and they are answered off the read pool: taking BEGIN IMMEDIATE
+	// on the single writer connection for a queue that can never refuse puts
+	// one exclusive-lock round trip per admitted task in front of every other
+	// writer in the process for nothing.
+	var has int
+	if err = s.r.QueryRow(`SELECT budget_micro IS NOT NULL FROM queues WHERE queue_id=?`, queue).Scan(&has); err != nil {
+		return false, 0, err
+	}
+	if has == 0 {
+		return true, 0, nil
+	}
 	tx, err := s.begin()
 	if err != nil {
 		return false, 0, err
@@ -769,7 +887,7 @@ func (s *Store) Spend(now time.Time, queue string, micro int64) (ok bool, retryA
 		return false, 0, err
 	}
 	if !budget.Valid {
-		return true, 0, tx.Commit() // NULL = unbounded
+		return true, 0, tx.Commit() // set to NULL between the two reads
 	}
 	// Roll the window. ponytail: one counter per queue, reset when the window
 	// elapses. A sliding window is for the day a burst at the window edge shows
@@ -831,6 +949,15 @@ func (s *Store) ExpireDeadlines(now time.Time) ([]string, error) {
 		Hint: "raise Deadline or the queue's throughput",
 	})
 	if err != nil {
+		return nil, err
+	}
+	// Same refund as Cancel, for the same reason and on the same predicate:
+	// every eligible, never-started task about to be finalized here was charged
+	// at admission and will not run.
+	if _, err = tx.Exec(`UPDATE queues SET spent_micro = MAX(0, spent_micro - COALESCE(
+		  (SELECT SUM(est_cost_micro) FROM tasks WHERE queue_id=queues.queue_id
+		   AND deadline IS NOT NULL AND deadline < ?1 AND state='eligible' AND attempt=0), 0))`,
+		ms(now)); err != nil {
 		return nil, err
 	}
 	rows, err := tx.Query(`UPDATE tasks

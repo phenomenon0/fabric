@@ -355,9 +355,9 @@ func TestCancelIsFencedOnBothEpochs(t *testing.T) {
 
 	h.cancel("T", 3, 3) // an older attempt of the same task
 	h.cancel("T", 4, 2) // the right attempt, from a superseded coordinator
-	// Both are drops, so there is nothing to wait for; give the publish
-	// goroutines room to be wrong.
-	time.Sleep(50 * time.Millisecond)
+	// Both are drops. Publish delivers synchronously, so by the time cancel()
+	// returns the worker has already decided — the assertion below is a check
+	// and not a sleep long enough to hope it would have been wrong by now.
 	if err := h.taskCtx("live").Err(); err != nil {
 		t.Fatalf("the running attempt was cancelled by a fenced-out Cancel: %v", err)
 	}
@@ -420,4 +420,68 @@ func TestCommandsAnswerWithoutReservingCapacity(t *testing.T) {
 	if got := h.w.Ledger().Held(); got != 0 {
 		t.Errorf("a command reserved %d units of capacity; §4 gives it no lease and no queue", got)
 	}
+}
+
+// §6 advertises max_concurrency and §8 scores placement against it, but the
+// ledger only ever refused on resources — so a capability that reserves nothing
+// (a tool call, an HTTP fetch: plenty of them declare no Requires) had no limit
+// at all, and the number the coordinator was placing against was one the worker
+// did not keep. The refusal has to be the worker's, not the coordinator's:
+// Invariant II makes the ACK the reservation.
+func TestMaxConcurrencyIsEnforcedByTheWorkerNotJustAdvertised(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 1_000_000}) // resources are not the limit here
+	h.w.cfg.MaxConcurrency = 2
+	for _, label := range []string{"one", "two", "three"} {
+		h.expect(label, false)
+	}
+
+	for i, label := range []string{"one", "two"} {
+		ack := h.assignFree("T"+label, label, uint64(i+1), 0)
+		if !ack.GetAccepted() {
+			t.Fatalf("assign %s refused: %v", label, ack.GetError())
+		}
+		h.waitEntered(label)
+	}
+	over := h.assignFree("Tthree", "three", 3, 0)
+	if over.GetAccepted() {
+		t.Fatalf("a third task was accepted at max_concurrency 2; the advertised limit is " +
+			"not a limit, and nothing else bounds a capability that reserves no resources")
+	}
+	if got := over.GetError().GetCode(); got != "ADMISSION_REJECTED" {
+		t.Errorf("refusal code = %q, want ADMISSION_REJECTED: the coordinator retries this "+
+			"elsewhere rather than failing the task", got)
+	}
+	if got := h.w.Ledger().Held(); got != 2 {
+		t.Errorf("ledger holds %d, want 2: the refused assign must not have reserved", got)
+	}
+
+	// Finishing one makes room again — the limit is on what is running, not a
+	// lifetime count.
+	h.release("one")
+	h.waitDone()
+	if ack := h.assignFree("Tthree", "three", 3, 0); !ack.GetAccepted() {
+		t.Errorf("a task was refused after a slot freed: %v", ack.GetError())
+	}
+}
+
+// assignFree is assign with an empty reservation: the case max_concurrency
+// exists for, because the ledger has nothing to refuse on.
+func (h *harness) assignFree(task, payload string, epoch, coordEpoch uint64) *fabricv0.AssignAck {
+	h.t.Helper()
+	b, err := proto.Marshal(&fabricv0.Assign{
+		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
+		Task: &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
+	})
+	if err != nil {
+		h.t.Fatalf("marshal assign: %v", err)
+	}
+	rb, err := h.b.Request(context.Background(), bus.SubjAssign("home", h.w.ID()), b, time.Second)
+	if err != nil {
+		h.t.Fatalf("assign: %v", err)
+	}
+	var ack fabricv0.AssignAck
+	if err := proto.Unmarshal(rb, &ack); err != nil {
+		h.t.Fatalf("ack: %v", err)
+	}
+	return &ack
 }

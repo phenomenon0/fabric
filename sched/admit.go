@@ -157,5 +157,5 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue) error {
 // backpressure, not a failure, and the reason is visible in Watch and in the
 // task row until admission succeeds.
 func (c *Coordinator) hold(now time.Time, t *store.Task, werr *fabricv0.Error) error {
-	return c.st.Reject(now, t.ID, werr)
+	return c.st.Hold(now, t.ID, werr)
 }

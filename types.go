@@ -156,8 +156,8 @@ type Capability struct {
 	Redact     func(proto.Message) proto.Message // for logs
 }
 
-// The eight task states (BLUEPRINT §5.1) and the twelve task_event types
-// (§5.2). Both vocabularies are protocol, not implementation detail: the
+// The eight task states (BLUEPRINT §5.1) and the thirteen task_event types
+// (§5.2's twelve plus HELD, disclosed in §21). Both vocabularies are protocol, not implementation detail: the
 // states are the CHECK constraint in the tasks table and the event types are
 // what Watch consumers branch on, so store/, sched/ and worker/ must all spell
 // them identically or a typo produces an event nothing ever matches.
@@ -185,6 +185,12 @@ const (
 	EventResumed      = "RESUMED"
 	EventCancelled    = "CANCELLED"
 	EventLeaseExpired = "LEASE_EXPIRED"
+	// EventHeld is the thirteenth, added in phase 1 stage 1 (§21): §7 and §8.5
+	// refuse a task at admission and leave it pending with the reason on the
+	// row, and with no journal row for it a caller watching the task saw
+	// nothing at all happen. It is not a state change — the task is still
+	// pending — which is why none of §5.2's twelve fit.
+	EventHeld = "HELD"
 )
 
 // TaskEvent is one row of a task's journal, replayed by Watch.
