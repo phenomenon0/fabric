@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
 )
@@ -130,21 +131,6 @@ matrix:
 	}
 }
 
-// chatRequest is the OpenAI body this stub decodes. adapters/openai owns the
-// production copy and keeps it unexported: the shape asserted here is the
-// contract llama-swap is sent, not that package's internals, and a test that
-// forced them to be exported would widen an adapter's API for a stub.
-type chatRequest struct {
-	Model     string        `json:"model"`
-	Messages  []chatMessage `json:"messages"`
-	MaxTokens uint32        `json:"max_tokens"`
-}
-
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
 // swap is a stand-in llama-swap: /running says what is resident and
 // /v1/chat/completions answers in the OpenAI shape. It records the request
 // bodies, because "the handler POSTs the model name" is the one thing that
@@ -153,7 +139,7 @@ type swap struct {
 	*httptest.Server
 	mu     sync.Mutex
 	ready  []string
-	asked  []chatRequest
+	asked  []openaiwire.ChatRequest
 	status int
 }
 
@@ -179,7 +165,7 @@ func newSwap(t *testing.T, ready ...string) *swap {
 		json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		var req chatRequest
+		var req openaiwire.ChatRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -209,7 +195,7 @@ func newSwap(t *testing.T, ready ...string) *swap {
 	return s
 }
 
-func (s *swap) lastAsk(t *testing.T) chatRequest {
+func (s *swap) lastAsk(t *testing.T) openaiwire.ChatRequest {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()

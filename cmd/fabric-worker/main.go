@@ -38,6 +38,21 @@ type opts struct {
 	oaiVRAM  int64
 }
 
+// adapter is one entry of the registry: what it serves, and how it registers.
+//
+// serves is declared rather than discovered because the clash it guards against
+// happens at Register time and is invisible afterwards: worker.RegisterAll
+// replaces every capability of a name AND its handler, so a worker started with
+// two llm.generate adapters advertises only the second one's models and routes
+// every call to the second one's backend — and each adapter's own residency
+// ticker republishes, so the advert and the handler flap between the two
+// backends every few seconds. §6's advert is a statement about this node, and a
+// node cannot serve one capability name from two servers.
+type adapter struct {
+	serves   []string
+	register func(context.Context, *fabric.Fabric, opts) error
+}
+
 // adapters is the registry -adapters names. An adapter registers itself
 // against the Fabric; it is not a cap+handler pair, because §8.2's llama-swap
 // adapter advertises one capability per model and republishes the set on a
@@ -46,8 +61,8 @@ type opts struct {
 // ponytail: three entries. §11's others (comfy, shell, fleet) are separate
 // packages that will register the same way; an empty registry with a plugin
 // loader would be scaffolding for code nobody has written.
-var adapters = map[string]func(context.Context, *fabric.Fabric, opts) error{
-	"echo": func(_ context.Context, f *fabric.Fabric, _ opts) error {
+var adapters = map[string]adapter{
+	"echo": {serves: []string{"echo"}, register: func(_ context.Context, f *fabric.Fabric, _ opts) error {
 		return fabric.Provide(f, fabric.Capability{
 			Name:       "echo",
 			Requires:   fabric.Resources{"cpu_milli": 100},
@@ -55,13 +70,13 @@ var adapters = map[string]func(context.Context, *fabric.Fabric, opts) error{
 		}, func(_ context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
 			return in, nil
 		})
-	},
-	"llamaswap": func(ctx context.Context, f *fabric.Fabric, o opts) error {
+	}},
+	"llamaswap": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return llamaswap.Register(ctx, f, llamaswap.Config{URL: o.swapURL, ConfigPath: o.swapConf})
-	},
-	"openai": func(ctx context.Context, f *fabric.Fabric, o opts) error {
+	}},
+	"openai": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM})
-	},
+	}},
 }
 
 // pick resolves the -adapters list to registry names, in the order given. A
@@ -72,13 +87,23 @@ var adapters = map[string]func(context.Context, *fabric.Fabric, opts) error{
 // empty one is not a worker.
 func pick(names string) ([]string, error) {
 	var out []string
+	by := map[string]string{} // capability name -> the adapter that claimed it
 	for _, name := range strings.Split(names, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		if _, ok := adapters[name]; !ok {
+		a, ok := adapters[name]
+		if !ok {
 			return nil, fmt.Errorf("unknown adapter %q", name)
+		}
+		for _, cap := range a.serves {
+			if first, dup := by[cap]; dup {
+				return nil, fmt.Errorf("adapters %s and %s both provide %s; one worker can serve only "+
+					"one backend per capability, so the second registration would replace the first's "+
+					"models and its handler", first, name, cap)
+			}
+			by[cap] = name
 		}
 		out = append(out, name)
 	}
@@ -135,6 +160,21 @@ func parseResources(s string) (fabric.Resources, error) {
 	return out, nil
 }
 
+// vramBytes reads -openai.vram through -resources' parser, because it is the
+// same quantity: a knob that took 16GiB in one flag and raw bytes in its
+// sibling is a 16-byte reservation at best and a 1.6 GiB over-book at worst.
+// Empty is 0 = unknown, which §15's mlx row (unified memory) relies on.
+func vramBytes(s string) (int64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	r, err := parseResources("vram_bytes=" + s)
+	if err != nil {
+		return 0, fmt.Errorf("-openai.vram: %w", err)
+	}
+	return r["vram_bytes"], nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "fabric-worker:", err)
@@ -185,13 +225,18 @@ func run() error {
 		total[k] = v
 	}
 
-	var oaiBytes int64
-	if *oaiVRAM != "" {
-		r, err := parseResources("vram_bytes=" + *oaiVRAM)
-		if err != nil {
-			return fmt.Errorf("-openai.vram: %w", err)
-		}
-		oaiBytes = r["vram_bytes"]
+	oaiBytes, err := vramBytes(*oaiVRAM)
+	if err != nil {
+		return err
+	}
+	// A per-call reservation against capacity the node never declared is a node
+	// §8's filter refuses every task on: the filter reads a missing key as
+	// zero, so this worker would come up healthy, heartbeat, advertise its
+	// models and never be placed on. Caught here rather than left to look like
+	// a placement bug.
+	if oaiBytes > 0 && total["vram_bytes"] == 0 {
+		return fmt.Errorf("-openai.vram reserves %d bytes per call but -resources declares no vram_bytes, "+
+			"so placement would refuse every llm.generate on this node", oaiBytes)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -220,7 +265,7 @@ func run() error {
 	o := opts{swapURL: *swapURL, swapConf: *swapConf,
 		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes}
 	for _, name := range chosen {
-		if err := adapters[name](ctx, f, o); err != nil {
+		if err := adapters[name].register(ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)
 		}
 	}

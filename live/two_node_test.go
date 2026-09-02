@@ -221,12 +221,27 @@ func setup(t *testing.T) *fleet {
 	// of its 15 s (cold ssh, a wifi wake — the reason sshTimeout is 30 s), and
 	// under a shared deadline that left omen a second to appear and failed the
 	// suite on omen for a delay that was the Mac's.
-	fl.macModel = fl.advertised(t, "depths-mac", 15*time.Second, func() string { return fl.mac.Log(t) })
-	fl.omenModel = fl.advertised(t, "omen", 15*time.Second, fl.omenWorkerLog)
+	var omenAll []string
+	fl.macModel, _ = fl.advertised(t, "depths-mac", 15*time.Second, func() string { return fl.mac.Log(t) })
+	fl.omenModel, omenAll = fl.advertised(t, "omen", 15*time.Second, fl.omenWorkerLog)
 	if fl.macModel == fl.omenModel {
 		t.Fatalf("both nodes advertise %q; the placement assertion cannot tell them apart", fl.macModel)
 	}
-	t.Logf("fleet: depths-mac=%s omen=%s", fl.macModel, fl.omenModel)
+	// Not just the resident names: the constrained half of the placement batch
+	// selects with Attr("model", ...) alone, and omen advertises an instance per
+	// configured model — the six cold ones included. If llama-swap is ever
+	// configured with the id the mlx server serves, a task constrained to
+	// macModel has two candidates, the crash sub-test re-places its batch onto
+	// omen after the kill (paying a 40-60 s swap), and this suite reports the
+	// fleet's config as "placement ignored the constraint".
+	for _, m := range omenAll {
+		if m == fl.macModel {
+			t.Fatalf("omen advertises an llm.generate instance for %q as well (its models: %v), so a "+
+				"submit constrained to depths-mac's model has two candidates and this suite cannot "+
+				"attribute a placement to a node", fl.macModel, omenAll)
+		}
+	}
+	t.Logf("fleet: depths-mac=%s omen=%s (omen also offers %v cold)", fl.macModel, fl.omenModel, omenAll)
 	return fl
 }
 
@@ -246,9 +261,33 @@ func (fl *fleet) placement(t *testing.T) {
 			ids = append(ids, id)
 		}
 	}
+	// The batch above can only exercise §8's *filter*: macModel and omenModel
+	// each match a capability on exactly one worker, so scoring never chooses
+	// between candidates and §8.1's +50 for `loaded` contributes nothing to the
+	// result. §17 row 2a's criterion is about preference — tasks whose model is
+	// resident land on the resident node — so it needs submits that name no
+	// model at all: both workers are candidates, and each has to run the model
+	// it advertised with loaded=true rather than one of the six cold instances
+	// llama-swap also offers (which would be a real 40-60 s weight swap).
+	const free = 10
+	loose := fl.submitAny(t, free, maxTokens, prompt)
+	ids = append(ids, loose...)
+
 	started := time.Now()
-	fl.awaitAll(t, ids, 10*time.Minute)
+	fl.awaitAll(t, ids, drainBudget)
 	t.Logf("placement: %d tasks finished in %.1fs", len(ids), time.Since(started).Seconds())
+
+	split := map[string]int{}
+	for _, id := range loose {
+		o := fl.outcome(t, id)
+		split[o.node]++
+		if o.model != fl.modelOf(o.node) {
+			t.Errorf("an unconstrained task ran %s on %s, which advertised %s as its resident model: "+
+				"§8 stopped preferring the loaded instance, so this placement paid a weight swap for "+
+				"work that had a warm model to land on", o.model, o.node, fl.modelOf(o.node))
+		}
+	}
+	t.Logf("placement: %d unconstrained tasks split %v, each on its node's resident model", free, split)
 
 	type agg struct {
 		done   int
@@ -259,6 +298,9 @@ func (fl *fleet) placement(t *testing.T) {
 	}
 	by := map[string]*agg{}
 	for _, id := range ids {
+		if _, constrained := want[string(id)]; !constrained {
+			continue // the unconstrained batch, checked above
+		}
 		o := fl.outcome(t, id)
 		if o.node != want[string(id)] {
 			t.Errorf("task %s asked for model %s and ran on %s, not %s: placement ignored the constraint",
@@ -306,8 +348,15 @@ func (fl *fleet) placement(t *testing.T) {
 		// can be told from one that is really "this node is slow".
 		wall := float64(a.last-a.first) / 1000
 		busy := float64(a.runMS) / 1000
-		t.Logf("placement: node=%s completed=%d wall=%.1fs busy=%.1fs busy/wall=%.0f%% completion_tokens=%d tok/s=%.1f",
-			node, a.done, wall, busy, 100*busy/wall, a.tokens, float64(a.tokens)/busy)
+		// Two different quantities, so they get two names: tok/s_stream is what
+		// one generation runs at (tokens over the summed per-task spans) and
+		// tok/s_node is what the node produced (tokens over its own window).
+		// They differ by the node's concurrency — depths-mac runs 4 at a time,
+		// omen's llama-swap is -np 1 — and §17 row 2b's "per-node tok/s" is the
+		// second one.
+		t.Logf("placement: node=%s completed=%d wall=%.1fs busy=%.1fs busy/wall=%.0f%% completion_tokens=%d tok/s_stream=%.1f tok/s_node=%.1f",
+			node, a.done, wall, busy, 100*busy/wall, a.tokens,
+			float64(a.tokens)/busy, float64(a.tokens)/wall)
 		if a.tokens == 0 {
 			t.Errorf("%s reported no completion tokens at all; the usage §8.5 prices work with is missing", node)
 		}
@@ -327,6 +376,11 @@ func (fl *fleet) crash(t *testing.T) {
 	fl.awaitRunning(t, ids, 3, 90*time.Second)
 
 	pid := fl.mac.Pid(t)
+	// The worker_id, not the node name: §5.2 makes it "<node>/<boot_id>" so a
+	// restarted process is a different worker. Read before the kill, because
+	// after it the only trace of which process held these attempts is the
+	// ASSIGNED events it is named in.
+	doomed := fl.assignedWorkers(t, ids, "depths-mac")
 	// The ids in flight at the instant of the kill, so a batch that finished
 	// during the ssh round trip is reported as this test missing its window
 	// rather than as the coordinator failing to reap.
@@ -367,8 +421,14 @@ func (fl *fleet) crash(t *testing.T) {
 		t.Errorf("a lease was reaped %.1fs after the kill, sooner than the %s a live worker is guaranteed",
 			reap.Seconds(), floor)
 	}
-	if ceil := sched.LeaseTTL + 2*sched.CycleEvery; reap > ceil {
-		t.Errorf("the first reap took %.1fs, past the %s §16 budgets for lease expiry plus a cycle",
+	// §17 row 1's own number — "kill -9 mid-task => task re-eligible in <= 35 s"
+	// — and not LeaseTTL+2*CycleEvery (40 s), which is the looser arithmetic
+	// bound. sched/redteam_test.go enforces 35 s on an injected clock; this is
+	// the same rule against real hardware, and a coordinator that regressed to
+	// 38 s would pass the arithmetic bound while violating the written
+	// criterion.
+	if ceil := 35 * time.Second; reap > ceil {
+		t.Errorf("the first reap took %.1fs, past §17 row 1's %s for a killed node's work to be re-eligible",
 			reap.Seconds(), ceil)
 	}
 
@@ -386,8 +446,24 @@ func (fl *fleet) crash(t *testing.T) {
 			drop.Seconds(), sched.WorkerDeadAfter)
 	}
 
+	// The assertion the drop-out timing above cannot make. watchDead recomputes
+	// §8's own filter predicate over the same heartbeat column, so once the
+	// process is dead its result is arithmetic: it proves the process stopped,
+	// which the reap already proves, not that the coordinator stopped offering
+	// it work. This does — a dead advert left as a placement candidate shows up
+	// as an ASSIGNED naming a worker_id that had already gone stale.
+	if len(doomed) == 0 {
+		t.Fatalf("no ASSIGNED event names a depths-mac worker for the batch, so this sub-test cannot " +
+			"tell whether the dead worker stopped being a placement candidate")
+	}
 	fl.mac.Start(t, fl.macArgs...)
-	fl.awaitAll(t, ids, 10*time.Minute)
+	fl.awaitAll(t, ids, drainBudget)
+
+	if n := fl.assignedAfter(t, ids, doomed, deadAt); n > 0 {
+		t.Errorf("%d task(s) were assigned to %v after it stopped heartbeating at %s: §6 gives a worker "+
+			"%s to be counted dead, and placement went on choosing this one",
+			n, doomed, deadAt.Format(time.RFC3339), sched.WorkerDeadAfter)
+	}
 
 	reaped, inflightReaped := 0, 0
 	was := map[fabric.TaskID]bool{}
@@ -449,19 +525,23 @@ func (fl *fleet) stall(t *testing.T) {
 	// anything was written between the two reads.
 	before := fl.mac.LogSize(t)
 	inflight := fl.runningIDs(t, ids)
+	// Before the signal, not after: a t.Fatal on the far side of a SIGSTOP
+	// leaves the worker frozen, and Host.Stop's SIGTERM cannot be delivered to
+	// a stopped process — cleanup would burn its whole liveness loop and only
+	// the SIGKILL fallback would reap it.
+	if len(inflight) == 0 {
+		t.Fatalf("nothing was running on depths-mac when the freeze was about to land, so no attempt "+
+			"was holding a lease to lose and the late-Complete path was never entered; the batch of "+
+			"%d had already drained", n)
+	}
 	fl.mac.Signal(t, "STOP")
 	frozen := sched.LeaseTTL + sched.CycleEvery + 5*time.Second
 	t.Logf("stall: SIGSTOP sent to the depths-mac worker, %d task(s) in flight: %v; holding it for %s",
 		len(inflight), inflight, frozen)
-	if len(inflight) == 0 {
-		t.Fatalf("nothing was running on depths-mac when the freeze landed, so no attempt was "+
-			"holding a lease to lose and the late-Complete path was never entered; the batch of "+
-			"%d had already drained", n)
-	}
 	time.Sleep(frozen)
 	fl.mac.Signal(t, "CONT")
 
-	fl.awaitAll(t, ids, 10*time.Minute)
+	fl.awaitAll(t, ids, drainBudget)
 
 	tail := fl.mac.LogFrom(t, before)
 	stalled := 0
@@ -506,7 +586,14 @@ func leaseLost(log, id string) bool {
 		if !strings.Contains(line, id) {
 			continue
 		}
-		if strings.Contains(line, "LEASE_LOST") || strings.Contains(line, "no longer holds") {
+		// Both intended sites, and only those: worker.go's pre-drop ("no longer
+		// holds") and a Complete the coordinator's fence refused. Not any line
+		// carrying the code — "fabric/worker: start" also logs a LEASE_LOST when
+		// store.Start refuses a *fresh* attempt whose epoch has already moved,
+		// which is a benign race in the re-placement storm after a 45 s freeze
+		// and is not the late Complete this sub-test exists to catch.
+		if strings.Contains(line, "no longer holds") ||
+			(strings.Contains(line, "fabric/worker: complete") && strings.Contains(line, "LEASE_LOST")) {
 			return true
 		}
 	}
@@ -580,11 +667,37 @@ func (fl *fleet) submit(t *testing.T, model string, n, tokens int, ask string) [
 	return ids
 }
 
+// submitAny is submit without the model constraint: no Attr and no Model on the
+// body, so §8 filters nothing out and both nodes are candidates. What the task
+// runs on is then entirely score() and sched.CapOf's residency preference, and
+// the adapter answers with the instance placement reserved (Invariant XI), so
+// the reply's model names the capability §8 actually chose.
+func (fl *fleet) submitAny(t *testing.T, n, tokens int, ask string) []fabric.TaskID {
+	t.Helper()
+	ids := make([]fabric.TaskID, 0, n)
+	for i := 0; i < n; i++ {
+		id, err := fabric.Submit(context.Background(), fl.f, "llm.generate",
+			&fabricv0.GenerateRequest{
+				Messages:  []*fabricv0.ChatMessage{{Role: "user", Content: ask}},
+				MaxTokens: uint32(tokens),
+			}, fabric.Queue(liveQueue))
+		if err != nil {
+			t.Fatalf("unconstrained submit %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // advertised is the model a node says it is holding, read from the advert in
 // the ledger. Polled rather than assumed: a worker's first heartbeat is a
 // round trip away, and hardcoding the name would make the placement assertion
 // a tautology.
-func (fl *fleet) advertised(t *testing.T, node string, budget time.Duration, logs func() string) string {
+// The second return is every llm.generate model in that advert, loaded or not:
+// omen's llama-swap advertises one instance per configured model and only one of
+// them is resident, and setup has to know the cold names to tell a two-node
+// placement assertion from a one-node one.
+func (fl *fleet) advertised(t *testing.T, node string, budget time.Duration, logs func() string) (string, []string) {
 	t.Helper()
 	deadline := time.Now().Add(budget)
 	for {
@@ -597,10 +710,19 @@ func (fl *fleet) advertised(t *testing.T, node string, budget time.Duration, log
 			if err := proto.Unmarshal(blob, &ad); err != nil {
 				t.Fatalf("%s advert: %v", node, err)
 			}
+			var all []string
+			loaded := ""
 			for _, c := range ad.GetCaps() {
-				if c.GetName() == "llm.generate" && c.GetAttrs()["loaded"] == "true" {
-					return c.GetAttrs()["model"]
+				if c.GetName() != "llm.generate" {
+					continue
 				}
+				all = append(all, c.GetAttrs()["model"])
+				if c.GetAttrs()["loaded"] == "true" && loaded == "" {
+					loaded = c.GetAttrs()["model"]
+				}
+			}
+			if loaded != "" {
+				return loaded, all
 			}
 		} else if err != sql.ErrNoRows {
 			t.Fatalf("reading %s's advert: %v", node, err)
@@ -624,7 +746,11 @@ type outcome struct {
 	assignedAt, completedAt int64
 	runMS                   int64
 	tokens                  uint32
-	expired                 int
+	// model is the model the worker says it ran, which is the capability
+	// instance §8 reserved (Invariant XI) rather than the one the body asked
+	// for. It is the only evidence in the ledger of *which* instance won.
+	model   string
+	expired int
 	// attempts is how many times the task was handed to a worker. It is not
 	// derivable from expired: a task can be re-assigned without a lease ever
 	// expiring (a worker that returns a retryable error gives it straight
@@ -715,12 +841,25 @@ func (fl *fleet) outcome(t *testing.T, id fabric.TaskID) outcome {
 	if err := proto.Unmarshal(result, &reply); err != nil {
 		t.Fatalf("task %s reply: %v", id, err)
 	}
-	o.tokens = reply.GetUsage().GetCompletionTokens()
+	o.tokens, o.model = reply.GetUsage().GetCompletionTokens(), reply.GetModel()
 	if o.tokens == 0 {
 		t.Errorf("task %s succeeded reporting zero completion tokens; nothing was actually generated", id)
 	}
 	return o
 }
+
+// drainBudget is every awaitAll's ceiling, and it is set against the suite's
+// own `-timeout 25m` rather than against how long a batch might plausibly take.
+// A go-test timeout is a panic in the test binary and t.Cleanup does NOT run,
+// so the two cleanups this suite depends on — mac.Stop/mac.Idle and
+// startLocal's SIGTERM — never fire, and a hang leaves a fabric-worker running
+// on depths-mac and on omen against the brief's "leave both hosts clean, even
+// on failure". Every declared ceiling in this file has to sum to less than 25 m
+// for a hang to fail *inside* the harness, through awaitAll's own t.Fatal with
+// the state histogram. Three of these plus setup's ~2.5 min, crash's 90 s +
+// 65 s + 60 s and stall's 90 s + 45 s comes to about 19 min. Four minutes is
+// still ~3x the slowest drain measured on this fleet (placement, ~80 s).
+const drainBudget = 4 * time.Minute
 
 // awaitAll waits for every task to reach a terminal state.
 func (fl *fleet) awaitAll(t *testing.T, ids []fabric.TaskID, budget time.Duration) {
@@ -790,6 +929,52 @@ func (fl *fleet) runningIDs(t *testing.T, ids []fabric.TaskID) []fabric.TaskID {
 		out = append(out, fabric.TaskID(id))
 	}
 	return out
+}
+
+// assignedWorkers is every worker_id on `node` the ledger has already handed
+// one of these tasks to. json_extract rather than a scan in Go because the
+// payload is the coordinator's own JSON and the column is what a human debugging
+// this would query.
+func (fl *fleet) assignedWorkers(t *testing.T, ids []fabric.TaskID, node string) []string {
+	t.Helper()
+	in, args := inClause(ids)
+	rows, err := fl.db.Query(`SELECT DISTINCT json_extract(payload_json,'$.worker') FROM task_events
+		WHERE task_id IN `+in+` AND type='ASSIGNED'`, args...)
+	if err != nil {
+		t.Fatalf("listing assigned workers: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var w sql.NullString
+		if err := rows.Scan(&w); err != nil {
+			t.Fatalf("listing assigned workers: %v", err)
+		}
+		if w.Valid && strings.HasPrefix(w.String, node+"/") {
+			out = append(out, w.String)
+		}
+	}
+	return out
+}
+
+// assignedAfter counts the assignments any of these workers received after t0 —
+// zero is the claim, and anything else is placement using an advert §6 had
+// already aged out.
+func (fl *fleet) assignedAfter(t *testing.T, ids []fabric.TaskID, workers []string, t0 time.Time) int {
+	t.Helper()
+	in, args := inClause(ids)
+	q := make([]string, len(workers))
+	for i, w := range workers {
+		q[i], args = "?", append(args, w)
+	}
+	args = append(args, t0.UnixMilli())
+	var n int
+	if err := fl.db.QueryRow(`SELECT count(*) FROM task_events WHERE task_id IN `+in+
+		` AND type='ASSIGNED' AND json_extract(payload_json,'$.worker') IN (`+strings.Join(q, ",")+
+		`) AND ts > ?`, args...).Scan(&n); err != nil {
+		t.Fatalf("counting late assignments: %v", err)
+	}
+	return n
 }
 
 // awaitEvent returns when one of the tasks first records an event of the given

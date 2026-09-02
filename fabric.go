@@ -20,6 +20,7 @@ import (
 	"github.com/phenomenon0/fabric/bus/inproc"
 	"github.com/phenomenon0/fabric/cell"
 	"github.com/phenomenon0/fabric/internal/fp"
+	"github.com/phenomenon0/fabric/internal/telemetry"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
@@ -558,6 +559,12 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	f.coord.Ingest(len(payload))
 	id, _, err := f.st.Submit(f.cfg.Now(), store.Submission{
 		Queue: spec.Queue, Capability: cap, Scope: spec.Scope, Attrs: spec.Attrs,
+		// §10's carrier, taken from the caller's context here because this is
+		// the last point at which it exists: placement runs on the
+		// coordinator's own goroutine minutes later, so a trace not written
+		// with the row is a task that starts a new one on whichever node runs
+		// it.
+		Trace:    telemetry.Inject(ctx),
 		Requires: requires, RequestFP: adv.GetRequestFp(), Request: payload, RequestRef: ref,
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),

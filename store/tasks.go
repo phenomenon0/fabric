@@ -46,6 +46,11 @@ type Task struct {
 	Result         []byte
 	ResultRef      string
 	Error          *fabricv0.Error
+	// Trace is §10's OTel carrier as the submitter left it. It rides the row
+	// rather than the wire because Submit and Assign are minutes apart: the
+	// caller's span context has to survive in the ledger for placement to put
+	// it back on the Envelope the worker receives.
+	Trace map[string]string
 }
 
 // Submission is what Submit inserts. The coordinator fills Requires, Idempotent
@@ -67,6 +72,8 @@ type Submission struct {
 	MaxAttempts    int64
 	NotBefore      time.Time
 	Deadline       time.Time
+	// Trace is the caller's OTel carrier at Submit (§10), nil when untraced.
+	Trace map[string]string
 	// BlockReason non-empty submits the task straight into `blocked` instead
 	// of `pending`: §14's approval gate, which is a decision about the task
 	// before anything runs. It is a column and not a separate statement
@@ -79,13 +86,13 @@ type Submission struct {
 const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request,
 	request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
 	block_reason, attempt, max_attempts, lease_owner, lease_epoch, lease_until, reserved_json, not_before,
-	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json`
+	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (*Task, error) {
 	var t Task
-	var attrs, requires, inputs string
+	var attrs, requires, inputs, trace string
 	var reqRef, idem, block, owner, resRef, reserved, errJSON sql.NullString
 	var leaseUntil, notBefore, deadline, finalized sql.NullInt64
 	var created, updated int64
@@ -93,7 +100,7 @@ func scanTask(row scanner) (*Task, error) {
 	err := row.Scan(&t.ID, &t.Queue, &t.Capability, &t.Scope, &attrs, &requires, &t.RequestFP, &t.Request,
 		&reqRef, &inputs, &idem, &idempotent, &t.Priority, &t.EstCostMicro, &t.CostMicro, &t.State,
 		&block, &t.Attempt, &t.MaxAttempts, &owner, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
-		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON)
+		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace)
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +111,9 @@ func scanTask(row scanner) (*Task, error) {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(inputs), &t.Inputs); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(trace), &t.Trace); err != nil {
 		return nil, err
 	}
 	if reserved.Valid {
@@ -181,6 +191,16 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 	if err != nil {
 		return "", false, err
 	}
+	// '{}' and not NULL for an untraced submit: the column is NOT NULL, and
+	// scanTask unmarshals it unconditionally.
+	trace := "{}"
+	if len(sub.Trace) > 0 {
+		b, err := json.Marshal(sub.Trace)
+		if err != nil {
+			return "", false, err
+		}
+		trace = string(b)
+	}
 	maxAttempts := sub.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = 3
@@ -211,14 +231,14 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 	row := tx.QueryRow(`INSERT INTO tasks
 		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request, request_ref,
 		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, block_reason, attempt,
-		   max_attempts, not_before, deadline, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)
+		   max_attempts, not_before, deadline, created_at, updated_at, trace_json)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)
 		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING task_id`,
 		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, sub.RequestFP, sub.Request,
 		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
 		sub.EstCostMicro, state, strOrNil(sub.BlockReason), maxAttempts,
-		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now))
+		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now), trace)
 	err = row.Scan(&id)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

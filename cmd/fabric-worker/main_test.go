@@ -22,6 +22,13 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 		{"whitespace and a trailing comma", " echo , ", 1, ""},
 		{"the two real ones", "echo,llamaswap", 2, ""},
 		{"the pair depths-mac runs", "echo,openai", 2, ""},
+		// Both names are in the registry, and both provide llm.generate:
+		// worker.RegisterAll replaces every capability of a name and its
+		// handler, so this list would advertise only openai's models while
+		// llamaswap's residency ticker kept republishing its own — the advert
+		// and the handler flapping between two backends every few seconds, and
+		// every call landing on whichever one published last.
+		{"two providers of one capability", "llamaswap,openai", 0, "llm.generate"},
 		{"a typo", "eco", 0, "eco"},
 		{"one good name and one typo", "echo,olama", 0, "olama"},
 		{"empty", "", 0, "advertise nothing"},
@@ -46,6 +53,39 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 			}
 			if got[0] != "echo" {
 				t.Errorf("adapter is %q, want echo", got[0])
+			}
+		})
+	}
+}
+
+// -openai.vram is the same quantity as -resources' vram_bytes and has to be
+// read by the same parser: the flag changed from raw bytes to a suffixed string
+// in this stage, and "16GiB" read as 16 bytes is a reservation that fits on
+// every node and books nothing.
+func TestOpenAIVRAMFlagTakesTheSameSuffixesAsResources(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		want  int64
+		wantE string
+	}{
+		{in: "", want: 0}, // unknown: §15's mlx row is unified memory
+		{in: "16GiB", want: 16 << 30},
+		{in: "8192", want: 8192},
+		{in: "16GB", wantE: "unknown unit"},
+	} {
+		t.Run(c.in, func(t *testing.T) {
+			got, err := vramBytes(c.in)
+			if c.wantE != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantE) {
+					t.Fatalf("vramBytes(%q) = %d, %v, want an error naming %q", c.in, got, err, c.wantE)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("vramBytes(%q) = %v", c.in, err)
+			}
+			if got != c.want {
+				t.Errorf("vramBytes(%q) = %d, want %d", c.in, got, c.want)
 			}
 		})
 	}

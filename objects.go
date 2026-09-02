@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/phenomenon0/fabric/internal/telemetry"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
@@ -124,5 +125,9 @@ func (f *Fabric) envelope(ctx context.Context, kind fabricv0.Kind, cap string, i
 		Id:   store.NewID(f.cfg.Now()),
 		Kind: kind, Capability: cap, Payload: payload, PayloadRef: ref,
 		Caller: f.w.ID(),
+		// §10: the command lane's send half of the propagator. A Do is
+		// synchronous, so the caller's span is still open while the handler
+		// runs on the other node — joining it is the whole point.
+		Trace: telemetry.Inject(ctx),
 	}, nil
 }

@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/telemetry"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
@@ -450,7 +451,7 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 			Code: "SCHEMA_MISMATCH", Message: "undecodable command envelope for " + name,
 		}}
 	default:
-		ctx := WithCallID(w.ctx, env.GetId())
+		ctx := WithCallID(telemetry.Extract(w.ctx, env.GetTrace()), env.GetId())
 		if timeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -965,7 +966,10 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 // the ACK and the first line of the handler still finds the task.
 func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	cost := &costSink{}
-	base := WithCallEpoch(WithCallID(w.ctx, a.GetTaskId()), a.GetEpoch())
+	// §10's receive half: the handler runs under the submitter's span context,
+	// so a task submitted on one node and run on another is one trace.
+	base := telemetry.Extract(w.ctx, a.GetTask().GetTrace())
+	base = WithCallEpoch(WithCallID(base, a.GetTaskId()), a.GetEpoch())
 	base = context.WithValue(context.WithValue(base, workerKey{}, w), costKey{}, cost)
 	if attrs := a.GetCapAttrs(); len(attrs) > 0 {
 		base = context.WithValue(base, placedKey{}, attrs)

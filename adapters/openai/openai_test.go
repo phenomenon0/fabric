@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/sched"
 )
 
 func quiet() *slog.Logger {
@@ -30,7 +32,7 @@ type server struct {
 	*httptest.Server
 	mu     sync.Mutex
 	models []string
-	asked  []chatRequest
+	asked  []openaiwire.ChatRequest
 	// reasoning fills reasoning_content instead of content, which is what a
 	// thinking model does when max_tokens lands mid-thought.
 	reasoning bool
@@ -55,7 +57,7 @@ func newServer(t *testing.T, models ...string) *server {
 		json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		var req chatRequest
+		var req openaiwire.ChatRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -78,7 +80,7 @@ func newServer(t *testing.T, models ...string) *server {
 	return s
 }
 
-func (s *server) lastAsk(t *testing.T) chatRequest {
+func (s *server) lastAsk(t *testing.T) openaiwire.ChatRequest {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -217,7 +219,7 @@ func TestTheHandlerPostsTheNamedModelAndReportsItsUsage(t *testing.T) {
 func TestAThinkingModelsOutputIsNotReportedAsSilence(t *testing.T) {
 	s := newServer(t, "qwen3.6-35b-a3b")
 	s.reasoning = true
-	out, err := Chat(t.Context(), s.Client(), s.URL, "qwen3.6-35b-a3b",
+	out, err := openaiwire.Chat(t.Context(), s.Client(), s.URL, "qwen3.6-35b-a3b",
 		&fabricv0.GenerateRequest{Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatalf("chat: %v", err)
@@ -260,7 +262,7 @@ func TestARequestThatContradictsThePlacedModelIsRefused(t *testing.T) {
 
 	// An unplaced call (the Command lane takes no reservation) has nothing to
 	// contradict, so the adapter picks: what the caller named, else its own.
-	if got, err := Model(ctx, "", "fallback"); err != nil || got != "fallback" {
+	if got, err := openaiwire.Model(ctx, "", "fallback"); err != nil || got != "fallback" {
 		t.Errorf("Model(unplaced, unnamed) = %q, %v; want the adapter's own choice", got, err)
 	}
 }
@@ -274,8 +276,9 @@ func TestARequestThatContradictsThePlacedModelIsRefused(t *testing.T) {
 // for adapters/llamaswap; the sibling adapter has to obey it too or the fleet
 // routes to whichever of the two lies.
 func TestADeadServerStopsClaimingItsModelsAreLoaded(t *testing.T) {
+	f := openFabric(t)
 	s := newServer(t, "qwen3.6-35b-a3b")
-	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx", Log: quiet()}, http: s.Client()}
+	a := &adapter{cfg: Config{URL: s.URL, Server: "mlx", Log: quiet()}, f: f, http: s.Client()}
 	if _, err := a.refresh(t.Context()); err != nil {
 		t.Fatalf("first list: %v", err)
 	}
@@ -313,4 +316,28 @@ func TestADeadServerStopsClaimingItsModelsAreLoaded(t *testing.T) {
 		t.Errorf("the model list was dropped along with the residency claim; the names are still what the "+
 			"server serves when it comes back, got %v", a.caps())
 	}
+
+	// caps() dropping the claim is only half of it: nothing reaches §8 until the
+	// advert is published, and poll's whole job on this tick is that publish. So
+	// take the same step poll takes and read the result the way the coordinator
+	// does — through sched.CapOf, on the advert form. A publish that silently
+	// carried the old attrs would leave this node +50 for a server that is gone.
+	if err := fabric.ProvideAll(a.f, a.caps(), a.generate); err != nil {
+		t.Fatalf("re-advertise after the give-up: %v", err)
+	}
+	got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil, nil)
+	if got.GetAttrs()["loaded"] != "false" {
+		t.Errorf("placement reads loaded=%q off the republished advert, want false",
+			got.GetAttrs()["loaded"])
+	}
+}
+
+// protoCaps is the advert form: what the worker heartbeats and what §8 filters
+// and scores. Only the two fields placement reads here.
+func protoCaps(caps []fabric.Capability) *fabricv0.Advert {
+	out := &fabricv0.Advert{}
+	for _, c := range caps {
+		out.Caps = append(out.Caps, &fabricv0.Capability{Name: c.Name, Attrs: c.Attrs})
+	}
+	return out
 }

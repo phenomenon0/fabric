@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
-	"github.com/phenomenon0/fabric/adapters/openai"
+	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -226,6 +226,7 @@ func (a *adapter) caps() []fabric.Capability {
 func (a *adapter) poll(ctx context.Context) {
 	t := time.NewTicker(refreshEvery)
 	defer t.Stop()
+	pending := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -235,11 +236,17 @@ func (a *adapter) poll(ctx context.Context) {
 			if err != nil {
 				a.log.Warn("fabric/llamaswap: residency", "url", a.cfg.URL, "err", err)
 			}
-			if !changed {
+			// pending is the retry: refresh reports a change once, on the tick
+			// it happens, so a publish that fails on that tick would leave the
+			// last residency claim on the wire until residency moved again.
+			if !changed && !pending {
 				continue
 			}
 			if err := a.provide(); err != nil {
+				pending = true
 				a.log.Error("fabric/llamaswap: re-advertise", "err", err)
+			} else {
+				pending = false
 			}
 		}
 	}
@@ -350,14 +357,14 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	if fallback == "" {
 		fallback = a.models[0].Name
 	}
-	model, err := openai.Model(ctx, in.GetModel(), fallback)
+	model, err := openaiwire.Model(ctx, in.GetModel(), fallback)
 	if err != nil {
 		return nil, err
 	}
 	// The reply names the alias placement chose, not llama.cpp's echo of the
-	// GGUF path on the serving host: openai.Chat fills it from `model` for
+	// GGUF path on the serving host: openaiwire.Chat fills it from `model` for
 	// exactly that reason.
-	out, err := openai.Chat(ctx, a.http, a.cfg.URL, model, in)
+	out, err := openaiwire.Chat(ctx, a.http, a.cfg.URL, model, in)
 	if err != nil {
 		return nil, err
 	}

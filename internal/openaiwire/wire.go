@@ -1,4 +1,11 @@
-package openai
+// Package openaiwire is the OpenAI chat wire shape and the one rule every
+// llm.generate adapter has to obey, in the place §18 puts code more than one
+// package needs. llama-swap, mlx, vllm and ollama all speak this protocol, so a
+// copy per adapter is a copy per adapter of the reasoning_content fallback, the
+// usage mapping and Invariant XI's placed-model check — and those are the
+// difference between "the model said nothing" and a caller that cannot tell a
+// stall from a refusal.
+package openaiwire
 
 import (
 	"bytes"
@@ -11,20 +18,18 @@ import (
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
-// The OpenAI wire shape, which is the only thing §15's llm.generate backends
-// have in common: llama-swap, mlx, vllm and ollama all speak it. It lives here
-// rather than once per adapter because a second copy is a second place for the
-// reasoning_content fallback and the usage mapping to drift, and those two are
-// the difference between "the model said nothing" and a caller that cannot
-// tell a stall from a refusal.
-type chatRequest struct {
+// ChatRequest is the POST body. Exported with the rest of the shape because
+// each adapter's own test stub decodes it to assert which model was asked for,
+// and a stub that redeclares the struct is the copy this package exists to
+// remove.
+type ChatRequest struct {
 	Model       string        `json:"model"`
-	Messages    []chatMessage `json:"messages"`
+	Messages    []ChatMessage `json:"messages"`
 	MaxTokens   uint32        `json:"max_tokens,omitempty"`
 	Temperature float32       `json:"temperature,omitempty"`
 }
 
-type chatMessage struct {
+type ChatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 	// Reasoning is llama.cpp's / mlx's reasoning_content, which several of this
@@ -36,10 +41,10 @@ type chatMessage struct {
 	Reasoning string `json:"reasoning_content,omitempty"`
 }
 
-type chatResponse struct {
+type ChatResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
-		Message chatMessage `json:"message"`
+		Message ChatMessage `json:"message"`
 	} `json:"choices"`
 	Usage struct {
 		PromptTokens     uint32 `json:"prompt_tokens"`
@@ -58,9 +63,9 @@ type chatResponse struct {
 // exactly the case another attempt may survive; a 4xx is not, because asking
 // again with the same body gets the same answer.
 func Chat(ctx context.Context, hc *http.Client, base, model string, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
-	body := chatRequest{Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature()}
+	body := ChatRequest{Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature()}
 	for _, m := range in.GetMessages() {
-		body.Messages = append(body.Messages, chatMessage{Role: m.GetRole(), Content: m.GetContent()})
+		body.Messages = append(body.Messages, ChatMessage{Role: m.GetRole(), Content: m.GetContent()})
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -83,7 +88,7 @@ func Chat(ctx context.Context, hc *http.Client, base, model string, in *fabricv0
 			Retryable: resp.StatusCode >= 500,
 			Message:   "POST " + url + ": " + resp.Status + ": " + readLimited(resp)}
 	}
-	var out chatResponse
+	var out ChatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
 			Message: url + " reply: " + err.Error()}

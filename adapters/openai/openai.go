@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -65,6 +66,11 @@ const callTimeout = 2 * time.Minute
 // interval it polls on.
 const discoverTimeout = 5 * time.Second
 
+// Both of these have a twin in adapters/llamaswap with the same value, and
+// they stay declared per adapter on purpose: they are this backend's policy,
+// not a shared constant. What is probed differs (a model list here, residency
+// there), and the day mlx wants a slower list or a shorter patience, moving one
+// number must not change the other node's advert.
 const (
 	// refreshEvery is llamaswap's cadence, for llamaswap's reason: §6's
 	// heartbeat period is the shortest interval at which a changed advert can
@@ -135,6 +141,7 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 func (a *adapter) poll(ctx context.Context) {
 	t := time.NewTicker(refreshEvery)
 	defer t.Stop()
+	pending := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -144,11 +151,18 @@ func (a *adapter) poll(ctx context.Context) {
 			if err != nil {
 				a.cfg.Log.Warn("fabric/openai: listing models", "url", a.cfg.URL, "err", err)
 			}
-			if !changed {
+			// pending is the retry: refresh reports a change exactly once, on
+			// the tick it happens, so a publish that fails on that one tick
+			// would leave `loaded=true` on the wire for a dead server until the
+			// model list happened to move again — the failure this ticker
+			// exists to end.
+			if !changed && !pending {
 				continue
 			}
-			if err := fabric.ProvideAll(a.f, a.caps(), a.generate); err != nil {
-				a.cfg.Log.Error("fabric/openai: re-advertise", "err", err)
+			perr := fabric.ProvideAll(a.f, a.caps(), a.generate)
+			pending = perr != nil
+			if pending {
+				a.cfg.Log.Error("fabric/openai: re-advertise", "err", perr)
 			}
 		}
 	}
@@ -207,6 +221,12 @@ func (a *adapter) discover(ctx context.Context) ([]string, error) {
 			models = append(models, m.ID)
 		}
 	}
+	// Sorted because refresh compares lists with slices.Equal, which is
+	// order-sensitive, and several OpenAI-compatible servers build this
+	// document by ranging a map: an unsorted list makes `changed` true on every
+	// tick and republishes the whole advert every 5 s for a set that never
+	// moved.
+	slices.Sort(models)
 	return models, nil
 }
 
@@ -267,11 +287,11 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	// The fallback is the first advertised model: an unplaced `Do` that names
 	// none has to run something, and every model on this server is equally
 	// loaded, so there is no cheaper one to prefer.
-	model, err := Model(ctx, in.GetModel(), models[0])
+	model, err := openaiwire.Model(ctx, in.GetModel(), models[0])
 	if err != nil {
 		return nil, err
 	}
-	out, err := Chat(ctx, a.http, a.cfg.URL, model, in)
+	out, err := openaiwire.Chat(ctx, a.http, a.cfg.URL, model, in)
 	if err != nil {
 		return nil, err
 	}

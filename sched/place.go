@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -212,6 +213,10 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 				Capability: t.Capability,
 				Scope:      t.Scope,
 				SchemaFp:   t.RequestFP,
+				// §10's carrier, put back on the wire from the row Submit
+				// wrote it into: this is where the submitter's trace crosses
+				// to the node that will run the work.
+				Trace:      t.Trace,
 				Payload:    t.Request,
 				PayloadRef: t.RequestRef,
 				SentAt:     timestamppb.New(grant),
@@ -250,7 +255,17 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			// coordinator has been superseded, or the two disagree about the
 			// capability. A full ledger and a fingerprint mismatch mean the
 			// same thing here — try the next candidate.
-			c.log.Info("fabric/sched: assign refused", "task", t.ID, "worker", cd.w.ID,
+			// ADMISSION_REJECTED is the designed race and not news: the
+			// coordinator's view of a worker's ledger is one dispatch old, so
+			// on a saturated fleet every candidate refuses once per task —
+			// about one line per task in a batch — and the refusals that mean
+			// something (a fingerprint mismatch, a superseded coordinator)
+			// drown in them. Those keep Info.
+			lvl := slog.LevelInfo
+			if ack.GetError().GetCode() == "ADMISSION_REJECTED" {
+				lvl = slog.LevelDebug
+			}
+			c.log.Log(ctx, lvl, "fabric/sched: assign refused", "task", t.ID, "worker", cd.w.ID,
 				"code", ack.GetError().GetCode(), "reason", ack.GetReason())
 			// The code, not the package sentinel: the root package imports
 			// sched, so §4.2's vocabulary reaches here as a string, the same
