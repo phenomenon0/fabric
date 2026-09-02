@@ -86,18 +86,27 @@ func (Kind) EnumDescriptor() ([]byte, []int) {
 }
 
 type Envelope struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id" json:"id,omitempty"` // ULID
-	Kind          Kind                   `protobuf:"varint,2,opt,name=kind,enum=fabric.v0.Kind" json:"kind,omitempty"`
-	Capability    string                 `protobuf:"bytes,3,opt,name=capability" json:"capability,omitempty"` // or topic / stream / cell name
-	Scope         string                 `protobuf:"bytes,4,opt,name=scope" json:"scope,omitempty"`
-	SchemaFp      []byte                 `protobuf:"bytes,5,opt,name=schema_fp,json=schemaFp" json:"schema_fp,omitempty"`                                                     // blake3-256(FileDescriptorProto, deterministic)
-	TypeName      string                 `protobuf:"bytes,6,opt,name=type_name,json=typeName" json:"type_name,omitempty"`                                                     // proto full name, for debugging / protojson
-	Trace         map[string]string      `protobuf:"bytes,7,rep,name=trace" json:"trace,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // OTel MapCarrier — no adapter needed
-	Payload       []byte                 `protobuf:"bytes,8,opt,name=payload" json:"payload,omitempty"`                                                                       // <= 64 KiB inline
-	PayloadRef    string                 `protobuf:"bytes,9,opt,name=payload_ref,json=payloadRef" json:"payload_ref,omitempty"`                                               // cowrie multihash when spilled
-	Caller        string                 `protobuf:"bytes,10,opt,name=caller" json:"caller,omitempty"`                                                                        // worker_id or "user:<name>"
-	SentAt        *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=sent_at,json=sentAt" json:"sent_at,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Id         string                 `protobuf:"bytes,1,opt,name=id" json:"id,omitempty"` // ULID
+	Kind       Kind                   `protobuf:"varint,2,opt,name=kind,enum=fabric.v0.Kind" json:"kind,omitempty"`
+	Capability string                 `protobuf:"bytes,3,opt,name=capability" json:"capability,omitempty"` // or topic / stream / cell name
+	Scope      string                 `protobuf:"bytes,4,opt,name=scope" json:"scope,omitempty"`
+	SchemaFp   []byte                 `protobuf:"bytes,5,opt,name=schema_fp,json=schemaFp" json:"schema_fp,omitempty"`                                                     // blake3-256(FileDescriptorProto, deterministic)
+	TypeName   string                 `protobuf:"bytes,6,opt,name=type_name,json=typeName" json:"type_name,omitempty"`                                                     // proto full name, for debugging / protojson
+	Trace      map[string]string      `protobuf:"bytes,7,rep,name=trace" json:"trace,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // OTel MapCarrier — no adapter needed
+	Payload    []byte                 `protobuf:"bytes,8,opt,name=payload" json:"payload,omitempty"`                                                                       // <= 64 KiB inline
+	PayloadRef string                 `protobuf:"bytes,9,opt,name=payload_ref,json=payloadRef" json:"payload_ref,omitempty"`                                               // cowrie multihash when spilled
+	Caller     string                 `protobuf:"bytes,10,opt,name=caller" json:"caller,omitempty"`                                                                        // worker_id or "user:<name>"
+	SentAt     *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=sent_at,json=sentAt" json:"sent_at,omitempty"`
+	// The stream lane's two fields (BLUEPRINT §12). A stream frame is the one
+	// worker-originated write that is not a fenced statement against the task
+	// row, so the fence has to ride on the frame: stream_epoch is the attempt
+	// that produced it, and a receiver drops anything from a superseded one
+	// (§13.1 item 2, one level down). stream_end is the producer saying it
+	// finished — without it a consumer that does not know the frame count in
+	// advance (a token stream) can only wait out its own deadline.
+	StreamEpoch   uint64 `protobuf:"varint,12,opt,name=stream_epoch,json=streamEpoch" json:"stream_epoch,omitempty"`
+	StreamEnd     bool   `protobuf:"varint,13,opt,name=stream_end,json=streamEnd" json:"stream_end,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -209,6 +218,20 @@ func (x *Envelope) GetSentAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Envelope) GetStreamEpoch() uint64 {
+	if x != nil {
+		return x.StreamEpoch
+	}
+	return 0
+}
+
+func (x *Envelope) GetStreamEnd() bool {
+	if x != nil {
+		return x.StreamEnd
+	}
+	return false
+}
+
 // Error is the one error vocabulary (BLUEPRINT §4.2), on the wire and in Go.
 type Error struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -314,7 +337,7 @@ var File_fabric_v0_envelope_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_envelope_proto_rawDesc = "" +
 	"\n" +
-	"\x18fabric/v0/envelope.proto\x12\tfabric.v0\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa7\x03\n" +
+	"\x18fabric/v0/envelope.proto\x12\tfabric.v0\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe9\x03\n" +
 	"\bEnvelope\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12#\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x0f.fabric.v0.KindR\x04kind\x12\x1e\n" +
@@ -330,7 +353,10 @@ const file_fabric_v0_envelope_proto_rawDesc = "" +
 	"payloadRef\x12\x16\n" +
 	"\x06caller\x18\n" +
 	" \x01(\tR\x06caller\x123\n" +
-	"\asent_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\x06sentAt\x1a8\n" +
+	"\asent_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\x06sentAt\x12!\n" +
+	"\fstream_epoch\x18\f \x01(\x04R\vstreamEpoch\x12\x1d\n" +
+	"\n" +
+	"stream_end\x18\r \x01(\bR\tstreamEnd\x1a8\n" +
 	"\n" +
 	"TraceEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +

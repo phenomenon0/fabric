@@ -319,7 +319,12 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// running cycle would stall a worker for the length of a placement round
 	// trip to gain nothing: SQLite has one writer either way.
 	s, err := c.bus.Watch(bus.KeyWorkers(c.cell), func(key string, val []byte, gone bool) {
-		c.Ingest(len(val))
+		// Not Ingested. BytesIn is Invariant III's meter — "the coordinator is
+		// never a bulk-data pipe" — and an advert is liveness, not task data:
+		// counting it made the number a function of uptime and worker count,
+		// so §17 row 3's criterion would eventually fail on a fabric that had
+		// submitted nothing at all.
+		//
 		// A delete or purge is the prompt path: the row goes now rather than
 		// waiting out workerRetention. The key is the transport's own name for
 		// the worker, so it needs no body to trust.

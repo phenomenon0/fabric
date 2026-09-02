@@ -338,23 +338,44 @@ func full(err error) bool {
 		strings.Contains(api.Description, "maximum bytes exceeded")
 }
 
-// LimitStream is bus.Limits: it (re)declares subject as a bounded work queue.
+// LimitStream is bus.Limits: it declares subject as a bounded durable lane, or
+// binds to the one that is already there.
 //
-// WorkQueuePolicy so an acknowledged message leaves the stream — the bound has
-// to measure how far the consumer is behind, not how much has ever been sent —
-// and Discard: New so the *producer* is refused rather than the oldest frame
-// being dropped, which is the difference between Reliable/Block and
-// BestEffort/DropOldest (§12).
+// InterestPolicy and not WorkQueuePolicy: §4 names the write end Broadcast and
+// the read end "subscribe to a named flow", so a second receiver on a Reliable
+// stream must get its own copy of every frame. A work queue allows exactly one
+// filtered consumer, so the second receiver was not slower or partial — it was
+// refused at open with a raw JetStream error. Interest retention keeps a frame
+// until every consumer that existed when it was published has acked it, which
+// is the same bound measured against the slowest reader instead of the only
+// one. Discard: New keeps the refusal on the *producer* (Reliable/Block), which
+// is what separates it from BestEffort/DropOldest (§12).
+//
+// The bound is declared once and then only checked. Both ends call this — the
+// receiver has to, because a durable consumer on an undeclared subject would
+// create an unbounded stream beside it — and CreateOrUpdate would let whichever
+// end ran last silently rewrite the other's MaxMsgs, which makes Invariant V's
+// bound a property of goroutine ordering. A disagreement is ErrStreamBound.
 func (b *Bus) LimitStream(ctx context.Context, subject string, maxMsgs int) error {
 	if maxMsgs <= 0 {
 		return nil
 	}
-	s, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+	cfg := jetstream.StreamConfig{
 		Name: streamName(subject), Subjects: []string{subject},
-		Retention: jetstream.WorkQueuePolicy, Discard: jetstream.DiscardNew,
+		Retention: jetstream.InterestPolicy, Discard: jetstream.DiscardNew,
 		MaxMsgs: int64(maxMsgs),
-	})
-	if err != nil {
+	}
+	s, err := b.js.CreateStream(ctx, cfg)
+	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+		s, err = b.js.Stream(ctx, cfg.Name)
+		if err != nil {
+			return err
+		}
+		if got := s.CachedInfo().Config.MaxMsgs; got != cfg.MaxMsgs {
+			return fmt.Errorf("fabric/bus/nats: %s is bounded at %d, not %d: %w",
+				subject, got, cfg.MaxMsgs, bus.ErrStreamBound)
+		}
+	} else if err != nil {
 		return err
 	}
 	// Cached under the same key stream() uses, so a DurableSubscribe on this
@@ -364,6 +385,22 @@ func (b *Bus) LimitStream(ctx context.Context, subject string, maxMsgs int) erro
 	b.streams[subject] = s
 	b.mu.Unlock()
 	return nil
+}
+
+// RemoveStream deletes the durable lane for subject and forgets it, so a
+// per-call stream (§12: one flow per streaming task) does not outlive its call.
+// Nothing else deletes a stream, and a fabricd that has run N streaming tasks
+// would otherwise hold N streams, N consumers and N map entries for work that
+// finished hours ago.
+func (b *Bus) RemoveStream(ctx context.Context, subject string) error {
+	b.mu.Lock()
+	delete(b.streams, subject)
+	b.mu.Unlock()
+	err := b.js.DeleteStream(ctx, streamName(subject))
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		return nil
+	}
+	return err
 }
 
 // DurableSubscribe binds a named durable consumer, so a subscriber that was
@@ -389,9 +426,17 @@ func (b *Bus) DurableSubscribe(subject, consumer string, h func(bus.Msg) error) 
 		return nil, err
 	}
 	cc, err := cons.Consume(func(m jetstream.Msg) {
+		// The stream sequence travels with the message so a receiver can tell
+		// a redelivery from a new frame (bus.Msg.Seq): a handler that holds a
+		// message past AckWait — which is what a Reliable stream's
+		// backpressure does by design — gets the same frame offered again.
+		var seq uint64
+		if md, err := m.Metadata(); err == nil {
+			seq = md.Sequence.Stream
+		}
 		// Ack only on success: a handler that failed has not consumed the
 		// message, and JetStream redelivering it is the point of the lane.
-		if err := h(bus.Msg{Subject: m.Subject(), Data: m.Data()}); err == nil {
+		if err := h(bus.Msg{Subject: m.Subject(), Data: m.Data(), Seq: seq}); err == nil {
 			// A failed Ack means JetStream will redeliver a message this
 			// process has already handled — the duplicate §4.1's idempotency
 			// key exists for — and the only place that is visible.

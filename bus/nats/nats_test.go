@@ -276,8 +276,10 @@ func TestDurableReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := make(chan string, 4)
+	seqs := make(chan uint64, 4)
 	sub, err := srv.DurableSubscribe(subj, "ui", func(m bus.Msg) error {
 		got <- string(m.Data)
+		seqs <- m.Seq
 		return nil
 	})
 	if err != nil {
@@ -292,6 +294,59 @@ func TestDurableReplay(t *testing.T) {
 	}
 	if v := recv(t, got); v != "after" {
 		t.Fatalf("live = %q, want %q", v, "after")
+	}
+	// The position has to come with the message. A durable lane redelivers
+	// anything the subscriber has not acked, and a receiver whose backpressure
+	// is a handler that blocks (fabric's Reliable streams) will provoke exactly
+	// that; without the position it cannot tell the second copy of a token from
+	// a second token.
+	for want := uint64(1); want <= 2; want++ {
+		select {
+		case got := <-seqs:
+			if got != want {
+				t.Fatalf("message %d arrived at position %d; a redelivery is only recognisable "+
+					"if the position is the transport's, not a count", want, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no position reported")
+		}
+	}
+}
+
+// A stream's bound is §12's Buffer, and both ends of a flow declare it. Whoever
+// declares second must be refused rather than silently rewriting the other
+// end's depth: a bound that depends on which goroutine opened last is not a
+// bound, and Invariant V is the one thing a Reliable stream promises.
+//
+// RemoveStream is the other half: a per-call stream must not outlive its call,
+// or a fabricd accumulates one file-backed stream per streaming task it has
+// ever run until the disk decides it is done.
+func TestAStreamBoundBelongsToTheFlow(t *testing.T) {
+	srv := open(t)
+	subj := bus.SubjStream("home", "transcript.01J")
+
+	if err := srv.LimitStream(t.Context(), subj, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.LimitStream(t.Context(), subj, 8); err != nil {
+		t.Fatalf("the other end declaring the same bound: %v", err)
+	}
+	if err := srv.LimitStream(t.Context(), subj, 64); !errors.Is(err, bus.ErrStreamBound) {
+		t.Fatalf("a second, different bound = %v, want ErrStreamBound", err)
+	}
+
+	if err := srv.RemoveStream(t.Context(), subj); err != nil {
+		t.Fatalf("removing a finished stream: %v", err)
+	}
+	// Idempotent: teardown races the process that already tore it down, and a
+	// missing stream is the state the caller wanted.
+	if err := srv.RemoveStream(t.Context(), subj); err != nil {
+		t.Fatalf("removing a stream that is already gone: %v", err)
+	}
+	// And the name is free again: a new call reusing a subject is a new flow,
+	// with its own bound.
+	if err := srv.LimitStream(t.Context(), subj, 64); err != nil {
+		t.Fatalf("re-declaring a removed stream: %v", err)
 	}
 }
 

@@ -90,7 +90,7 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	}
 
 	if cfg.Objects == "" {
-		cfg.Objects = DefaultObjectDir()
+		cfg.Objects = DefaultObjectDir(cfg.Store)
 	}
 
 	f := &Fabric{cfg: cfg, bus: cfg.Bus, caps: map[string]Capability{}}
@@ -99,7 +99,7 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	// The CAS is opened before anything can be submitted or placed: §11's
 	// spill rule runs on the Submit path, and a node whose object store failed
 	// to open would truncate a large payload into a task row rather than fail.
-	obj, err := object.Open(cfg.Objects, f.bus)
+	obj, err := object.Open(cfg.Objects, objectBus(f.bus))
 	if err != nil {
 		f.cancel()
 		return nil, err
@@ -140,6 +140,20 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// objectBus decides whether the CAS publishes what it stores (§11's transfer
+// half). It does not on the in-process bus: that transport's object store is a
+// map in this process's own heap with no eviction, so an eager publish parks a
+// second full copy of every spilled payload in the coordinator's memory — 4 GB
+// resident for §17 row 3's input — for a peer that by construction does not
+// exist. Invariant VII's single-process fabric reads its spilled payloads back
+// out of the local directory it just wrote them to.
+func objectBus(b bus.Bus) bus.Bus {
+	if _, local := b.(*inproc.Bus); local {
+		return nil
+	}
+	return b
 }
 
 func (f *Fabric) Close() error {

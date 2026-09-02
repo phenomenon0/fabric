@@ -36,6 +36,16 @@ message Envelope {
   string payload_ref = 9;             // cowrie multihash when spilled
   string caller = 10;                 // worker_id or "user:<name>"
   google.protobuf.Timestamp sent_at = 11;
+
+  // The stream lane's two fields (BLUEPRINT §12). A stream frame is the one
+  // worker-originated write that is not a fenced statement against the task
+  // row, so the fence has to ride on the frame: stream_epoch is the attempt
+  // that produced it, and a receiver drops anything from a superseded one
+  // (§13.1 item 2, one level down). stream_end is the producer saying it
+  // finished — without it a consumer that does not know the frame count in
+  // advance (a token stream) can only wait out its own deadline.
+  uint64 stream_epoch = 12;
+  bool stream_end = 13;
 }
 
 // Error is the one error vocabulary (BLUEPRINT §4.2), on the wire and in Go.

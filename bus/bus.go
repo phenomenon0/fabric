@@ -52,14 +52,35 @@ var ErrFull = errors.New("fabric/bus: durable lane is full")
 // the interface cannot keep (Invariant VII).
 type Limits interface {
 	// LimitStream bounds subject at maxMsgs undelivered messages. Publishing
-	// past the bound returns ErrFull rather than growing the queue.
+	// past the bound returns ErrFull rather than growing the queue. The bound
+	// belongs to the flow and not to the end that declared it: a second
+	// declaration at a different depth is ErrStreamBound, never a silent
+	// reconfiguration of somebody else's stream.
 	LimitStream(ctx context.Context, subject string, maxMsgs int) error
+	// RemoveStream drops the durable lane for subject, with whatever it still
+	// holds. It is how a per-call stream (§12: one flow per streaming task)
+	// stops being a permanent object on the server once its call is over;
+	// removing one that is not there is not an error.
+	RemoveStream(ctx context.Context, subject string) error
 }
 
+// ErrStreamBound is a LimitStream that disagrees with the bound the durable
+// lane already has. Invariant V's bound is what decides when a producer blocks,
+// so two ends that name different depths have not agreed on the flow — and the
+// one that lost the race would otherwise be silently given the other's number.
+var ErrStreamBound = errors.New("fabric/bus: the durable lane already has a different bound")
+
 // Msg is one delivery. Reply is nil unless the message came from Request.
+//
+// Seq is the transport's own position for this message on a durable lane, and
+// 0 on a transport that has none (bus/inproc) or on a non-durable delivery. It
+// exists because a durable lane redelivers: JetStream re-offers a message whose
+// ack did not land inside AckWait, and a receiver with no way to recognise the
+// repeat hands its caller a token twice.
 type Msg struct {
 	Subject string
 	Data    []byte
+	Seq     uint64
 	Reply   func([]byte)
 }
 

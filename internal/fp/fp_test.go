@@ -31,7 +31,11 @@ var frozen = []struct {
 	msg  proto.Message
 	want string
 }{
-	{&fabricv0.Envelope{}, "5c29e65a0e98a60944471a6b51a38293b9206e43c50c7a879f174ff16fee198c"},
+	// Rotated by phase 3 round 1: Envelope gained stream_epoch / stream_end
+	// (§12's fence and its end-of-stream marker). A frame is the one
+	// worker-originated write with no fenced statement behind it, so the fence
+	// has to be on the envelope itself.
+	{&fabricv0.Envelope{}, "5722e45fd3cf77d96099936fa50f91aa3804c8beec727e1163faff6ed841773d"},
 	// Rotated by the owner's batch-renew break (§21, between phase 0 and phase 1):
 	// Renew's fields 1 and 2 changed meaning and LeaseRef / RenewAck were added,
 	// all in task.proto, which is the file Assign is declared in.
@@ -42,7 +46,9 @@ var frozen = []struct {
 	// a field added to Advert is a schema change for every message that can
 	// reach it. That is the property Invariant IX wants: a peer that disagrees
 	// about Advert must not silently agree about Assign.
-	{&fabricv0.Assign{}, "eb18154a6512ae9cf7325afa9359febbe2c7f18af1bf4a527b8d5aebbfb87a07"},
+	// Rotated once more by the Envelope fields above: task.proto imports
+	// envelope.proto too.
+	{&fabricv0.Assign{}, "d5a2a290e4aff65107a31a4a7590a28d5c4c3ead52327548115dca7c68b5a11a"},
 	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 

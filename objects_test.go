@@ -3,12 +3,18 @@ package fabric
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/bus/inproc"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
@@ -16,12 +22,17 @@ import (
 
 // openSpill is openInternal with a CAS of its own, so the objects a test writes
 // cannot be answered out of another test's directory.
-func openSpill(t *testing.T) *Fabric {
+func openSpill(t *testing.T) *Fabric { return openSpillOn(t, nil) }
+
+// openSpillOn is the same fabric on a named bus, for the tests whose subject is
+// what the transport does with a spilled payload.
+func openSpillOn(t *testing.T, b bus.Bus) *Fabric {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	dir := t.TempDir()
 	f, err := Open(ctx, Config{
 		Node:      "omen",
+		Bus:       b,
 		Store:     filepath.Join(dir, "fabric.db"),
 		Objects:   filepath.Join(dir, "objects"),
 		Resources: Resources{"cpu_milli": 4000},
@@ -98,16 +109,46 @@ func TestABigInputNeverEntersTheCoordinator(t *testing.T) {
 }
 
 // A Command has no task row at all, so the thing to prove is the other half of
-// §11: the payload does not travel on the wire either. That is not an
-// optimisation over NATS — the default max_payload is 1 MiB, so a 4 MiB Do that
-// did not spill would simply fail.
+// §11: the payload does not travel on the wire either.
+//
+// Over the embedded server, not inproc, and asserting the frame: a Command is
+// published on FABRIC_CMD, which the coordinator never subscribes to and which
+// never calls Ingest, so a BytesIn assertion here cannot fail under any
+// implementation — this test used to pass with the spill rule disabled
+// outright. NATS's default max_payload is 1 MiB, so an unspilled 4 MiB Do is
+// undeliverable, and the envelope on the wire says in one field which of the
+// two happened.
 func TestABigCommandTravelsAsAReference(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := openSpill(t)
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	f := openSpillOn(t, b)
+
+	// A second, plain subscriber on the command subject: core NATS delivers
+	// the request to every subscriber and the worker's queue-group copy still
+	// answers it, so this reads the wire without standing in the way of it.
+	seen := make(chan *fabricv0.Envelope, 4)
+	sub, err := b.Subscribe(bus.SubjCmd("home", "test.echo"), "", func(m bus.Msg) {
+		var e fabricv0.Envelope
+		if err := proto.Unmarshal(m.Data, &e); err == nil {
+			select {
+			case seen <- &e:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
 
 	payload := bytes.Repeat([]byte("x"), 4<<20)
-	before := f.coord.BytesIn()
 	out, err := Do[*fabricv0.Envelope](ctx, f, "test.echo", &fabricv0.Envelope{Id: "cmd", Payload: payload})
 	if err != nil {
 		t.Fatalf("do: %v", err)
@@ -115,8 +156,55 @@ func TestABigCommandTravelsAsAReference(t *testing.T) {
 	if !bytes.Equal(out.GetPayload(), payload) {
 		t.Fatalf("command returned %d bytes, want %d", len(out.GetPayload()), len(payload))
 	}
-	if got := f.coord.BytesIn() - before; got >= object.MaxInline {
-		t.Errorf("a Command put %d bytes through the coordinator; it has no task row to put them in", got)
+	select {
+	case e := <-seen:
+		if len(e.GetPayload()) != 0 || !object.Valid(e.GetPayloadRef()) {
+			t.Errorf("the command carried %d payload bytes and ref %q; §11 puts an address on the wire "+
+				"and the bytes in the CAS", len(e.GetPayload()), e.GetPayloadRef())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing was observed on the command subject")
+	}
+}
+
+// The single-process fabric is the default (Invariant VII), and its bus is
+// bus/inproc, whose object store is a map with no eviction. A spill that also
+// pushed the payload there would write §17 row 3's 4 GB to disk and then pin a
+// second 4 GB copy in the coordinator's own heap for a peer that cannot exist —
+// with BytesIn reading clean the whole time, because the counter only sees what
+// is left after the spill.
+func TestASingleProcessSpillDoesNotCopyIntoTheBus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b := inproc.New()
+	f := openSpillOn(t, b)
+
+	payload := bytes.Repeat([]byte("in one process "), 4<<20/15)
+	id, err := Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "big", Payload: payload})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if _, err := Await[*fabricv0.Envelope](ctx, f, id); err != nil {
+		t.Fatalf("await: %v", err)
+	}
+	row, err := f.st.Get(string(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !object.Valid(row.RequestRef) || !object.Valid(row.ResultRef) {
+		t.Fatalf("row refs = %q / %q; the task did not spill, so this proves nothing",
+			row.RequestRef, row.ResultRef)
+	}
+	for _, ref := range []string{row.RequestRef, row.ResultRef} {
+		if _, err := b.GetObject(ctx, ref); !errors.Is(err, bus.ErrKeyNotFound) {
+			t.Errorf("the in-process bus is holding %s (err = %v); that is a second full copy "+
+				"of the payload in this process's heap, and nothing evicts it", ref, err)
+		}
+	}
+	// The CAS still has it: the spill is what makes the row small, and the
+	// bytes have to survive somewhere.
+	if !f.obj.Has(row.RequestRef) {
+		t.Error("the request is in neither the bus nor the CAS")
 	}
 }
 
@@ -149,6 +237,19 @@ func TestPutGetThroughTheFabric(t *testing.T) {
 	}
 }
 
+// countingBus is the bus with a meter on the one operation that moves bulk
+// data. Embedding keeps every other method — including bus.Limits — exactly the
+// transport's own.
+type countingBus struct {
+	*natsbus.Bus
+	puts atomic.Int64
+}
+
+func (c *countingBus) PutObject(ctx context.Context, name string, r io.Reader) error {
+	c.puts.Add(1)
+	return c.Bus.PutObject(ctx, name, r)
+}
+
 // TestABigInputCrossesNodesAsAReference is the same criterion with the two
 // halves on different nodes and a real bus between them, which is the case §11
 // was written for: the coordinator hands the worker 68 bytes, and the worker
@@ -158,13 +259,14 @@ func TestPutGetThroughTheFabric(t *testing.T) {
 func TestABigInputCrossesNodesAsAReference(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	b, err := natsbus.Open(ctx, natsbus.Config{
+	raw, err := natsbus.Open(ctx, natsbus.Config{
 		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = b.Close() })
+	t.Cleanup(func() { _ = raw.Close() })
+	b := &countingBus{Bus: raw}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 
 	coordDir, workerDir := t.TempDir(), t.TempDir()
@@ -229,6 +331,14 @@ func TestABigInputCrossesNodesAsAReference(t *testing.T) {
 	// then the bus").
 	if !node.obj.Has(row.RequestRef) {
 		t.Error("the worker never pulled the request object; the reference did not travel")
+	}
+	// Two uploads and no more: the coordinator spilling the request and the
+	// worker spilling the result. A third is the worker pushing back the
+	// object it had just downloaded, which doubles the transfer of every 4 GB
+	// input on a cache miss and is invisible to every other assertion here.
+	if got := b.puts.Load(); got != 2 {
+		t.Errorf("%d objects were uploaded for one task; want 2 (one spilled request, one "+
+			"spilled result) — a cache fill is not a publish", got)
 	}
 	if got := coord.coord.BytesIn() - before; got >= object.MaxInline {
 		t.Errorf("the coordinator accepted %d bytes for a 4 MiB task across two nodes", got)

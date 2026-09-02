@@ -2,10 +2,12 @@ package fabric
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 
+	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
@@ -16,6 +18,18 @@ import (
 // configured would make the 40-line day-one program in §15.1 a 41-line one for
 // a directory whose location nobody has an opinion about.
 //
+// **The durability of a spilled payload is the durability of this directory.**
+// A task row is durability class A (§5.2) and a spilled request_ref is a
+// pointer into here, so with a coordinator store configured the CAS goes beside
+// it: a task that outlives a restart can still read its own input, which
+// §13.1's "a lost completion re-runs if idempotent" depends on. Only a node
+// with no store of its own — a pure worker — falls back to the user's cache
+// directory, where the copy is a cache of bytes the bus also holds.
+//
+// Not os.TempDir(): that path is shared with every other account on the
+// machine, and Has() is the input to the advert's locality bloom without
+// verifying the file it stats.
+//
 // Shared per machine and not per process, because the store is content
 // addressed: two fabrics on one desk pointing at the same directory is a cache
 // hit, not a collision.
@@ -23,7 +37,15 @@ import (
 // ponytail: nothing evicts from it. §11 names no retention rule; when the
 // directory needs bounding it wants a size-capped LRU sweep, not a per-Fabric
 // directory that loses the sharing.
-func DefaultObjectDir() string { return filepath.Join(os.TempDir(), "fabric", "objects") }
+func DefaultObjectDir(store string) string {
+	if store != "" {
+		return filepath.Join(filepath.Dir(store), "objects")
+	}
+	if cache, err := os.UserCacheDir(); err == nil {
+		return filepath.Join(cache, "fabric", "objects")
+	}
+	return filepath.Join(os.TempDir(), "fabric", "objects")
+}
 
 // Put writes bulk data into the content-addressed store and returns the
 // reference that stands in for it everywhere else (§4, §11). The bytes go to
@@ -66,13 +88,34 @@ func (f *Fabric) unspill(ctx context.Context, inline []byte, ref string) ([]byte
 	}
 	b, err := f.obj.GetBytes(ctx, ref)
 	if err != nil {
-		return nil, &Error{
-			Code: ErrSchemaMismatch.Code, Retryable: true,
-			Message: "fetching " + ref + ": " + err.Error(),
-			Hint:    "the reference names bytes this node could not obtain or could not verify",
-		}
+		return nil, objectError(ref, err)
 	}
 	return b, nil
+}
+
+// objectError names an object fetch failure in §4.2's vocabulary. The three
+// cases are genuinely different and had all been reported as SCHEMA_MISMATCH,
+// which is the code §8's placement uses for a fingerprint disagreement: a
+// caller branching on it (which is what §4.2 exists for) would go regenerate
+// its protos over a bus hiccup.
+//
+//   - content that is not what its address says: SCHEMA_MISMATCH, and *not*
+//     retryable — re-fetching cannot change a hash.
+//   - an object no store has: NOT_FOUND, not retryable for the same reason.
+//   - anything else is the transport: TIMEOUT, retryable.
+func objectError(ref string, err error) *Error {
+	switch {
+	case errors.Is(err, object.ErrMismatch):
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fetching " + ref + ": " + err.Error(),
+			Hint: "the bytes under this address are not the bytes it names"}
+	case errors.Is(err, bus.ErrKeyNotFound), errors.Is(err, os.ErrNotExist):
+		return &Error{Code: ErrNotFound.Code, Message: "fetching " + ref + ": " + err.Error(),
+			Hint: "no node in this cell holds the object the reference names"}
+	default:
+		return &Error{Code: ErrTimeout.Code, Retryable: true,
+			Message: "fetching " + ref + ": " + err.Error(),
+			Hint:    "the object store did not answer; the attempt may be retried"}
+	}
 }
 
 // envelope wraps a Command's request so it can carry a payload_ref. §10 gives

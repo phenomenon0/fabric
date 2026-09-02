@@ -7,9 +7,11 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
+	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -31,6 +34,7 @@ type harness struct {
 	t        *testing.T
 	b        *inproc.Bus
 	w        *Worker
+	objects  *object.Store
 	renewSub bus.Sub
 
 	mu       sync.Mutex
@@ -53,9 +57,16 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 		done: make(chan string, 8),
 	}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	// A CAS of its own: §11 says a result over 64 KiB travels as a reference,
+	// so a worker without one cannot complete a big task at all.
+	objects, err := object.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("objects: %v", err)
+	}
+	h.objects = objects
 	h.w = New(Config{
 		Bus: h.b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
-		Total: total, MaxConcurrency: 4, Log: quiet,
+		Total: total, MaxConcurrency: 4, Log: quiet, Objects: objects,
 		OnDone: func(task string, err error) { h.done <- task },
 	})
 	if err := h.w.Register(&fabricv0.Capability{
@@ -71,7 +82,7 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 			t.Fatalf("subscribe: %v", err)
 		}
 	}
-	sub, err := h.b.Subscribe(bus.SubjRenew("home"), "coordinator", func(m bus.Msg) {
+	sub, err2 := h.b.Subscribe(bus.SubjRenew("home"), "coordinator", func(m bus.Msg) {
 		h.mu.Lock()
 		ack := &fabricv0.RenewAck{Lost: append([]string(nil), h.lost...)}
 		h.mu.Unlock()
@@ -82,8 +93,8 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 		}
 		m.Reply(b)
 	})
-	if err != nil {
-		t.Fatalf("subscribe renew: %v", err)
+	if err2 != nil {
+		t.Fatalf("subscribe renew: %v", err2)
 	}
 	h.renewSub = sub
 
@@ -114,14 +125,23 @@ func (h *harness) handle(ctx context.Context, req []byte) ([]byte, error) {
 	}
 	if stubborn {
 		<-g
-		return []byte("ok:" + label), nil
+		return reply(label), nil
 	}
 	select {
 	case <-g:
-		return []byte("ok:" + label), nil
+		return reply(label), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// reply is the handler's output. A "big" label returns more than §11's inline
+// limit, which is what forces the worker to decide whether to spill.
+func reply(label string) []byte {
+	if strings.HasPrefix(label, "big") {
+		return bytes.Repeat([]byte("r"), object.MaxInline+1)
+	}
+	return []byte("ok:" + label)
 }
 
 // expect declares a payload the test will drive.
@@ -575,4 +595,52 @@ func (h *harness) assignLeased(task, payload string, epoch, coordEpoch uint64, u
 		h.t.Fatalf("ack: %v", err)
 	}
 	return &ack
+}
+
+// A handler that has already lost its lease still finishes — a stubborn one is
+// inside a syscall and nothing can stop it — but its result is guaranteed to be
+// refused, because the COMMIT is fenced on the epoch this worker no longer
+// holds. Spilling it first writes a multi-gigabyte object into a store that
+// nothing will read and nothing evicts: §17 row 3's whole subject is that a
+// large output is expensive, and this is the one place the fabric pays for one
+// on purpose after learning it is worthless.
+func TestAResultIsNotSpilledAfterTheLeaseIsGone(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 2000})
+	h.expect("big", true)
+	h.assign("T", "big", 1, 0)
+	h.waitEntered("big")
+
+	h.setLost("T")
+	h.w.RenewAll(context.Background(), time.Now())
+	h.setLost()
+	h.release("big")
+	h.waitDone()
+
+	names, err := h.objects.Hashes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 0 {
+		t.Errorf("the worker stored %d objects for an attempt whose lease was already gone", len(names))
+	}
+}
+
+// The other half, so the test above cannot pass by the worker having no spill
+// path at all: a result over 64 KiB from an attempt this worker still holds
+// does go to the CAS, and travels as the reference §11 describes.
+func TestABigResultFromALiveAttemptIsSpilled(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 2000})
+	h.expect("big", false)
+	h.assign("T", "big", 1, 0)
+	h.waitEntered("big")
+	h.release("big")
+	h.waitDone()
+
+	names, err := h.objects.Hashes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 {
+		t.Errorf("a live attempt's 64 KiB+ result produced %d objects, want 1", len(names))
+	}
 }

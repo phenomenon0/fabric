@@ -86,7 +86,12 @@ func Open(dir string, b bus.Bus) (*Store, error) {
 	if dir == "" {
 		return nil, errors.New("fabric/object: Open needs a directory")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// 0700: the CAS is one user's store. §11 makes Has() the input to the
+	// advert's locality bloom without verifying the file, so a directory
+	// another account can write to is a directory another account can make
+	// this node claim locality it does not have — and the default path is
+	// under a shared parent.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	return &Store{dir: dir, bus: b}, nil
@@ -114,7 +119,31 @@ func (s *Store) path(addr string) string {
 // Eagerly, because the alternative is a pull protocol the Bus interface does
 // not have: §9.1 gives it PutObject/GetObject and nothing that could ask a peer
 // to produce a blob it never published.
+//
+// The publish is only for bytes this node is the origin of. A blob that came
+// *from* the bus is cached with putLocal instead — pushing it back is the same
+// 4 GB across the wire a second time, per fetching node, for a copy the object
+// store already has.
 func (s *Store) Put(ctx context.Context, r io.Reader) (string, uint64, error) {
+	addr, n, err := s.putLocal(r)
+	if err != nil {
+		return "", 0, err
+	}
+	if s.bus != nil {
+		f, err := os.Open(s.path(addr))
+		if err != nil {
+			return "", 0, err
+		}
+		defer f.Close()
+		if err := s.bus.PutObject(ctx, addr, f); err != nil {
+			return "", 0, fmt.Errorf("fabric/object: publishing %s: %w", addr, err)
+		}
+	}
+	return addr, n, nil
+}
+
+// putLocal is the write half without the publish.
+func (s *Store) putLocal(r io.Reader) (string, uint64, error) {
 	tmp, err := os.CreateTemp(s.dir, "put-*")
 	if err != nil {
 		return "", 0, err
@@ -131,23 +160,13 @@ func (s *Store) Put(ctx context.Context, r io.Reader) (string, uint64, error) {
 	}
 	addr := addressOf(h.Sum(nil))
 	dst := s.path(addr)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", 0, err
 	}
 	// Rename over an existing object is a no-op by content: the address is the
 	// hash, so the two files are the same bytes.
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		return "", 0, err
-	}
-	if s.bus != nil {
-		f, err := os.Open(dst)
-		if err != nil {
-			return "", 0, err
-		}
-		defer f.Close()
-		if err := s.bus.PutObject(ctx, addr, f); err != nil {
-			return "", 0, fmt.Errorf("fabric/object: publishing %s: %w", addr, err)
-		}
 	}
 	return addr, uint64(n), nil
 }
@@ -174,9 +193,10 @@ func (s *Store) Has(addr string) bool {
 // becomes a proto message — gets ErrMismatch, and a caller that stops early
 // never claimed to have the whole object.
 //
-// Local first, then the bus (§11). A blob fetched from the bus is written
-// through Put, so it is verified by construction: Put names the file after what
-// it actually hashed, and a peer serving the wrong bytes lands under a
+// Local first, then the bus (§11). A blob fetched from the bus is cached with
+// putLocal — not Put, which would push it straight back at the object store it
+// just came from — so it is verified by construction: the file is named after
+// what was actually hashed, and a peer serving the wrong bytes lands under a
 // different address and this Get still misses.
 func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	if !Valid(addr) {
@@ -196,7 +216,7 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	got, _, err := s.Put(ctx, rc)
+	got, _, err := s.putLocal(rc)
 	rc.Close()
 	if err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,25 @@ func CallID(ctx context.Context) string {
 // handler sees. Only tests need it; the worker sets it on the two lanes below.
 func WithCallID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, callIDKey{}, id)
+}
+
+// callEpochKey carries the lease epoch of the attempt a handler is running
+// under. A streaming handler needs it for the same reason every other
+// worker-originated write does: a retry keeps the task id, so the stream a
+// second attempt publishes on is the one the first attempt already wrote into,
+// and only the epoch tells the two apart (Invariant I on the stream lane).
+type callEpochKey struct{}
+
+// CallEpoch is the lease epoch of the attempt ctx belongs to, or 0 on a lane
+// that has no lease (a Command).
+func CallEpoch(ctx context.Context) uint64 {
+	e, _ := ctx.Value(callEpochKey{}).(uint64)
+	return e
+}
+
+// WithCallEpoch is WithCallID's other half, for the same reason.
+func WithCallEpoch(ctx context.Context, epoch uint64) context.Context {
+	return context.WithValue(ctx, callEpochKey{}, epoch)
 }
 
 // RemoteError is a §4.2 error that came back from the coordinator. The root
@@ -313,6 +333,14 @@ func (w *Worker) casBloom() []byte {
 		w.log.Warn("fabric/worker: listing the CAS for the advert", "err", err)
 		return nil
 	}
+	// An empty CAS summarises as nothing at all. A filter of 1 KiB of zeros
+	// answers every locality question with "no" — which is what an absent
+	// field already means — and it would ride in the KV bucket and across the
+	// wire on every heartbeat of every worker that has never fetched an
+	// object.
+	if len(names) == 0 {
+		return nil
+	}
 	return object.Bloom(names)
 }
 
@@ -333,12 +361,28 @@ func (w *Worker) payload(ctx context.Context, e *fabricv0.Envelope) ([]byte, err
 	}
 	b, err := w.cfg.Objects.GetBytes(ctx, ref)
 	if err != nil {
-		return nil, &RemoteError{E: &fabricv0.Error{
-			Code: "SCHEMA_MISMATCH", Retryable: true,
-			Message: "fetching payload_ref " + ref + ": " + err.Error(),
-		}}
+		return nil, &RemoteError{E: objectFetchError(ref, err)}
 	}
 	return b, nil
+}
+
+// objectFetchError separates the three ways a payload_ref can fail (§4.2).
+// They had all been SCHEMA_MISMATCH, the code §8's placement filters a worker
+// out on, with Retryable set by hand — so a CAS miss read as "these two nodes
+// disagree about the shape of the request", and corrupt content read as
+// retryable when re-fetching cannot change a hash.
+func objectFetchError(ref string, err error) *fabricv0.Error {
+	switch {
+	case errors.Is(err, object.ErrMismatch):
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "payload_ref " + ref + " does not hash to its address: " + err.Error()}
+	case errors.Is(err, bus.ErrKeyNotFound), errors.Is(err, os.ErrNotExist):
+		return &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "payload_ref " + ref + " is not in this node's CAS or the object store"}
+	default:
+		return &fabricv0.Error{Code: "TIMEOUT", Retryable: true,
+			Message: "fetching payload_ref " + ref + ": " + err.Error()}
+	}
 }
 
 // setResult fills in a Complete's success half, spilling anything over
@@ -544,6 +588,15 @@ func (w *Worker) abort(id string, epoch uint64) {
 	}
 }
 
+// holds reports whether this worker still owns this attempt at this epoch —
+// which RenewAll maintains: a lease the coordinator refused is dropped there.
+func (w *Worker) holds(id string, epoch uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a := w.held[id]
+	return a != nil && a.epoch == epoch
+}
+
 // drop removes this attempt and releases its reservation, or reports that the
 // attempt is no longer the one held.
 func (w *Worker) drop(id string, epoch uint64) *attempt {
@@ -723,7 +776,7 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 // start registers the attempt before replying, so a renew that runs between
 // the ACK and the first line of the handler still finds the task.
 func (w *Worker) start(a *fabricv0.Assign, h Handler) {
-	ctx, cancel := context.WithCancel(WithCallID(w.ctx, a.GetTaskId()))
+	ctx, cancel := context.WithCancel(WithCallEpoch(WithCallID(w.ctx, a.GetTaskId()), a.GetEpoch()))
 	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
 	if lu := a.GetLeaseUntil(); lu.IsValid() {
 		at.expires = lu.AsTime()
@@ -772,7 +825,19 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	}
 
 	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID}
-	if herr == nil {
+	switch {
+	case herr != nil:
+	case !w.holds(id, epoch):
+		// The fence is already gone: the reaper took this attempt while the
+		// handler was running, so the COMMIT below will be refused whatever it
+		// carries. Spilling first would write a multi-gigabyte result into the
+		// object store that nothing will ever read and nothing evicts (§5.3's
+		// Temporal rule: a worker whose fence is gone stops rather than paying
+		// for a result nobody will accept). The Complete still goes, unchanged,
+		// so the coordinator answers LEASE_LOST rather than nothing.
+		w.log.Warn("fabric/worker: dropping the result of an attempt this worker no longer holds",
+			"task", id, "epoch", epoch)
+	default:
 		// Spilled on the worker's context: the result exists, and dropping it
 		// because the lease was cancelled mid-write would report a failure for
 		// work that succeeded.
