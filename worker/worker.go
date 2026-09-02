@@ -437,7 +437,13 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
 			Code:    "BLOCKED",
 			Message: name + " is classified as needing approval (§14)",
-			Hint:    "submit it instead: Do has no task row to block and no human to ask",
+			// Not "submit it instead": §15.2 puts system.reboot, display.* and
+			// the 'C' camera verbs on this lane precisely because they are
+			// at-most-once, and Invariant XII forbids the retrying lane for
+			// them. The missing piece is an approval lane for Commands, not a
+			// different lane for this call (§21, phase 4 round 3).
+			Hint: "no approval lane exists for Commands yet (§14): the worker→coordinator " +
+				"block message §10 does not carry one, so this verb cannot run on either lane in v0",
 		}}
 	case proto.Unmarshal(m.Data, &env) != nil:
 		rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{

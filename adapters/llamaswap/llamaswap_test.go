@@ -64,6 +64,10 @@ models:
     cmd: >
       ${llama_server} --port ${PORT} -m ${models_dir}/Bonsai-27B.gguf -ngl 99 -c 16384
 
+  "spelled-out":
+    cmd: >
+      ${llama_server} --port ${PORT} --model ${models_dir}/Spelled.gguf --ctx-size 8192
+
 matrix:
   vars:
     q9: qwen3.5-9b
@@ -78,6 +82,13 @@ matrix:
 	want := []Model{
 		{Name: "qwen3.5-9b", Path: "/models/Qwen3.5-9B-Q4_K_M.gguf", Ctx: 262144},
 		{Name: "bonsai-27b", Path: "/models/Bonsai-27B.gguf", Ctx: 16384, SwapCost: 10},
+		// llama.cpp takes --model/--ctx-size as readily as -m/-c and
+		// llama-swap execs the cmd verbatim, so a config written that way is a
+		// working config. Missing the long forms did not fail loudly: the
+		// model dropped out of the advert, or worse kept its weights and read
+		// Ctx as 0, which under-books the KV half of §8.2's reservation on the
+		// one node that is supposed to keep the ledger honest.
+		{Name: "spelled-out", Path: "/models/Spelled.gguf", Ctx: 8192},
 	}
 	if len(models) != len(want) {
 		t.Fatalf("parsed %v, want %v: a commented-out model is not a model, and every "+
@@ -305,7 +316,7 @@ func TestTheAdvertIsOnePricedEntryPerModel(t *testing.T) {
 	// And §8's chooser takes the resident one out of that advert. This is the
 	// placement claim the adapter exists to make: two models, same capability
 	// name, and the difference is 40-60 seconds.
-	if got := sched.CapOf(protoCaps(caps), "llm.generate", nil); got.GetAttrs()["model"] != "big" {
+	if got := sched.CapOf(protoCaps(caps), "llm.generate", nil, nil); got.GetAttrs()["model"] != "big" {
 		t.Errorf("placement picked %q, want big: the loaded model is the one already in VRAM",
 			got.GetAttrs()["model"])
 	}
@@ -408,7 +419,7 @@ func TestResidencyIsRefreshedAndRepublishedOnlyWhenItChanges(t *testing.T) {
 	if err := a.provide(); err != nil {
 		t.Fatalf("re-advertise: %v", err)
 	}
-	if got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil); got.GetAttrs()["model"] != "small" {
+	if got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil, nil); got.GetAttrs()["model"] != "small" {
 		t.Errorf("placement still picks %q after the swap", got.GetAttrs()["model"])
 	}
 }
@@ -447,7 +458,7 @@ func TestLiveLlamaSwapAnswers(t *testing.T) {
 	}
 	// The placement claim, on the real advert: several models, one capability
 	// name, and §8 takes the one that is already in VRAM.
-	if got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil); got.GetAttrs()["model"] != loaded {
+	if got := sched.CapOf(protoCaps(a.caps()), "llm.generate", nil, nil); got.GetAttrs()["model"] != loaded {
 		t.Errorf("placement picked %q out of the real advert, want the resident %q",
 			got.GetAttrs()["model"], loaded)
 	}
@@ -607,5 +618,107 @@ func TestARequestThatContradictsThePlacedModelIsRefused(t *testing.T) {
 	s.mu.Unlock()
 	if asked != 0 {
 		t.Errorf("llama-swap was asked %d times; a contradicted placement must not reach the GPU", asked)
+	}
+}
+
+// A model whose weights file is not there cannot be sized, and §8.2's whole
+// point is that the reservation is the file size: advertising it anyway would
+// offer the fabric VRAM that does not exist, and placement would then book a
+// zero-byte model onto a full card. llama-swap could not start it either — the
+// path is the one it would exec with — so the honest advert is the other model
+// alone, and a config where every model is unsizeable is a node with nothing
+// to offer rather than a node advertising nothing priced.
+func TestAModelWhoseWeightsAreMissingIsNotAdvertised(t *testing.T) {
+	f := openFabric(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "here.gguf"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatalf("weights: %v", err)
+	}
+	write := func(body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("config: %v", err)
+		}
+		return path
+	}
+	conf := write("macros:\n  models_dir: " + dir + "\n\nmodels:\n" +
+		"  \"here\":\n    cmd: >\n      /opt/llama-server -m ${models_dir}/here.gguf -c 1024\n" +
+		"  \"gone\":\n    cmd: >\n      /opt/llama-server -m ${models_dir}/gone.gguf -c 1024\n")
+
+	a, err := newAdapter(f, Config{URL: "http://127.0.0.1:0", ConfigPath: conf, Log: quiet()})
+	if err != nil {
+		t.Fatalf("adapter: %v", err)
+	}
+	caps := a.caps()
+	if len(caps) != 1 || caps[0].Attrs["model"] != "here" {
+		t.Fatalf("advert = %v, want only the model that could be sized: an entry with no "+
+			"reservation lets placement book weights nothing measured", caps)
+	}
+
+	// Every model unsizeable: Register refuses. A worker that registered here
+	// would heartbeat an llm.generate advert it cannot serve, and §8 would keep
+	// choosing it — a placement that fails at the GPU instead of at startup.
+	allGone := write("models:\n  \"gone\":\n    cmd: >\n      /opt/llama-server -m " +
+		filepath.Join(dir, "nothing.gguf") + " -c 1024\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := Register(ctx, f, Config{URL: "http://127.0.0.1:0", ConfigPath: allGone, Log: quiet()}); err == nil {
+		t.Fatal("Register succeeded on a config with no model this node can serve; " +
+			"it must refuse rather than advertise an empty llm.generate")
+	}
+}
+
+// `loaded` is worth +50 in §8's score, so a stale true is not merely old: it
+// aims every llm.generate on the fabric at a model on a server that is not
+// answering, and keeps doing it for as long as the worker heartbeats. After
+// probeGiveUp consecutive failures the advert drops back to "nothing is known
+// to be resident", which is both true and the thing that makes another node
+// win. One or two failures must NOT do that — llama-swap restarts, and losing
+// residency scores across the fleet for a 5 s blip is its own outage.
+func TestAWedgedLlamaSwapEventuallyStopsClaimingResidency(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	a := testAdapter(t, ctx, f, s.URL, conf)
+	if a.resident() != "big" {
+		t.Fatalf("resident = %q before the outage, want big", a.resident())
+	}
+
+	// The proxy stops answering. httptest's listener is closed, so every probe
+	// is a transport error — the same shape as llama-swap being down.
+	s.Close()
+	for i := 1; i < probeGiveUp; i++ {
+		changed, err := a.refresh(ctx)
+		if err == nil {
+			t.Fatalf("probe %d succeeded against a closed server", i)
+		}
+		if changed {
+			t.Fatalf("probe %d of %d dropped residency; a restart of llama-swap must not "+
+				"cost the fleet its residency scores", i, probeGiveUp)
+		}
+		if a.resident() != "big" {
+			t.Fatalf("resident = %q after %d failures, want big still", a.resident(), i)
+		}
+	}
+	changed, err := a.refresh(ctx)
+	if err == nil {
+		t.Fatal("probe succeeded against a closed server")
+	}
+	if !changed {
+		t.Fatalf("after %d failed probes the advert was not republished: the resident set "+
+			"changed and §8 is still scoring the old one +50", probeGiveUp)
+	}
+	if a.resident() != "" {
+		t.Errorf("resident = %q after giving up, want none: nothing is known to be in the "+
+			"VRAM of a server that will not answer", a.resident())
+	}
+	for _, c := range a.caps() {
+		if c.Attrs["loaded"] != "false" {
+			t.Errorf("advert still claims %s is loaded after llama-swap went away",
+				c.Attrs["model"])
+		}
 	}
 }

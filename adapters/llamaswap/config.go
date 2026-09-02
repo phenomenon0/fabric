@@ -38,8 +38,17 @@ var (
 	// The flags are matched on the whole command with a leading boundary so
 	// that --mmproj and --cache-type-k, which both contain a short flag as a
 	// substring, do not answer for -m and -c.
-	reModelFile = regexp.MustCompile(`(?:^|\s)-m\s+(\S+)`)
-	reCtx       = regexp.MustCompile(`(?:^|\s)-c\s+(\d+)`)
+	//
+	// Both spellings, because llama.cpp takes both and llama-swap passes the
+	// cmd through verbatim. On the short forms alone a config written with
+	// --model dropped the model from the advert entirely, and one written with
+	// --ctx-size did something worse and silently: Ctx read 0, so the KV term
+	// vanished and the reservation was the weights file alone — an
+	// under-booking by the adapter that exists to keep the ledger honest
+	// (Invariant XI). This machine happens to use short forms everywhere, so
+	// nothing on this node would ever have caught it.
+	reModelFile = regexp.MustCompile(`(?:^|\s)(?:-m|--model)\s+(\S+)`)
+	reCtx       = regexp.MustCompile(`(?:^|\s)(?:-c|--ctx-size)\s+(\d+)`)
 	reCtxKey    = regexp.MustCompile(`(?m)^\s*ctx:\s*(\d+)`)
 )
 

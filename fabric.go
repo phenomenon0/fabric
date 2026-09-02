@@ -490,7 +490,7 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	// The advert is the source of truth for what a capability costs and needs
 	// — not a local registry — because the capability may only exist on
 	// another node.
-	adv, err := f.capability(cap, spec.Attrs)
+	adv, gated, err := f.capability(cap, spec.Attrs)
 	if err != nil {
 		return "", err
 	}
@@ -549,7 +549,7 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	// reboot in that state is the whole reason approval is a task state rather
 	// than a broker object.
 	block := ""
-	if needsApproval(Risk(adv.GetRisk()), SideEffect(adv.GetSideEffect())) {
+	if gated {
 		block = BlockApprovalRequired
 	}
 	// Counted before the row is written, so §17 row 3's byte counter measures
@@ -587,17 +587,28 @@ func (f *Fabric) nudge() {
 // model=qwen3.6 could be described by the 8-B adapter's advert — a smaller
 // reservation, a different price, and a request fingerprint that then matches
 // no candidate at placement, leaving the task eligible forever.
-func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Capability, error) {
+//
+// The second return is §14's verdict across every provider, and it is separate
+// from the capability precisely because the two resolve differently: the
+// classification is fleet-wide (one provider calling a verb destructive is
+// evidence the others' silence is wrong), while requires, cost, idempotence and
+// the timeout have to stay the ones the returned provider actually published.
+// Returning the stricter provider wholesale let a node that classified itself
+// as dangerous also dictate the reservation the quota is charged and the budget
+// estimate — for a capability where only request_fp is guaranteed equal.
+func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Capability, bool, error) {
 	ws, err := f.st.Workers()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var found *fabricv0.Capability
+	var gated bool
 	for _, w := range ws {
-		c := sched.CapOf(w.Advert, name, attrs)
+		c := sched.CapOf(w.Advert, name, attrs, nil)
 		if c == nil {
 			continue
 		}
+		gated = gated || needsApproval(Risk(c.GetRisk()), SideEffect(c.GetSideEffect()))
 		if found == nil {
 			found = c
 			continue
@@ -614,27 +625,20 @@ func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Cap
 		// stricter one, which is the arbitrary worker_id order the merge exists
 		// to stop depending on.
 		if !bytes.Equal(found.GetRequestFp(), c.GetRequestFp()) {
-			return nil, &Error{
+			return nil, false, &Error{
 				Code: ErrSchemaMismatch.Code,
 				Message: "providers of " + name + " disagree about the request schema; " +
 					"constrain the choice with fabric.Attr",
 			}
 		}
-		// §14's gate is read off whatever this returns, and `found` is the
-		// first provider in worker_id order — so two nodes providing one
-		// capability, one of them on an older build that has not classified
-		// itself, decided whether a destructive verb needs a human by which id
-		// sorted first. The strictest classification any provider claims wins:
-		// a disagreement about danger is not a tie to break arbitrarily.
-		found = stricter(found, c)
 	}
 	if found == nil {
-		return nil, &Error{
+		return nil, false, &Error{
 			Code: ErrNoWorker.Code, Retryable: true,
 			Message: fmt.Sprintf("no worker provides %s with attrs %v", name, attrs),
 		}
 	}
-	return found, nil
+	return found, gated, nil
 }
 
 // Status is why a task is where it is: its state plus the reason it carries.
@@ -1000,16 +1004,4 @@ func (f *Fabric) translate(err error) error {
 		return &Error{Code: ErrLeaseLost.Code, Message: err.Error()}
 	}
 	return err
-}
-
-// stricter is §14's resolution when several providers of one capability
-// disagree about how dangerous it is: take the worse claim on each axis. The
-// gate exists to stop a side effect nobody wanted, and a provider saying "this
-// is destructive" is evidence the others' silence is not.
-func stricter(a, b *fabricv0.Capability) *fabricv0.Capability {
-	if !needsApproval(Risk(a.GetRisk()), SideEffect(a.GetSideEffect())) &&
-		needsApproval(Risk(b.GetRisk()), SideEffect(b.GetSideEffect())) {
-		return b
-	}
-	return a
 }

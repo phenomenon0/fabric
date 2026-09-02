@@ -1029,6 +1029,13 @@ func (s *Store) Refund(queue string, micro int64) error {
 // forever, holds its queue's max_pending, and its caller waits out its own
 // context instead of being told the fabric gave up.
 //
+// `blocked` is in the set with pending and eligible. A task parked by §14's
+// gate is waiting for a human, and a human who has not answered by the
+// deadline is exactly the case a deadline exists for — leaving it out meant a
+// dangerous verb with a two-minute deadline waited for an approval forever.
+// Nothing is refunded for it: the refund below is for tasks admission charged,
+// and an approval-gated task is blocked before it is ever admitted.
+//
 // ponytail: only non-running states. A deadline that passes mid-flight is left
 // to the lease — killing a running attempt needs the cancel round trip, and
 // §5.1 already has one owner for that (Cancel).
@@ -1057,7 +1064,7 @@ func (s *Store) ExpireDeadlines(now time.Time) ([]string, error) {
 	rows, err := tx.Query(`UPDATE tasks
 		SET state='cancelled', finalized_at=?1, error_json=?2, lease_owner=NULL, lease_until=NULL,
 		    reserved_json=NULL, updated_at=?1
-		WHERE deadline IS NOT NULL AND deadline < ?1 AND state IN ('pending','eligible')
+		WHERE deadline IS NOT NULL AND deadline < ?1 AND state IN ('pending','eligible','blocked')
 		RETURNING task_id, lease_epoch`, ms(now), js)
 	if err != nil {
 		return nil, err

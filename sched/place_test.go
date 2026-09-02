@@ -55,13 +55,13 @@ func TestAttrsMatchIsExactOrAtLeast(t *testing.T) {
 		{Name: "llm.generate", Attrs: map[string]string{"model": "qwen3.6"}},
 		{Name: "llm.generate", Attrs: map[string]string{"model": "gemma3"}},
 	}}
-	if c := sched.CapOf(ad, "llm.generate", map[string]string{"model": "gemma3"}); c.GetAttrs()["model"] != "gemma3" {
+	if c := sched.CapOf(ad, "llm.generate", map[string]string{"model": "gemma3"}, nil); c.GetAttrs()["model"] != "gemma3" {
 		t.Errorf("CapOf picked %v, want the capability whose attrs match", c.GetAttrs())
 	}
-	if c := sched.CapOf(ad, "llm.generate", map[string]string{"model": "llama"}); c != nil {
+	if c := sched.CapOf(ad, "llm.generate", map[string]string{"model": "llama"}, nil); c != nil {
 		t.Errorf("CapOf matched %v on a model nobody advertises", c.GetAttrs())
 	}
-	if c := sched.CapOf(ad, "llm.embed", nil); c != nil {
+	if c := sched.CapOf(ad, "llm.embed", nil, nil); c != nil {
 		t.Error("CapOf matched a capability of another name")
 	}
 }
@@ -78,7 +78,7 @@ func TestCapOfTakesTheCheapestReloadWhenNothingIsResident(t *testing.T) {
 		{Name: "llm.generate", Attrs: map[string]string{"model": "huge", "swap_cost_s": "60"}},
 		{Name: "llm.generate", Attrs: map[string]string{"model": "small", "swap_cost_s": "10"}},
 	}}
-	if got := sched.CapOf(cold, "llm.generate", nil).GetAttrs()["model"]; got != "small" {
+	if got := sched.CapOf(cold, "llm.generate", nil, nil).GetAttrs()["model"]; got != "small" {
 		t.Errorf("CapOf picked %q out of a cold advert, want small: 10 s of reload beats "+
 			"60 s, and config order is not a placement decision", got)
 	}
@@ -90,19 +90,43 @@ func TestCapOfTakesTheCheapestReloadWhenNothingIsResident(t *testing.T) {
 		{Name: "llm.generate", Attrs: map[string]string{"model": "small", "swap_cost_s": "10"}},
 		{Name: "llm.generate", Attrs: map[string]string{"model": "huge", "swap_cost_s": "60", "loaded": "true"}},
 	}}
-	if got := sched.CapOf(resident, "llm.generate", nil).GetAttrs()["model"]; got != "huge" {
+	if got := sched.CapOf(resident, "llm.generate", nil, nil).GetAttrs()["model"]; got != "huge" {
 		t.Errorf("CapOf picked %q, want the resident huge: a model already in VRAM costs "+
 			"no reload at all", got)
 	}
 
-	// An advert that prices nothing reads as free, exactly as score() reads it,
-	// so nothing is reordered under a config with no evict_costs.
+	// An advert that prices nothing charges every entry the same unknown cost,
+	// exactly as score() charges it, so nothing is reordered under a config
+	// with no evict_costs at all.
 	unpriced := &fabricv0.Advert{Caps: []*fabricv0.Capability{
 		{Name: "llm.generate", Attrs: map[string]string{"model": "first"}},
 		{Name: "llm.generate", Attrs: map[string]string{"model": "second"}},
 	}}
-	if got := sched.CapOf(unpriced, "llm.generate", nil).GetAttrs()["model"]; got != "first" {
+	if got := sched.CapOf(unpriced, "llm.generate", nil, nil).GetAttrs()["model"]; got != "first" {
 		t.Errorf("CapOf reordered an advert that prices nothing, picking %q", got)
+	}
+
+	// But an instance that priced nothing does not beat one that declared a
+	// cost. "Nobody told us" is not the claim "free", and reading it as zero
+	// rewarded the entry that gave placement the least information: on this
+	// machine llama-swap prices 4 of 7 models, so the three silent ones would
+	// win every cold contest against an honestly declared 10 s reload.
+	mixed := &fabricv0.Advert{Caps: []*fabricv0.Capability{
+		{Name: "llm.generate", Attrs: map[string]string{"model": "silent"}},
+		{Name: "llm.generate", Attrs: map[string]string{"model": "declared", "swap_cost_s": "10"}},
+	}}
+	if got := sched.CapOf(mixed, "llm.generate", nil, nil).GetAttrs()["model"]; got != "declared" {
+		t.Errorf("CapOf picked %q, want the model that declared 10 s: an unpriced instance "+
+			"is charged the worst case, not nothing", got)
+	}
+	// The same for a swap_cost_s that is there but not a number: a garbage
+	// value is no more information than an absent one.
+	garbage := &fabricv0.Advert{Caps: []*fabricv0.Capability{
+		{Name: "llm.generate", Attrs: map[string]string{"model": "junk", "swap_cost_s": "fast"}},
+		{Name: "llm.generate", Attrs: map[string]string{"model": "declared", "swap_cost_s": "10"}},
+	}}
+	if got := sched.CapOf(garbage, "llm.generate", nil, nil).GetAttrs()["model"]; got != "declared" {
+		t.Errorf("CapOf picked %q on an unparseable swap_cost_s, want declared", got)
 	}
 }
 
@@ -836,4 +860,43 @@ func (f *fx) addTwoModelWorker(id string, total, small, big int64) *tw {
 		w.w.Close()
 	})
 	return w
+}
+
+// A worker advertising one capability name several times is llama-swap's shape
+// (§8.2), and the instances differ in what they reserve. Choosing one before
+// asking whether it fits threw the whole worker away whenever the preferred
+// instance was the one with no room — and on omen the resident model is often
+// the biggest, so that is the normal case, not the corner.
+//
+// The task then sat `eligible` with error_json NULL: no NO_WORKER row is
+// written (that ceiling is disclosed in assign), so the caller and the operator
+// saw nothing at all while a model that fits exactly sat idle.
+func TestAWorkerIsNotDroppedWhenASiblingInstanceIsTheOneThatFits(t *testing.T) {
+	f := newFx(t)
+	const small, big = 4 * gib, 20 * gib
+	w := f.addTwoModelWorker("gpu0", 24*gib, small, big)
+
+	first := f.submitGPUTo("interactive", "first", small)
+	f.cycle()
+	w.waitRan("first")
+	f.waitState(first, "running")
+	if placed := w.taskPlaced("first")["model"]; placed != "big" {
+		t.Fatalf("first task placed on model=%q, want big: it is the resident one", placed)
+	}
+
+	// 20 GiB of the 24 is booked. `big` is still what CapOf prefers and it no
+	// longer fits; `small` fits exactly.
+	second := f.submitGPUTo("interactive", "second", small)
+	f.cycle()
+
+	if got := f.get(second); got.State == "eligible" {
+		t.Fatalf("second task is still eligible (%v): the preferred instance does not fit, "+
+			"but the 4 GiB sibling does, and dropping the worker leaves the task waiting "+
+			"with nothing written to say why", got.Error)
+	}
+	w.waitRan("second")
+	if placed := w.taskPlaced("second")["model"]; placed != "small" {
+		t.Errorf("second task placed on model=%q, want small: it is the instance that fits "+
+			"in what is left of the card", placed)
+	}
 }

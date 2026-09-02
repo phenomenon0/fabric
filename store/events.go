@@ -122,6 +122,12 @@ func (s *Store) subscribe() (<-chan struct{}, func()) {
 	}
 }
 
+// Wake makes every watcher re-read, for a write this process did not make. The
+// coordinator calls it once a cycle: notify() is in-process, so an approval
+// written by `fabric approve -db …` from a second process is invisible to a
+// Watch here until something local writes.
+func (s *Store) Wake() { s.notify() }
+
 // notify wakes every watcher after a committed write. Non-blocking: a watcher
 // that has not drained its slot already knows there is something to re-read.
 func (s *Store) notify() {

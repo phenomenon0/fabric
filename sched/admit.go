@@ -49,12 +49,13 @@ func (c *Coordinator) admit(now time.Time) error {
 	// derived from the table every cycle and never cached across cycles: an
 	// in-memory reservation with its own lifetime is the Kubernetes bug
 	// (#106361) that double-booked nodes. Within the cycle it has to be shared,
-	// because a quota key is a physical resource: the head-of-line charge below
-	// keeps a 20 GiB task's place against the small tasks behind it, and a
-	// second queue reading a fresh `used` would admit past it anyway — the same
-	// starvation one level up. Tasks already eligible are charged from
-	// requires_json, because they have no reserved_json until they are leased
-	// but they are a dispatch that is already committed.
+	// because a quota key is a physical resource and a second queue reading a
+	// fresh `used` would admit past what this one already spent. What is NOT
+	// shared is the head-of-line charge in admitQueue: that is one queue's
+	// anti-starvation device, not a reservation, and lending it to the next
+	// queue is an overdraft nobody booked. Tasks already eligible are charged
+	// from requires_json, because they have no reserved_json until they are
+	// leased but they are a dispatch that is already committed.
 	//
 	// ponytail: queues are charged in the order Queues() returns them, so a
 	// held head only holds back the queues after it in that order. Give
@@ -87,6 +88,12 @@ func (c *Coordinator) admit(now time.Time) error {
 // phase 4 round 1), so a per-queue sum let `interactive` hold 20 GiB of VRAM
 // that `batch`'s 24 GiB quota could not see.
 //
+// The charge here is the task's own requires_json, which is an estimate: LEASE
+// books res.Max(requires, the instance placement chose), and for §8.2's adverts
+// those differ. Admission is therefore the cheap pre-filter and place() is the
+// fence — it re-asks this same question with the number it is about to book, so
+// the ceiling cannot be overdrawn even when the estimate was low.
+//
 // ponytail: summed fleet-wide, compared against one queue's quota. That is
 // right across queues on one node and wrong across nodes — work leased on
 // depths-mac charges omen's card (§17 row 2b) — because nothing here knows
@@ -106,6 +113,15 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 	if q.MaxRunning != nil {
 		slots = *q.MaxRunning - active - eligible
 	}
+	// hold is this queue's head-of-line charge, and it is neither shared with
+	// the other queues nor levied more than once. Charging it into `used` once
+	// per refused task inflated the shared card by N x requires — the backlog
+	// is recomputed from the table every cycle, so the phantom never drained,
+	// and every queue processed afterwards read it as an overdraft. A second
+	// queue with its own generous quota and a free GPU sat at
+	// ADMISSION_REJECTED forever.
+	hold := map[string]int64{}
+	charged := false
 	for _, t := range cands {
 		if slots <= 0 {
 			// Every held task gets its reason, not just the first one over the
@@ -135,7 +151,7 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 			var blocked string
 			var ceiling int64
 			for _, k := range slices.Sorted(maps.Keys(q.Quota)) {
-				if lim := q.Quota[k]; used[k]+t.Requires[k] > lim {
+				if lim := q.Quota[k]; used[k]+hold[k]+t.Requires[k] > lim {
 					blocked, ceiling = k, lim
 					break
 				}
@@ -162,7 +178,13 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 				// (ltx-video waiting behind smaller work) starving on the
 				// admission path §7 calls "the oldest highest-priority
 				// pending".
-				res.Add(used, t.Requires)
+				//
+				// Only the head, once: the second refused task is not holding
+				// a place, it is behind the one that is.
+				if !charged {
+					res.Add(hold, t.Requires)
+					charged = true
+				}
 				continue
 			}
 		}

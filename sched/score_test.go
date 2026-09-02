@@ -10,6 +10,7 @@ import (
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 // holding is cand plus §11's CAS summary: the advert's bloom over the objects
@@ -25,7 +26,14 @@ var (
 	objB = object.Address([]byte("input B"))
 )
 
+// cand's baseline advert prices its swap at zero, so each case below measures
+// one term and not two. An advert that says nothing about swap_cost_s is a
+// different claim from one that says "nothing to load" — it is charged
+// unknownSwapCost — and it has its own case.
 func cand(id string, total map[string]int64, attrs map[string]string, mc uint32, perCall int64) candidate {
+	if attrs == nil {
+		attrs = map[string]string{"swap_cost_s": "0"}
+	}
 	return candidate{
 		w: &store.Worker{
 			ID: id, Node: id, Total: total,
@@ -99,6 +107,11 @@ func TestEveryScoringTermCarriesTheWeightSection8GivesIt(t *testing.T) {
 			cand("A", cpu, map[string]string{"loaded": "true", "swap_cost_s": "60"}, 4, 0),
 			nil, nil, 0, 50,
 			"swap_cost_s is what loading it WOULD cost; it is already in VRAM"},
+		{"a cold model that priced no swap at all", &store.Task{},
+			cand("A", cpu, map[string]string{}, 4, 0), nil, nil, 0, -15,
+			"an advert that did not say what a reload costs is charged the worst case, not " +
+				"nothing: reading silence as free made the instance that gave placement the " +
+				"least information beat one that honestly declared 10 s"},
 		{"a worker that publishes no CAS summary", &store.Task{Inputs: []string{objA}},
 			cand("A", cpu, nil, 4, 0), nil, nil, 0, 0,
 			"an object-less or older worker scores zero, not one: it must not outrank a node " +
@@ -130,5 +143,35 @@ func TestEveryScoringTermCarriesTheWeightSection8GivesIt(t *testing.T) {
 	dear := cand("B", gpu, map[string]string{"swap_cost_s": "60"}, 4, 0)
 	if score(&store.Task{}, cheap, nil, nil, 0) <= score(&store.Task{}, dear, nil, nil, 0) {
 		t.Error("a 10 s reload must outrank a 60 s one when neither model is loaded")
+	}
+}
+
+// The one relationship §16's margin actually rests on, asserted where both
+// numbers are visible instead of only through a wall-clock test. placeBudget
+// bounds how long the single cycle goroutine is unavailable, and every
+// worker-originated call — START, PROGRESS, COMPLETE, RENEW — waits behind it
+// with worker.CallTimeout on the clock. Half is the whole point: a renewal that
+// comes back at 4.9 s of a 5 s timeout has starved the worker just as surely as
+// one that timed out, and has left nothing for the second round trip the margin
+// is made of.
+//
+// TestPlacementCannotStarveWorkerCalls measures this end to end, but it
+// measures it in wall clock on a loaded box — the kind of assertion that gets
+// loosened until it no longer fails. Raising placeBudget past half of
+// CallTimeout has to fail here, in a test with no timing in it at all.
+func TestThePlacementBudgetLeavesRoomForAWorkersOwnCalls(t *testing.T) {
+	if placeBudget > worker.CallTimeout/2 {
+		t.Fatalf("placeBudget = %v, more than half of worker.CallTimeout (%v): a placement "+
+			"pass may hold the cycle goroutine long enough that healthy workers time out "+
+			"their renewals and the reaper takes leases on work that is running fine",
+			placeBudget, worker.CallTimeout)
+	}
+	// And the pass cannot be given a budget it can overshoot in one step: the
+	// deadline is checked before each assign, so a single unreachable candidate
+	// can still run assignTimeout past it.
+	if placeBudget+assignTimeout > worker.CallTimeout {
+		t.Fatalf("placeBudget (%v) + one assignTimeout (%v) exceeds worker.CallTimeout (%v): "+
+			"the last candidate of a pass can overshoot the budget by a full assign",
+			placeBudget, assignTimeout, worker.CallTimeout)
 	}
 }

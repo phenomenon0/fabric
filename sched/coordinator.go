@@ -211,11 +211,12 @@ func (c *Coordinator) drainInbound() {
 }
 
 // CycleNow runs one cycle on the coordinator's goroutine and waits for it,
-// returning what the cycle hit. The error is forwarded rather than logged and
-// dropped because CycleNow's only caller is a test driving the scheduler by
-// hand: swallowing it made "the cycle ran" and "the cycle ran and the store was
-// broken" the same answer, which is a test suite that stays green through a
-// dead database.
+// returning what the cycle hit. Two callers: the tests, which drive the
+// scheduler by hand and need "the cycle ran" and "the cycle ran and the store
+// was broken" to be different answers, and Submit's nudge, which drops the
+// error. The drop is safe because cycle() has already logged every leg it
+// failed on, and a nudge has nobody to report to — the caller of Submit already
+// has its task id and its answer comes through Watch.
 func (c *Coordinator) CycleNow(ctx context.Context) error {
 	done := make(chan error, 1)
 	select {
@@ -279,6 +280,15 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 	} else if n > 0 {
 		c.log.Info("fabric/sched: forgot silent workers", "n", n)
 	}
+	// Wake this process's watchers once a cycle whatever happened above. Watch
+	// follows the journal on an in-process notification, so a row written by a
+	// second process against the same file — `fabric approve|reject -db …`,
+	// §14's decision until fabricd serves it itself — reached nobody blocked in
+	// Await until this process next wrote something of its own. A wakeup costs
+	// each watcher one re-read from its own cursor and carries no payload, so
+	// waking unconditionally is cheaper than asking the journal whether it
+	// moved.
+	c.st.Wake()
 	return firstErr
 }
 

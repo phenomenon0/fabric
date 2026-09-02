@@ -219,8 +219,16 @@ func TestADestructiveCapabilityCannotBeRunAsACommand(t *testing.T) {
 		t.Fatalf("handler ran %d times: an unapproved reboot happened, which is the whole "+
 			"thing §14 exists to stop", n)
 	}
-	if !strings.Contains(ferr.Hint, "ubmit") {
-		t.Errorf("hint = %q; a caller refused here has to be told where the approval lane is",
-			ferr.Hint)
+	// And the hint does NOT send the caller to Submit. §15.2 puts these verbs
+	// on the Command lane because they are at-most-once, and Invariant XII
+	// forbids the retrying lane for them — advising it is advising the one
+	// thing the invariant rules out. The honest hint names the lane that does
+	// not exist yet (§21, phase 4 round 3).
+	if !strings.Contains(ferr.Hint, "no approval lane exists for Commands") {
+		t.Errorf("hint = %q; a caller refused here has to be told what is missing", ferr.Hint)
+	}
+	if strings.Contains(ferr.Hint, "ubmit") {
+		t.Errorf("hint = %q; it points a destructive Command at Submit, which Invariant XII "+
+			"forbids for exactly these verbs", ferr.Hint)
 	}
 }

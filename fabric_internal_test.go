@@ -241,7 +241,11 @@ func TestBlockedTasksCanBeResumedOrRejectedThroughTheAPI(t *testing.T) {
 //
 // Risk resolves to the strictest claim: §14's gate is what stops a side effect
 // nobody wanted, and one provider saying "this is destructive" is evidence that
-// the others' silence is wrong.
+// the others' silence is wrong. It resolves as a verdict and not as a swapped
+// capability, because a provider is only entitled to classify the danger — the
+// reservation the quota is charged, the price the budget spends and the timeout
+// still have to be the ones the returned provider published, and only
+// request_fp is guaranteed equal between the two.
 //
 // request_fp does not resolve at all. A task row carries exactly one, and
 // placement refuses every candidate that does not match it — so a task
@@ -263,12 +267,18 @@ func TestOneCapabilityFromTwoDisagreeingProviders(t *testing.T) {
 			}
 			// The safe-looking one is written first in each order, and it is
 			// the one whose classification must not win.
+			// The two differ in price as well as in risk, because that is the
+			// half of the merge that must NOT move: a provider is entitled to
+			// classify the danger, not to dictate what the work reserves or
+			// costs.
 			plain := &fabricv0.Capability{
 				Name: "fs.write", RequestFp: []byte("v1"), ReplyFp: []byte("r"),
+				Cost: &fabricv0.Cost{PerCallMicro: 11},
 			}
 			dangerous := &fabricv0.Capability{
 				Name: "fs.write", RequestFp: []byte("v1"), ReplyFp: []byte("r"),
 				Risk: string(RiskDangerous),
+				Cost: &fabricv0.Cost{PerCallMicro: 22},
 			}
 			caps := map[string]*fabricv0.Capability{order[0]: plain, order[1]: dangerous}
 			for _, id := range order {
@@ -278,13 +288,24 @@ func TestOneCapabilityFromTwoDisagreeingProviders(t *testing.T) {
 					t.Fatalf("upsert %s: %v", id, err)
 				}
 			}
-			got, err := f.capability("fs.write", nil)
+			got, gated, err := f.capability("fs.write", nil)
 			if err != nil {
 				t.Fatalf("capability: %v", err)
 			}
-			if Risk(got.GetRisk()) != RiskDangerous {
-				t.Errorf("risk = %v with %s read first, want dangerous: an approval gate "+
-					"decided by worker_id order is not a gate", Risk(got.GetRisk()), order[0])
+			if !gated {
+				t.Errorf("gated = false with %s read first, want true: an approval gate "+
+					"decided by worker_id order is not a gate", order[0])
+			}
+			// And the capability itself is still whichever provider was read
+			// first — worker_id order, a disclosed ceiling — not the one that
+			// shouted loudest. Workers() is ordered by worker_id, so that is
+			// a-node in both runs; what must not happen is a-node's price being
+			// replaced by b-node's because b-node called the verb dangerous.
+			if want := caps["a-node"].GetCost().GetPerCallMicro(); got.GetCost().GetPerCallMicro() != want {
+				t.Errorf("capability price = %d, want %d: the merge is the verdict, not the "+
+					"whole advert — a provider that classifies a verb as destructive must not "+
+					"thereby dictate what the queue reserves and the budget spends",
+					got.GetCost().GetPerCallMicro(), want)
 			}
 
 			// Now the schemas disagree. This is the case the old merge could
@@ -297,7 +318,7 @@ func TestOneCapabilityFromTwoDisagreeingProviders(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("upsert: %v", err)
 			}
-			_, err = f.capability("fs.write", nil)
+			_, _, err = f.capability("fs.write", nil)
 			var e *Error
 			if !errorAs(err, &e) || e.Code != ErrSchemaMismatch.Code {
 				t.Fatalf("capability with two request schemas = %v, want SCHEMA_MISMATCH: "+

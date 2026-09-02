@@ -39,6 +39,32 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	// §7's quota, enforced here as well as in admission, because this is the
+	// only place the number is known. Admission charges the task's own
+	// requires_json; LEASE books res.Max(requires, chosen instance), and for
+	// the adverts §8.2 publishes — one name, N models, different vram_bytes —
+	// those are routinely different numbers. Charging the estimate and booking
+	// the instance let two 4 GiB submits reserve 40 GiB against a 24 GiB quota
+	// with no ADMISSION_REJECTED anywhere, which is §17 row 4a's headline
+	// criterion unreachable. Admission stays the cheap pre-filter; this is the
+	// fence.
+	p := pass{workers: workers, reserved: reserved, running: running,
+		quotas: map[string]map[string]int64{}}
+	queues, err := c.st.Queues()
+	if err != nil {
+		return err
+	}
+	for _, q := range queues {
+		if q.Quota != nil {
+			p.quotas[q.ID] = q.Quota
+		}
+	}
+	// Fleet-wide reserved_json, the same sum and the same ceiling admission
+	// compares against (§21, phase 4 round 1), updated in place as this pass
+	// books: two tasks admitted in one cycle must not both spend the last GiB.
+	if p.used, err = c.st.Reserved(); err != nil {
+		return err
+	}
 
 	// Wall clock, not c.now(): this bounds how long the single cycle goroutine
 	// is unavailable to workers, which is real elapsed time. The injectable
@@ -69,7 +95,7 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 			skip[q] = true
 			continue
 		}
-		placed, err := c.assign(ctx, now, deadline, ts[0], workers, reserved, running)
+		placed, err := c.assign(ctx, now, deadline, ts[0], &p)
 		if err != nil {
 			return err
 		}
@@ -92,6 +118,18 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 // process: it is the pass telling cycle() to stop, not an answer to a caller.
 var errSuperseded = errors.New("fabric/sched: a worker refused this coordinator as superseded")
 
+// pass is one placement pass's view of the cell: the workers, what is already
+// booked on each of them, and §7's quotas. Every map is rebuilt at the top of
+// the cycle from the table and mutated as the pass books, never carried across
+// cycles (§8, K8s #106361).
+type pass struct {
+	workers  []*store.Worker
+	reserved map[string]map[string]int64
+	running  map[string]int64
+	quotas   map[string]map[string]int64
+	used     map[string]int64
+}
+
 type candidate struct {
 	w  *store.Worker
 	cp *fabricv0.Capability
@@ -107,28 +145,36 @@ type candidate struct {
 }
 
 func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *store.Task,
-	workers []*store.Worker, reserved map[string]map[string]int64, running map[string]int64) (bool, error) {
+	p *pass) (bool, error) {
 
+	quota := p.quotas[t.Queue]
 	var cands []candidate
 	var maxCost float64
-	for _, w := range workers {
+	for _, w := range p.workers {
 		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
 			continue
 		}
-		cp := CapOf(w.Advert, t.Capability, t.Attrs)
+		// The whole filter is CapOf's predicate, not a check applied after it.
+		// A worker may advertise one name per model (§8.2), so choosing an
+		// instance before asking whether it fits threw away the worker whenever
+		// the preferred instance was the one with no room — and on omen, where
+		// the resident model is often the biggest, that is the normal case: the
+		// task stayed eligible with error_json NULL and nobody was told why.
+		free := res.Sub(w.Total, p.reserved[w.ID])
+		cp := CapOf(w.Advert, t.Capability, t.Attrs, func(c *fabricv0.Capability) bool {
+			// A fingerprint mismatch is not a near miss: the two sides disagree
+			// about the shape of the request, and sending it anyway is how a
+			// silent field-number reuse becomes a wrong answer (§10).
+			if !bytes.Equal(c.GetRequestFp(), t.RequestFP) {
+				return false
+			}
+			need := res.Max(t.Requires, c.GetRequires().GetUnits())
+			return res.Fits(free, need) && underQuota(quota, p.used, need)
+		})
 		if cp == nil {
 			continue
 		}
-		// A fingerprint mismatch is not a near miss: the two sides disagree
-		// about the shape of the request, and sending it anyway is how a
-		// silent field-number reuse becomes a wrong answer (§10).
-		if !bytes.Equal(cp.GetRequestFp(), t.RequestFP) {
-			continue
-		}
 		need := res.Max(t.Requires, cp.GetRequires().GetUnits())
-		if !res.Fits(res.Sub(w.Total, reserved[w.ID]), need) {
-			continue
-		}
 		cands = append(cands, candidate{w: w, cp: cp, need: need})
 		if x := price(cp); x > maxCost {
 			maxCost = x
@@ -142,7 +188,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		return false, nil
 	}
 	for i := range cands {
-		cands[i].score = score(t, cands[i], reserved, running, maxCost)
+		cands[i].score = score(t, cands[i], p.reserved, p.running, maxCost)
 	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
 	// ponytail: strict best-first. Ray picks randomly among the top-k to avoid
@@ -248,11 +294,12 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			// reserve for an attempt that cannot commit.
 			return false, nil
 		}
-		if reserved[cd.w.ID] == nil {
-			reserved[cd.w.ID] = map[string]int64{}
+		if p.reserved[cd.w.ID] == nil {
+			p.reserved[cd.w.ID] = map[string]int64{}
 		}
-		res.Add(reserved[cd.w.ID], cd.need)
-		running[cd.w.ID]++
+		res.Add(p.reserved[cd.w.ID], cd.need)
+		res.Add(p.used, cd.need)
+		p.running[cd.w.ID]++
 		return true, nil
 	}
 	return false, nil
@@ -286,6 +333,10 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 		// both "not resident", and scoring them equal sends a task to the
 		// expensive one half the time. Capped at 15 so it can never invert
 		// residency — a swap avoided always beats a cheaper swap taken.
+		//
+		// An instance that priced nothing takes unknownSwapCost and so
+		// saturates this penalty, which is the honest reading of an advert
+		// that did not say.
 		s -= min(15*float64(sec)/60, 15)
 	}
 	s += 30 * localFrac(t.Inputs, w.Advert.GetCasBloom())
@@ -357,14 +408,24 @@ func price(c *fabricv0.Capability) float64 {
 // two cold models is made here or nowhere. Config order was deciding a 60 s
 // reload against a 10 s one.
 //
-// ponytail: `loaded` then `swap_cost_s`. An advert that names no cost reads 0,
-// exactly as score() reads it, so a config with no evict_costs keeps config
-// order; scoring every matching entry needs the reservation and locality terms
-// per entry, which is a rewrite of assign() for a case that does not exist yet.
-func CapOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.Capability {
+// fits, when non-nil, is the caller's feasibility test, and it is applied
+// BEFORE the preference rather than after: placement's filter is per instance
+// (free capacity, the queue quota, the request fingerprint), so choosing the
+// resident model and then discovering it does not fit discarded the worker
+// along with the sibling instance that did.
+//
+// ponytail: `loaded` then `swap_cost_s`, over what fits. Scoring every matching
+// entry needs the locality and load terms per entry, which is a rewrite of
+// assign() for a case that does not exist yet.
+func CapOf(ad *fabricv0.Advert, name string, want map[string]string,
+	fits func(*fabricv0.Capability) bool) *fabricv0.Capability {
+
 	var found *fabricv0.Capability
 	for _, c := range ad.GetCaps() {
 		if c.GetName() != name || !AttrsMatch(c.GetAttrs(), want) {
+			continue
+		}
+		if fits != nil && !fits(c) {
 			continue
 		}
 		if c.GetAttrs()["loaded"] == "true" {
@@ -377,15 +438,33 @@ func CapOf(ad *fabricv0.Advert, name string, want map[string]string) *fabricv0.C
 	return found
 }
 
-// swapCost is the advertised seconds to make this instance resident. Unset or
-// unparseable is 0 — free — which is what score() already assumes of a cold
-// candidate that priced nothing.
+// unknownSwapCost is what an instance that priced no reload is charged: §8.1's
+// upper bound for a cold swap on omen, because "nobody told us" is not the same
+// claim as "free". Reading it as 0 made the advert that gave placement the
+// least information win every cold contest — on this machine llama-swap prices
+// 4 of 7 models, so the three unpriced ones beat an honestly declared 10 s.
+const unknownSwapCost = 60
+
+// swapCost is the advertised seconds to make this instance resident.
 func swapCost(c *fabricv0.Capability) int {
 	sec, err := strconv.Atoi(c.GetAttrs()["swap_cost_s"])
 	if err != nil || sec < 0 {
-		return 0
+		return unknownSwapCost
 	}
 	return sec
+}
+
+// underQuota is §7's ceiling asked about one candidate instance: only the keys
+// the quota names, because a quota_json that is silent about a key is unbounded
+// on it (a `vram_bytes` ceiling must not read a reserved cpu_milli as an
+// overdraft), and a nil quota is unbounded on everything.
+func underQuota(quota, used, need map[string]int64) bool {
+	for k, lim := range quota {
+		if used[k]+need[k] > lim {
+			return false
+		}
+	}
+	return true
 }
 
 // AttrsMatch is "exact or >=" (§8): a string constraint must match exactly, a

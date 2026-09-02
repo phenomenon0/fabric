@@ -168,6 +168,22 @@ func TestABatchTaskWaitsWhileAnotherQueueHoldsTheCard(t *testing.T) {
 	if got.Error.GetCode() != "ADMISSION_REJECTED" || !got.Error.GetRetryable() {
 		t.Fatalf("held task carries %v, want a retryable ADMISSION_REJECTED", got.Error)
 	}
+	// §17 row 4a's criterion is that the VRAM quota was charged fleet-wide, and
+	// the only thing that makes that visible to whoever is waiting is the
+	// message: this hold is the batch queue's own ceiling on vram_bytes, not
+	// its max_running slot, and the two are different knobs. A row that says
+	// only "ADMISSION_REJECTED" sends an operator to raise the wrong one.
+	if !strings.Contains(got.Error.GetMessage(), "vram_bytes") {
+		t.Errorf("reason = %q, want it to name vram_bytes: the card is what is full, and "+
+			"the queue also has a max_running that is not the blocker here",
+			got.Error.GetMessage())
+	}
+	// And it says when to come back. The task is not re-submitted by anyone —
+	// the cycle re-admits it — so a retryable hold with no retry_after is a
+	// caller polling as fast as it can for the 5 s this takes (§4.2).
+	if ra := got.Error.GetRetryAfterMs(); ra != uint32(sched.CycleEvery/time.Millisecond) {
+		t.Errorf("retry_after = %d ms, want %d", ra, sched.CycleEvery/time.Millisecond)
+	}
 
 	// Released, and admitted on the next tick — 5 s of fabric time, inside
 	// row 4's 10 s — with nobody re-submitting anything.
@@ -354,4 +370,113 @@ func TestAQuotaIsSummedAcrossNodesAndSoFleetWideCapacityGoesUnused(t *testing.T)
 			"learned about nodes — delete the ponytail comment in admitQueue with it",
 			got.State)
 	}
+}
+
+// §17 row 4a's headline is "the VRAM quota charged fleet-wide", and admission
+// alone cannot deliver it. Admission charges requires_json, which is frozen at
+// Submit from whichever instance CapOf resolved then; LEASE books
+// res.Max(requires, the instance placement actually chose). For §8.2's adverts
+// — one name, N models, different vram_bytes — those are different numbers, and
+// residency flips every 5 s under the adapter this stage adds.
+//
+// Two 4 GiB submits therefore passed a 24 GiB quota (4+4 ≤ 24) and then booked
+// 20 GiB each, with no ADMISSION_REJECTED anywhere. The same hole swallowed
+// fabric.Needs(fabric.Resources{}): requires empty, admission charges nothing,
+// placement books the whole model.
+func TestTheQuotaIsChargedWhatIsBookedAndNotWhatWasEstimated(t *testing.T) {
+	f := newFx(t)
+	if err := f.st.SetQueue(store.Queue{
+		ID: "gpu", Weight: 1, Quota: map[string]int64{"vram_bytes": 24 * gib},
+	}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	// The card is far bigger than the quota, so nothing but §7's ceiling can
+	// refuse anything here: this is the queue's limit, not the worker's ledger.
+	const small, big = 4 * gib, 20 * gib
+	w := f.addTwoModelWorker("gpu0", 64*gib, small, big)
+
+	// Both estimate 4 GiB. The resident instance is the 20 GiB one.
+	first := f.submitGPUTo("gpu", "first", small)
+	second := f.submitGPUTo("gpu", "second", small)
+	f.cycle()
+	w.waitRan("first")
+	f.waitState(first, "running")
+	if placed := w.taskPlaced("first")["model"]; placed != "big" {
+		t.Fatalf("first task placed on model=%q, want the resident big", placed)
+	}
+
+	// 20 GiB is booked and the quota is 24. The second task's own estimate says
+	// 4 GiB, but placing it on `big` would book 20 more.
+	w.waitRan("second")
+	f.waitState(second, "running")
+	if placed := w.taskPlaced("second")["model"]; placed != "small" {
+		t.Errorf("second task placed on model=%q, want small: booking `big` for it is "+
+			"40 GiB against a 24 GiB quota, which is the ceiling being overdrawn by the "+
+			"difference between what admission charged and what LEASE books", placed)
+	}
+	booked := f.get(first).Reserved["vram_bytes"] + f.get(second).Reserved["vram_bytes"]
+	if booked > 24*gib {
+		t.Errorf("queue gpu has %d bytes of VRAM booked against a %d-byte quota: a ceiling "+
+			"that is only checked against the estimate is not a ceiling", booked, 24*gib)
+	}
+
+	// And once the card really is at the ceiling, the refusal is the visible
+	// one §7 promises rather than a task quietly stuck eligible.
+	third := f.submitGPUTo("gpu", "third", small)
+	f.cycle()
+	got := f.get(third)
+	if got.State != "pending" || got.Error.GetCode() != "ADMISSION_REJECTED" {
+		t.Fatalf("third task is %q with %v, want pending / ADMISSION_REJECTED: 24 GiB of a "+
+			"24 GiB quota is booked", got.State, got.Error)
+	}
+}
+
+// The head-of-line charge is one queue's anti-starvation device, and it is
+// neither a reservation nor shared. Charging it into the cycle's running total
+// once per refused task inflated the shared card by N x requires — the backlog
+// is rebuilt from the table every cycle, so the phantom never drained — and
+// every queue processed after it read the inflation as an overdraft. A second
+// queue with its own generous quota and a free GPU stayed at
+// ADMISSION_REJECTED for the life of the process.
+func TestAHeldQueueDoesNotSpendAnotherQueuesQuota(t *testing.T) {
+	f := newFx(t)
+	// `gpu` sorts before `gpu2`, so the leak — if there is one — is charged
+	// before gpu2 is offered anything.
+	if err := f.st.SetQueue(store.Queue{
+		ID: "gpu", Weight: 1, Quota: map[string]int64{"vram_bytes": 12 * gib},
+	}); err != nil {
+		t.Fatalf("set queue gpu: %v", err)
+	}
+	if err := f.st.SetQueue(store.Queue{
+		ID: "gpu2", Weight: 1, Quota: map[string]int64{"vram_bytes": 24 * gib},
+	}); err != nil {
+		t.Fatalf("set queue gpu2: %v", err)
+	}
+	w := f.addGPUWorker("gpu0", 64*gib)
+
+	live := f.submitGPUTo("gpu", "live", 10*gib)
+	f.cycle()
+	w.waitRan("live")
+	f.waitState(live, "running")
+
+	// Four tasks `gpu` cannot admit: 10 GiB is in flight against a 12 GiB
+	// ceiling. Only 10 GiB is reserved anywhere in the cell.
+	var held []string
+	for _, n := range []string{"a", "b", "c", "d"} {
+		held = append(held, f.submitGPUTo("gpu", n, 4*gib))
+	}
+	small := f.submitGPUTo("gpu2", "small", 1*gib)
+	f.cycle()
+
+	for i, id := range held {
+		if got := f.get(id); got.State != "pending" {
+			t.Fatalf("held task %d is %q, want pending", i, got.State)
+		}
+	}
+	if got := f.get(small); got.State == "pending" {
+		t.Fatalf("the 1 GiB task in gpu2 is pending (%v): its own quota is 24 GiB and only "+
+			"10 GiB is reserved in the whole cell — the four refusals in another queue are "+
+			"not reservations and must not be charged to this one", got.Error)
+	}
+	w.waitRan("small")
 }

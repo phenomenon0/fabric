@@ -81,9 +81,17 @@ func (x *ChatMessage) GetContent() string {
 type GenerateRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Messages []*ChatMessage         `protobuf:"bytes,1,rep,name=messages" json:"messages,omitempty"`
-	// model names the capability instance to run, matching the `model` attr of
-	// the advert (§8.2). Empty asks the adapter for whatever is resident, which
-	// is the cheap answer by 40-60 s (§8.1).
+	// model is the caller's assertion about which instance answers, matching the
+	// `model` attr of the advert (§8.2). It does NOT choose one on the Task
+	// lane: placement picks the instance and reserves its VRAM before the
+	// handler is called, so what selects a model there is the submit's attrs
+	// (fabric.Attr("model", ...)), and a body that names a different one is
+	// refused rather than honoured — running weights the reservation never
+	// covered is the case Invariant XI exists to stop.
+	//
+	// On the Command lane there is no placement and no reservation, so this
+	// field is the only thing that can name a model. Empty asks the adapter for
+	// whatever is resident, which is the cheap answer by 40-60 s (§8.1).
 	Model     string `protobuf:"bytes,2,opt,name=model" json:"model,omitempty"`
 	MaxTokens uint32 `protobuf:"varint,3,opt,name=max_tokens,json=maxTokens" json:"max_tokens,omitempty"`
 	// Zero means "the backend's own default", not "greedy": field presence is

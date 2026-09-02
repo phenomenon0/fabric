@@ -37,17 +37,18 @@ func main() {
 	conf := flag.String("config", filepath.Join(os.Getenv("HOME"), ".config/llama-swap/config.yaml"), "llama-swap config.yaml")
 	dir := flag.String("dir", filepath.Join(os.TempDir(), "fabric-dayone"), "state directory")
 	prompt := flag.String("prompt", "In one sentence: what is a work fabric?", "the user message")
+	model := flag.String("model", "", "constrain the Task to one model in llama-swap's config; empty lets §8 choose")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *url, *conf, *dir, *prompt); err != nil {
+	if err := run(ctx, *url, *conf, *dir, *prompt, *model); err != nil {
 		slog.Error("dayone", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, url, conf, dir, prompt string) error {
+func run(ctx context.Context, url, conf, dir, prompt, model string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -87,7 +88,18 @@ func run(ctx context.Context, url, conf, dir, prompt string) error {
 	// Task: the same call through the table. It is admitted by the
 	// `interactive` queue, placed by §8 (which prefers the resident model), leased, and its
 	// reply is durable whether or not this process is still waiting.
-	id, err := fabric.Submit(ctx, f, "llm.generate", req, fabric.Queue("interactive"))
+	//
+	// -model is an attr, not a field of the request. On this lane placement
+	// chooses the instance and reserves that model's VRAM before the handler
+	// runs, so the thing that has to be constrained is what §8 filters on;
+	// GenerateRequest.model is the caller asserting which model answered, and
+	// a body that disagrees with the placement is refused (Invariant XI).
+	// Left empty, §8 takes whatever llama-swap already has in VRAM.
+	opts := []fabric.TaskOption{fabric.Queue("interactive")}
+	if model != "" {
+		opts = append(opts, fabric.Attr("model", model))
+	}
+	id, err := fabric.Submit(ctx, f, "llm.generate", req, opts...)
 	if err != nil {
 		return fmt.Errorf("Submit: %w", err)
 	}

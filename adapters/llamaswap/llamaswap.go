@@ -76,7 +76,18 @@ type adapter struct {
 
 	mu     sync.Mutex
 	loaded map[string]bool
+	// fails counts consecutive probe failures. A stale `loaded` is worth +50 in
+	// §8's score, so re-advertising the last good snapshot while llama-swap is
+	// down aims every llm.generate on the fabric at a model that is not there.
+	fails int
 }
+
+// probeGiveUp is how many consecutive failed probes make the advert drop back
+// to "nothing is resident". Three at refreshEvery is 15 s, the same window §6
+// gives a worker's advert before placement stops believing it — long enough
+// that a restart of llama-swap does not cost the fleet its residency scores,
+// short enough that a wedged one stops attracting work.
+const probeGiveUp = 3
 
 // Register advertises one `llm.generate` per model in llama-swap's config and
 // serves them all with one handler (§15: an adapter is one Register that calls
@@ -224,7 +235,6 @@ func (a *adapter) poll(ctx context.Context) {
 			changed, err := a.refresh(ctx)
 			if err != nil {
 				a.log.Warn("fabric/llamaswap: residency", "url", a.cfg.URL, "err", err)
-				continue
 			}
 			if !changed {
 				continue
@@ -245,24 +255,26 @@ type running struct {
 }
 
 // refresh reads which models are resident and reports whether that changed.
+// The bool is meaningful even when the error is non-nil: a probe that keeps
+// failing eventually changes the advert, by giving up on the last snapshot.
 func (a *adapter) refresh(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.URL+"/running", nil)
 	if err != nil {
-		return false, err
+		return a.probeFailed(), err
 	}
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return false, err
+		return a.probeFailed(), err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("GET /running: %s", resp.Status)
+		return a.probeFailed(), fmt.Errorf("GET /running: %s", resp.Status)
 	}
 	var r running
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return false, err
+		return a.probeFailed(), err
 	}
 	now := map[string]bool{}
 	for _, e := range r.Running {
@@ -282,7 +294,26 @@ func (a *adapter) refresh(ctx context.Context) (bool, error) {
 		}
 	}
 	a.loaded = now
+	a.fails = 0
 	return changed, nil
+}
+
+// probeFailed records one failed probe and reports whether the advert has to be
+// republished because of it. After probeGiveUp in a row the resident set is
+// dropped: the advert then says "nothing is known to be resident", which is
+// true, instead of re-publishing the last good snapshot forever. `loaded` is
+// worth +50 in §8's score, so a stale true does not merely age — it actively
+// pulls every llm.generate on the fabric onto a server that is not answering,
+// for as long as the worker itself keeps heartbeating.
+func (a *adapter) probeFailed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fails++
+	if a.fails < probeGiveUp || len(a.loaded) == 0 {
+		return false
+	}
+	a.loaded = map[string]bool{}
+	return true
 }
 
 // resident is the model llama-swap currently has in VRAM, or "" for none. The

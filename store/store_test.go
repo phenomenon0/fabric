@@ -536,6 +536,13 @@ func TestExpiredDeadlinesCancelOnlyWorkThatHasNotStarted(t *testing.T) {
 	late := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second)})
 	admittedLate := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second)})
 	mustAdmit(t, s, admittedLate)
+	// §14's blocked is a task waiting on a human, and a human who did not
+	// answer inside the deadline is precisely what a deadline is for. Sweeping
+	// only pending and eligible left it in the approvals queue forever, still
+	// asking for a decision about work whose answer is already too late, and
+	// its caller's Await never returned.
+	blockedLate := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second),
+		BlockReason: "APPROVAL_REQUIRED"})
 	running := submit(t, s, Submission{Idempotent: true, Deadline: t0.Add(time.Second)})
 	mustAdmit(t, s, running)
 	epoch, err := s.Lease(t0, running, "omen/a", t0.Add(30*time.Second), nil)
@@ -552,10 +559,10 @@ func TestExpiredDeadlinesCancelOnlyWorkThatHasNotStarted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expire: %v", err)
 	}
-	if len(ids) != 2 {
-		t.Fatalf("expired %v, want the pending and the eligible one", ids)
+	if len(ids) != 3 {
+		t.Fatalf("expired %v, want the pending, the eligible and the blocked one", ids)
 	}
-	for _, id := range []string{late, admittedLate} {
+	for _, id := range []string{late, admittedLate, blockedLate} {
 		got, err := s.Get(id)
 		if err != nil {
 			t.Fatal(err)
@@ -579,6 +586,18 @@ func TestExpiredDeadlinesCancelOnlyWorkThatHasNotStarted(t *testing.T) {
 	}
 	if got, _ := s.Get(live); got.State != "pending" {
 		t.Errorf("a task inside its deadline was expired: state = %q", got.State)
+	}
+	// And it is off the approvals queue, which is the operator-visible half:
+	// a list of decisions that includes ones nobody can act on any more is a
+	// list operators stop reading.
+	blocked, err := s.Blocked(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range blocked {
+		if b.ID == blockedLate {
+			t.Errorf("%s is still awaiting approval after its deadline passed", b.ID)
+		}
 	}
 
 	// Idempotent in the reaper's sense: a second sweep finds nothing left and
