@@ -351,6 +351,12 @@ func (b *Bus) stream(ctx context.Context, subject string) (jetstream.Stream, err
 
 // streamName turns a subject into a legal stream name: NATS allows
 // [A-Za-z0-9_-] there, and every §9.2 subject is dots and those.
+//
+// ponytail: '.' and '_' collapse to the same character, so "evt.a.b" and
+// "evt.a_b" would name one stream. Latent — nothing in the fabric declares a
+// durable subject yet — and it goes away with the ceiling above: when phase 3
+// declares durable topics the stream name comes from the topic, not from the
+// subject string.
 func streamName(subject string) string {
 	return strings.ToUpper(strings.NewReplacer(".", "_", "*", "X", ">", "ALL", "/", "_").Replace(subject))
 }
@@ -373,8 +379,13 @@ func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Dur
 // Watch replays the current keys under prefix and then follows them.
 //
 // prefix is a subject prefix ending in "." (bus.KeyWorkers), which becomes a
-// NATS key filter by appending ">". A delete, a purge or a TTL expiry all
-// arrive as gone=true.
+// NATS key filter by appending ">". A delete and a purge arrive as gone=true.
+//
+// A bucket TTL expiry does NOT: JetStream removes the message and sends no
+// delete marker, so the key simply stops being reported and a watcher started
+// later never sees it at all. That is why §6's liveness is the coordinator's
+// judgement on last_heartbeat_at and not this flag — the flag is the prompt
+// path, the timestamp is the one that cannot be missed.
 func (b *Bus) Watch(prefix string, h func(key string, val []byte, gone bool)) (bus.Sub, error) {
 	kv, err := b.bucket(prefix)
 	if err != nil {

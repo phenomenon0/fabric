@@ -251,6 +251,29 @@ func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
 	return err
 }
 
+// DeleteWorker drops one advert. The transport reporting a key as gone — a
+// delete or a purge in FABRIC_WORKERS — is the prompt half of §6's "a worker
+// that stops heartbeating disappears from placement in ≤15 s".
+func (s *Store) DeleteWorker(id string) error {
+	_, err := s.w.Exec(`DELETE FROM workers WHERE worker_id=?`, id)
+	return err
+}
+
+// PruneWorkers deletes adverts not heard from since `before`. It is the half
+// that does not depend on the transport: a NATS bucket TTL expiry arrives as
+// nothing at all (no delete marker), so without this the table would keep one
+// permanent row per process start — every restart mints a new worker_id
+// (<node>/<boot_id>) — and every placement cycle would load, unmarshal and
+// filter all of them forever. §5.2 makes workers durability class C: rebuilt
+// from heartbeats, so nothing is lost by forgetting one.
+func (s *Store) PruneWorkers(before time.Time) (int64, error) {
+	r, err := s.w.Exec(`DELETE FROM workers WHERE last_heartbeat_at < ?`, ms(before))
+	if err != nil {
+		return 0, err
+	}
+	return r.RowsAffected()
+}
+
 // Workers returns every known worker; placement filters the dead ones by
 // last_heartbeat_at, so they are not deleted here.
 //

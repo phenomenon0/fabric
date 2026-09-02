@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
+
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 )
@@ -62,14 +64,13 @@ func TestRequestReply(t *testing.T) {
 		t.Fatalf("reply = %q, want %q", got, "ping!")
 	}
 
-	// No subscriber at all: one round trip, not a two-second stall.
-	start := time.Now()
-	_, err = srv.Request(t.Context(), bus.SubjAssign("home", "gone"), nil, 2*time.Second)
-	if !errors.Is(err, bus.ErrNoResponders) {
+	// No subscriber at all is its own answer. ErrNoResponders can only come
+	// from the server saying so immediately; the 2 s deadline surfaces as
+	// DeadlineExceeded instead (TestRequestTimeout), so this assertion is the
+	// whole "one round trip, not a stall" intent with no wall-clock bound to
+	// misfire on a loaded machine.
+	if _, err = srv.Request(t.Context(), bus.SubjAssign("home", "gone"), nil, 2*time.Second); !errors.Is(err, bus.ErrNoResponders) {
 		t.Fatalf("err = %v, want ErrNoResponders", err)
-	}
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("no-responders took %v; it should not wait out the timeout", d)
 	}
 }
 
@@ -134,11 +135,13 @@ func TestAnnounceWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seen := make(chan string, 8)
-	sub, err := srv.Watch(bus.KeyWorkers("home"), func(key string, val []byte, gone bool) {
-		if !gone {
-			seen <- key + "=" + string(val)
+	seen, gone := make(chan string, 8), make(chan string, 8)
+	sub, err := srv.Watch(bus.KeyWorkers("home"), func(key string, val []byte, isGone bool) {
+		if isGone {
+			gone <- key
+			return
 		}
+		seen <- key + "=" + string(val)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -155,6 +158,63 @@ func TestAnnounceWatch(t *testing.T) {
 	}
 	if got := recv(t, seen); got != late+"=advert-2" {
 		t.Fatalf("follow = %q, want the advert written after the watch started", got)
+	}
+
+	// A dead worker's advert has to be observable as gone, not merely stale:
+	// §6 says a worker that stops heartbeating leaves placement in ≤15 s, and
+	// sched drops its row on this flag. An inverted or dropped `gone` would
+	// leave a departed worker eligible for placement forever.
+	kv, err := jetstream.New(srv.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers, err := kv.KeyValue(t.Context(), "FABRIC_WORKERS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workers.Delete(t.Context(), late); err != nil {
+		t.Fatal(err)
+	}
+	if got := recv(t, gone); got != late {
+		t.Fatalf("delete reported key %q, want %q with gone=true", got, late)
+	}
+}
+
+// TestBucketConfig asserts the two §9.2 buckets are configured the way
+// Invariant XV needs, because neither choice can be caught behaviourally
+// inside a test: FABRIC_WORKERS expiring takes 15 s of real time, and
+// FABRIC_CELLS *not* expiring is the absence of an event.
+//
+// FABRIC_CELLS carries the monotonic cell epoch. If the key expired, the next
+// holder would claim it fresh at epoch 1 while a partitioned worker still
+// remembered 7, and every message from the new coordinator would be refused as
+// STALE_COORDINATOR — the exact split-brain the fence exists to catch. A TTL
+// "tidied" onto that bucket must fail here.
+func TestBucketConfig(t *testing.T) {
+	srv := open(t)
+	js, err := jetstream.New(srv.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		bucket string
+		want   time.Duration
+		why    string
+	}{
+		{"FABRIC_WORKERS", natsbus.WorkerTTL, "§9.2's 15 s advert TTL; the coordinator filters last_heartbeat_at on the same number"},
+		{"FABRIC_CELLS", 0, "Invariant XV: expiring the key would reset the monotonic cell epoch the fence rests on"},
+	} {
+		kv, err := js.KeyValue(t.Context(), tc.bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := kv.Status(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.TTL() != tc.want {
+			t.Errorf("%s TTL = %v, want %v — %s", tc.bucket, st.TTL(), tc.want, tc.why)
+		}
 	}
 }
 

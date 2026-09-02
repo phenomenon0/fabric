@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +32,12 @@ const (
 	CycleEvery      = 5 * time.Second
 	WorkerDeadAfter = 15 * time.Second
 	assignTimeout   = 2 * time.Second
+
+	// workerRetention is how long a silent advert stays in the table after it
+	// has stopped counting for placement. It is a multiple of WorkerDeadAfter
+	// rather than equal to it so a worker that comes back inside a few cycles
+	// keeps its row (and its loaded-model score) instead of being re-learned.
+	workerRetention = 4 * WorkerDeadAfter
 )
 
 // Config is everything the coordinator needs. Now is injectable so the tests
@@ -203,6 +210,15 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 	if err := c.place(ctx, now); err != nil {
 		fail("place", err)
 	}
+	// Forget adverts nothing has refreshed. A NATS bucket TTL expiry arrives as
+	// no event at all — there is no delete marker — so the Watch below cannot be
+	// the only thing that removes rows; without this every process restart, which
+	// mints a fresh worker_id, would leave one permanent row behind.
+	if n, err := c.st.PruneWorkers(now.Add(-workerRetention)); err != nil {
+		fail("prune workers", err)
+	} else if n > 0 {
+		c.log.Info("fabric/sched: forgot silent workers", "n", n)
+	}
 	return firstErr
 }
 
@@ -240,7 +256,17 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// running cycle would stall a worker for the length of a placement round
 	// trip to gain nothing: SQLite has one writer either way.
 	s, err := c.bus.Watch(bus.KeyWorkers(c.cell), func(key string, val []byte, gone bool) {
+		// A delete or purge is the prompt path: the row goes now rather than
+		// waiting out workerRetention. The key is the transport's own name for
+		// the worker, so it needs no body to trust.
 		if gone {
+			id := strings.TrimPrefix(key, bus.KeyWorkers(c.cell))
+			if id == key || id == "" {
+				return
+			}
+			if err := c.st.DeleteWorker(id); err != nil {
+				c.log.Error("fabric/sched: delete worker", "worker", id, "err", err)
+			}
 			return
 		}
 		var ad fabricv0.Advert

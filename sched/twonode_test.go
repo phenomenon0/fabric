@@ -229,26 +229,41 @@ func (f *netFx) ranBy(label string) map[string]int {
 	return out
 }
 
-// settle gives anything already on the wire time to be delivered and applied.
-// A closed connection cannot send more, but it can have sent already, and NATS
-// offers no "everything you were given is now applied" barrier from the outside.
-func settle() { time.Sleep(20 * netTick) }
-
 // advancePast moves the fake clock past the latest lease the coordinator has
 // granted for these tasks, so REAP is certain to see every one of them expired.
+//
+// It loops on the store's own state instead of sleeping first. A renew that was
+// already on the wire when the link died lands whenever it lands — possibly
+// between the Get below and the Advance — and extends the lease past the clock
+// we just moved to. REAP would then never fire and the caller's waitState would
+// hang to its 30 s deadline: a flake that is silent until it is a timeout. The
+// exit condition is the thing the test actually needs ("no task's lease outlives
+// the clock"), so a slow machine makes this take another turn rather than fail.
 func (f *netFx) advancePast(ids map[string]string) {
 	f.t.Helper()
-	latest := f.clk.Now()
-	for _, id := range ids {
-		t, err := f.st.Get(id)
-		if err != nil {
-			f.t.Fatalf("get %s: %v", id, err)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		latest := f.clk.Now()
+		for _, id := range ids {
+			t, err := f.st.Get(id)
+			if err != nil {
+				f.t.Fatalf("get %s: %v", id, err)
+			}
+			if t.LeaseUntil.After(latest) {
+				latest = t.LeaseUntil
+			}
 		}
-		if t.LeaseUntil.After(latest) {
-			latest = t.LeaseUntil
+		if !latest.After(f.clk.Now()) {
+			return
 		}
+		f.clk.Advance(latest.Sub(f.clk.Now()) + time.Second)
+		if time.Now().After(deadline) {
+			f.t.Fatalf("leases kept being renewed past the clock; the link that was closed is still writing")
+		}
+		// One tick, so a renewal already in flight is applied before the recheck
+		// rather than after it.
+		time.Sleep(netTick)
 	}
-	f.clk.Advance(latest.Sub(f.clk.Now()) + time.Second)
 }
 
 // TestNATSPlacementIsExclusiveAndTyped is §17 row 2's headline: 100 tasks
@@ -302,6 +317,45 @@ func TestNATSPlacementIsExclusiveAndTyped(t *testing.T) {
 	}
 }
 
+// TestNATSResidencyLandsTheWork is §17 row 2's second criterion — "≥ 90 % of
+// model=qwen3.6 land on omen while resident" — over the transport the phase
+// delivers.
+//
+// The exclusivity test above cannot say anything about this: there, each task
+// had exactly one eligible worker, so the sort never chose. Here BOTH workers
+// serve model=a and both fit the task, so the only thing separating them is
+// §8's residency term (+50 for `loaded=true`), and §8.1 is why it has to
+// dominate: on omen a cold swap is 40-60 s on a 5 s call, so a fabric that
+// spreads the work evenly is 10x slower than one that does not, while looking
+// perfectly healthy.
+//
+// The resident worker is named last so it loses every tie-break there is —
+// `store.Workers` scans ORDER BY worker_id and §8's sort is stable, so with the
+// residency term gone every one of these tasks lands on the cold node instead.
+// One at a time, because free capacity is what the FILTER step judges: two
+// tasks in flight on a 4-slot worker would let the second land on the cold node
+// for a reason that is not the score, and the criterion is about the choice.
+func TestNATSResidencyLandsTheWork(t *testing.T) {
+	f := newNetFx(t)
+	f.addNode("aaa-cold", map[string]string{"model": "a"}, nil)
+	f.addNode("zzz-resident", map[string]string{"model": "a", "loaded": "true"}, nil)
+	f.waitWorkers(2)
+
+	const n = 20
+	landed := map[string]int{}
+	for i := range n {
+		label := fmt.Sprintf("resident%02d", i)
+		f.waitState(f.submit(label, map[string]string{"model": "a"}), "succeeded")
+		for id, c := range f.ranBy(label) {
+			landed[id] += c
+		}
+	}
+	if got := landed["zzz-resident"]; got*10 < n*9 {
+		t.Fatalf("%d of %d tasks landed on the resident worker (%v), want at least 90%%: "+
+			"§8's residency term is the whole of §8.1", got, n, landed)
+	}
+}
+
 // TestNATSWorkerLossIsReaped is the failure the in-process bus cannot stage: a
 // worker's link to the fabric dies while it holds leases.
 //
@@ -346,8 +400,9 @@ func TestNATSWorkerLossIsReaped(t *testing.T) {
 	// link died still lands, and it extends the lease from whatever the clock
 	// said when it was applied — so an advance of exactly LeaseTTL is a race
 	// the test loses roughly half the time, and loses silently, by hanging.
-	// Reading the granted lease is what a real reaper does anyway.
-	settle()
+	// Reading the granted lease is what a real reaper does anyway, and
+	// advancePast rereads until no lease outlives the clock rather than
+	// sleeping a guessed interval first.
 	f.advancePast(ids)
 	for _, id := range ids {
 		f.waitState(id, "pending")

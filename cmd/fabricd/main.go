@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/oklog/ulid/v2"
+	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/cell"
@@ -68,7 +71,7 @@ func run() error {
 	// sequence on the same machine are two leaders, and the epoch has to move
 	// between them.
 	hostname, _ := os.Hostname()
-	owner := hostname + "/" + store.NewID(time.Now())
+	owner := hostname + "/" + ulid.MustNewDefault(time.Now()).String()
 	lease, err := cell.Claim(ctx, b, bus.KeyCoord(*cellN), owner, cell.LeaseTTL, time.Now)
 	if err != nil {
 		return fmt.Errorf("coordinator lease: %w", err)
@@ -83,18 +86,41 @@ func run() error {
 	}
 	defer co.Close()
 
-	go renew(ctx, lease, stop, log)
+	// Losing leadership is an exit, and it has to be an exit the shell can see:
+	// a coordinator that keeps running with a dead lease is the split brain the
+	// epoch exists to prevent, and reporting success on the way out would let a
+	// supervisor treat it as a clean shutdown and not restart it.
+	lost := make(chan error, 1)
+	go renew(ctx, lease, lost, log)
 	log.Info("fabricd: serving", "url", b.URL(), "db", *db, "cell", *cellN, "coord_epoch", lease.Epoch())
-	<-ctx.Done()
-	log.Info("fabricd: stopping")
-	return nil
+	select {
+	case <-ctx.Done():
+		log.Info("fabricd: stopping")
+		return nil
+	case err := <-lost:
+		return err
+	}
 }
 
-// renew keeps the leadership lease alive and stops the process if it is lost.
+// renew keeps the leadership lease alive and reports on lost when it is gone.
 // Continuing without it would be the split brain the epoch exists to prevent —
 // this fabricd would keep writing its own SQLite while every worker refused
 // its Assigns with STALE_COORDINATOR, which is a silent outage.
-func renew(ctx context.Context, l *cell.Lease, stop context.CancelFunc, log *slog.Logger) {
+//
+// Only a lease that is actually gone ends the process. §16 renews at a third of
+// the TTL precisely so two round trips can fail without losing leadership; a
+// bus hiccup that killed the coordinator on the first missed renewal would make
+// the timing margin the spec asked for unreachable.
+// fatal decides whether a failed renewal ends this coordinator. A takeover
+// does, immediately: somebody else holds coord.<cell> and every worker will
+// refuse this instance's Assigns. A transient failure does not until the lease
+// this process still holds has actually run out — which is the only reason §16
+// renews at a third of the TTL.
+func fatal(err error, until, now time.Time) bool {
+	return errors.Is(err, fabric.ErrLeaseLost) || !now.Before(until)
+}
+
+func renew(ctx context.Context, l *cell.Lease, lost chan<- error, log *slog.Logger) {
 	t := time.NewTicker(cell.RenewEvery)
 	defer t.Stop()
 	for {
@@ -102,11 +128,17 @@ func renew(ctx context.Context, l *cell.Lease, stop context.CancelFunc, log *slo
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := l.Renew(ctx); err != nil {
-				log.Error("fabricd: leadership lost", "err", err)
-				stop()
-				return
+			err := l.Renew(ctx)
+			if err == nil {
+				continue
 			}
+			if !fatal(err, l.Until(), time.Now()) {
+				log.Warn("fabricd: renew failed, lease still held", "err", err, "until", l.Until())
+				continue
+			}
+			log.Error("fabricd: leadership lost", "err", err)
+			lost <- fmt.Errorf("leadership lost: %w", err)
+			return
 		}
 	}
 }

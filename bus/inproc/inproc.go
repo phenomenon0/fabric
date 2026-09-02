@@ -271,7 +271,11 @@ func (b *Bus) GetObject(ctx context.Context, name string) (io.ReadCloser, error)
 	defer b.mu.Unlock()
 	data, ok := b.obj[name]
 	if !ok {
-		return nil, bus.ErrNoResponders
+		// ErrKeyNotFound, the same sentinel bus/nats returns for a missing
+		// blob: a Get for an object nobody stored is a name that is not there,
+		// not a subject nobody is subscribed to, and the two transports must
+		// agree on which (§9.1).
+		return nil, bus.ErrKeyNotFound
 	}
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
@@ -307,7 +311,13 @@ func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (u
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.kv[key]; !ok {
-		return 0, bus.ErrKeyNotFound
+		// A key that vanished under the writer is a lost CAS, not a missing
+		// key: the revision it held is gone, which is what ErrConflict means
+		// everywhere else. bus/nats reports the same case as a wrong
+		// last-sequence conflict, and cell.Lease.Renew only translates
+		// ErrConflict into LEASE_LOST — a second sentinel here would make a
+		// purged lease terminal on one transport and a raw error on the other.
+		return 0, bus.ErrConflict
 	}
 	if b.rev[key] != rev {
 		return 0, bus.ErrConflict

@@ -5,6 +5,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -208,7 +209,7 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 		}
 		out, err := h(ctx, m.Data)
 		if err != nil {
-			rep.Outcome = &fabricv0.Complete_Error{Error: wireErr(err)}
+			rep.Outcome = &fabricv0.Complete_Error{Error: WireErr(err)}
 		} else {
 			rep.Outcome = &fabricv0.Complete_Result{Result: out}
 		}
@@ -265,6 +266,8 @@ func (w *Worker) Serve(ctx context.Context) error {
 			return err
 		}
 	}
+
+	w.watchCoord()
 
 	if err := w.Heartbeat(w.ctx, w.now()); err != nil {
 		return err
@@ -447,6 +450,60 @@ func (w *Worker) onCancel(m bus.Msg) {
 	w.abort(c.GetTaskId(), c.GetEpoch())
 }
 
+// watchCoord seeds and then keeps raising Invariant XV's high-water mark from
+// FABRIC_CELLS, which is where §13.1 rule 2 says a worker remembers it from:
+// "the highest coord_epoch it has seen **in KV**".
+//
+// Learning it only from incoming messages leaves two holes, and both are the
+// failure the fence exists for. A worker that has only ever heard from leader A
+// at epoch 1 accepts A's next Assign even after standby B has taken the CAS
+// lease at epoch 2 — the mark would not move until B itself placed work here,
+// so the superseded leader wins the race it is supposed to lose. And an
+// in-process mark starts at 0 on every restart, so a freshly started worker
+// obeys any coordinator epoch at all, including one that was replaced hours
+// ago. Reading the key answers both without waiting to be told.
+//
+// The KV half of the transport is optional (§21: a bus that cannot CAS can
+// still carry tasks), so this degrades to the message-derived mark rather than
+// refusing to serve — but such a transport has no FABRIC_CELLS for a
+// coordinator to have been elected in either.
+func (w *Worker) watchCoord() {
+	kv, ok := w.cfg.Bus.(bus.KV)
+	if !ok {
+		w.log.Warn("fabric/worker: bus has no KV; coord_epoch is learned from messages only",
+			"invariant", "XV")
+		return
+	}
+	key := bus.KeyCoord(w.cfg.Cell)
+	read := func(val []byte) {
+		var rec bus.CellRecord
+		if err := json.Unmarshal(val, &rec); err != nil {
+			w.log.Error("fabric/worker: coord record", "key", key, "err", err)
+			return
+		}
+		w.observeCoord(rec.Epoch)
+	}
+	// The Get is synchronous so the mark is already up before Serve returns and
+	// the first Assign can be judged; the Watch is what keeps it rising while
+	// this worker is idle and nobody is sending it anything.
+	if e, err := kv.Get(w.ctx, key); err == nil {
+		read(e.Value)
+	} else if !errors.Is(err, bus.ErrKeyNotFound) {
+		w.log.Warn("fabric/worker: reading the coordinator lease", "key", key, "err", err)
+	}
+	s, err := w.cfg.Bus.Watch(bus.KeyCells(w.cfg.Cell), func(k string, val []byte, gone bool) {
+		if k != key || gone {
+			return
+		}
+		read(val)
+	})
+	if err != nil {
+		w.log.Warn("fabric/worker: watching the coordinator lease", "key", key, "err", err)
+		return
+	}
+	w.subs = append(w.subs, s)
+}
+
 // observeCoord raises the coordinator high-water mark.
 func (w *Worker) observeCoord(e uint64) {
 	for {
@@ -563,7 +620,7 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 
 	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID}
 	if herr != nil {
-		c.Outcome = &fabricv0.Complete_Error{Error: wireErr(herr)}
+		c.Outcome = &fabricv0.Complete_Error{Error: WireErr(herr)}
 	} else {
 		c.Outcome = &fabricv0.Complete_Result{Result: out}
 	}
@@ -578,12 +635,12 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	}
 }
 
-// wireErr names a handler failure in §4.2's vocabulary. Invariant VIII is that
+// WireErr names a handler failure in §4.2's vocabulary. Invariant VIII is that
 // a remote failure is never a bare Go error, so an unclassified one is not
 // passed through: it becomes WORKER_LOST, the one code of the thirteen that
 // means "this attempt produced no result and the fabric may try again", with
 // the original text kept as the message.
-func wireErr(err error) *fabricv0.Error {
+func WireErr(err error) *fabricv0.Error {
 	var coded interface{ Proto() *fabricv0.Error }
 	if errors.As(err, &coded) {
 		return coded.Proto()

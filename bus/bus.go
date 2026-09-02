@@ -24,6 +24,13 @@ var ErrNoResponders = errors.New("fabric/bus: no responders")
 // it ran, and it answered nothing. That is a broken provider, not a slow one,
 // and returning a timeout for it made a bug that is instant look like a
 // network problem worth retrying (Invariant VIII).
+//
+// ponytail: inproc-only, and no caller may branch on it. Over NATS a responder
+// that answers nothing is indistinguishable from a slow one, so it surfaces as
+// a deadline (bus/nats ceiling note, §21). Code that treated ErrNoReply as a
+// separate outcome would behave differently on the two transports, which is the
+// divergence §9.1's single interface exists to prevent; the root package folds
+// it into TIMEOUT for exactly that reason.
 var ErrNoReply = errors.New("fabric/bus: handler sent no reply")
 
 // Msg is one delivery. Reply is nil unless the message came from Request.
@@ -85,6 +92,18 @@ func SubjCell(cell, name string) string { return "fabric." + cell + ".cell." + n
 func KeyCells(cell string) string      { return "fabric." + cell + ".cell." }
 func KeyCell(cell, name string) string { return KeyCells(cell) + name }
 func KeyCoord(cell string) string      { return KeyCell(cell, "coord."+cell) }
+
+// CellRecord is §9.2's FABRIC_CELLS value: {owner, epoch, until}, JSON so
+// `nats kv get FABRIC_CELLS coord.home` prints something legible (§21).
+//
+// It lives beside the key helpers because it has two readers that cannot import
+// each other: cell writes it, and a worker reads coord.<cell> out of it to seed
+// Invariant XV's high-water mark before it has been sent anything.
+type CellRecord struct {
+	Owner string    `json:"owner"`
+	Epoch uint64    `json:"epoch"`
+	Until time.Time `json:"until"`
+}
 
 // Entry is one KV read: the bytes and the revision a CAS writes against.
 type Entry struct {

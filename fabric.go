@@ -281,12 +281,15 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 
 	attempts := spec.MaxAttempts
 	if attempts <= 0 {
-		// §16: a non-idempotent capability gets one attempt, so a lost lease
-		// blocks it instead of running the side effect twice.
 		attempts = 3
-		if !adv.GetIdempotent() {
-			attempts = 1
-		}
+	}
+	// §16: a non-idempotent capability gets one attempt, so a lost lease blocks
+	// it instead of running the side effect twice. This is a clamp, not a
+	// default: the capability's own claim about repeatability outranks the
+	// caller's retry budget, because the caller cannot know whether a second
+	// attempt duplicates a payment or an actuator move (Invariant XII).
+	if !adv.GetIdempotent() && attempts > 1 {
+		attempts = 1
 	}
 	payload, err := proto.Marshal(in)
 	if err != nil {

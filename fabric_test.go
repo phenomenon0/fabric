@@ -403,6 +403,39 @@ func TestANonIdempotentCapabilityGetsOneAttemptByDefault(t *testing.T) {
 	} else if st.MaxAttempts != 3 {
 		t.Errorf("max_attempts = %d on an idempotent capability, want §16's 3", st.MaxAttempts)
 	}
+
+	// A caller asking for retries does not get them either. The advert's claim
+	// about repeatability outranks the caller's budget, because the caller is
+	// the side that cannot know whether attempt two is a second reboot: it
+	// never sees the capability's idempotence. A one-attempt rule that only
+	// applied when the caller said nothing would be defeated by a hopeful
+	// MaxAttempts(5) on a wrapper written by somebody who never read §16.
+	before := runs.Load()
+	loud, err := fabric.Submit(ctx, f, "device.reboot", &fabricv0.Envelope{Id: "boot-again"},
+		fabric.MaxAttempts(5))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if st, err := fabric.Status(f, loud); err != nil {
+		t.Fatalf("status: %v", err)
+	} else if st.MaxAttempts != 1 {
+		t.Fatalf("max_attempts = %d after MaxAttempts(5) on a non-idempotent capability, want 1",
+			st.MaxAttempts)
+	}
+	if _, err := fabric.Await[*fabricv0.Envelope](ctx, f, loud); err == nil {
+		t.Fatal("Await returned no error for a handler that failed")
+	}
+	st, err = fabric.Status(f, loud)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.State != "failed" || st.Attempt != 1 {
+		t.Errorf("state=%q attempt=%d after MaxAttempts(5), want failed at attempt 1",
+			st.State, st.Attempt)
+	}
+	if got := runs.Load() - before; got != 1 {
+		t.Errorf("the handler ran %d times, want 1: the clamp is what stops the second reboot", got)
+	}
 }
 
 // §7's max_pending is the only backpressure the caller ever feels, and it has

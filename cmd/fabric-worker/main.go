@@ -20,10 +20,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/oklog/ulid/v2"
+
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/internal/fp"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
-	"github.com/phenomenon0/fabric/store"
 	"github.com/phenomenon0/fabric/worker"
 )
 
@@ -89,7 +90,7 @@ func run() error {
 	// The boot id is what makes a restarted node a different worker: its old
 	// leases belong to a worker that no longer exists and must be reaped, not
 	// inherited by the process that took its name.
-	boot := store.NewID(time.Now())
+	boot := ulid.MustNewDefault(time.Now()).String()
 	w := worker.New(worker.Config{
 		Bus: b, Cell: *cellN, ID: *node + "/" + boot, Node: *node, BootID: boot,
 		// ponytail: capacity is CPU only, derived from the machine. §8.3's
