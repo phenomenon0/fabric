@@ -1,0 +1,247 @@
+package enroll
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	jwt "github.com/nats-io/jwt/v2"
+	nkeys "github.com/nats-io/nkeys"
+
+	"github.com/phenomenon0/fabric/bus"
+)
+
+// TestMintWorkerClaimsDeterministic is §A.7's mint unit test: the claims of a
+// minted worker are a pure function of (cell, node, worker) — subject = the
+// user nkey, issuer = the account, name = the worker id, and the permission
+// allow lists exactly the helper-derived table. Two mints of the same worker
+// carry the same perms; only the user nkey differs.
+func TestMintWorkerClaimsDeterministic(t *testing.T) {
+	a, err := NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accPub, err := a.AccountPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell, node, worker := "home", "omen", "omen/boot"
+
+	decode := func(c *Creds) *jwt.UserClaims {
+		t.Helper()
+		uc, err := jwt.DecodeUserClaims(c.UserJWT)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		kp, err := nkeys.FromSeed(c.Seed)
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		pub, _ := kp.PublicKey()
+		if uc.Subject != pub {
+			t.Fatalf("claim subject = %s, want the minted user nkey %s", uc.Subject, pub)
+		}
+		if uc.Issuer != accPub {
+			t.Fatalf("claim issuer = %s, want the account %s", uc.Issuer, accPub)
+		}
+		return uc
+	}
+
+	c1, err := a.MintUser(worker, WorkerPermissions(cell, node, worker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := a.MintUser(worker, WorkerPermissions(cell, node, worker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, u2 := decode(c1), decode(c2)
+	if u1.Name != worker {
+		t.Fatalf("claim name = %q, want the worker id %q", u1.Name, worker)
+	}
+	if got, want := u1.Permissions.Pub.Allow, u2.Permissions.Pub.Allow; !eq(got, want) {
+		t.Fatalf("two mints of one worker disagree on pub perms:\n%v\n%v", got, want)
+	}
+	if got, want := u1.Permissions.Sub.Allow, u2.Permissions.Sub.Allow; !eq(got, want) {
+		t.Fatalf("two mints of one worker disagree on sub perms:\n%v\n%v", got, want)
+	}
+
+	// The allow lists are the helper-derived table (spec A.2.3): assign and
+	// cancel by worker, the per-worker task-op wildcard, both command lanes,
+	// and replies.
+	wantSub := []string{
+		bus.SubjAssign(cell, worker),
+		bus.SubjCancel(cell, worker),
+		bus.SubjTaskOp(cell, "*", worker),
+		bus.SubjCmd(cell, ">"),
+		bus.SubjCmdAt(cell, node, ">"),
+		"_INBOX.>",
+	}
+	if !eq(u1.Permissions.Sub.Allow, wantSub) {
+		t.Fatalf("sub perms = %v, want the helper-derived %v", u1.Permissions.Sub.Allow, wantSub)
+	}
+	// Publish: the seven per-worker op lanes (spec A.3.2), replies, JetStream
+	// plumbing, and its own advert key.
+	wantPub := []string{
+		"_INBOX.>",
+		"$JS.API.>",
+		"$KV.FABRIC_WORKERS." + bus.KeyWorker(cell, worker),
+		"$O.FABRIC_OBJECTS.>",
+	}
+	for _, op := range []string{"start", "renew", "progress", "complete", "runappend", "runread", "block"} {
+		wantPub = append(wantPub, bus.SubjTaskOp(cell, op, worker))
+	}
+	if !eq(u1.Permissions.Pub.Allow, wantPub) {
+		t.Fatalf("pub perms = %v, want the helper-derived %v", u1.Permissions.Pub.Allow, wantPub)
+	}
+}
+
+// TestPermissiveVariantWidensTheOps is the gate's negative-control mint: the
+// AnyLane variant is identical to WorkerPermissions except that each of the
+// seven op publish lanes names every worker ("fabric.<cell>.task.<op>.>")
+// instead of this worker — the pre-§9.4 shape that lets a forged Complete
+// reach the coordinator.
+func TestPermissiveVariantWidensTheOps(t *testing.T) {
+	cell, node, worker := "home", "omen", "omen/boot"
+	strict := WorkerPermissions(cell, node, worker)
+	loose := WorkerPermissionsAnyLane(cell, node, worker)
+	if !eq(strict.Subscribe, loose.Subscribe) {
+		t.Fatalf("AnyLane changed the subscribe side:\n%v\n%v", strict.Subscribe, loose.Subscribe)
+	}
+	for _, op := range []string{"start", "renew", "progress", "complete", "runappend", "runread", "block"} {
+		if !contains(strict.Publish, bus.SubjTaskOp(cell, op, worker)) {
+			t.Fatalf("strict perms lack the per-worker lane %s", bus.SubjTaskOp(cell, op, worker))
+		}
+		if contains(strict.Publish, bus.SubjTaskOp(cell, op, ">")) {
+			t.Fatalf("strict perms must not name every worker's %s lane", op)
+		}
+		if !contains(loose.Publish, bus.SubjTaskOp(cell, op, ">")) {
+			t.Fatalf("AnyLane perms lack the every-worker lane %s", bus.SubjTaskOp(cell, op, ">"))
+		}
+	}
+}
+
+// TestCoordinatorClaims covers the coordinator's own user: it must be able to
+// subscribe the whole task lane (its per-op wildcard subscriptions) and
+// publish the assign/cancel lanes.
+func TestCoordinatorClaims(t *testing.T) {
+	a, err := NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := a.MintUser("fabricd", CoordinatorPermissions("home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc, err := jwt.DecodeUserClaims(c.UserJWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"fabric.home.>", "_INBOX.>"} {
+		if !contains(uc.Permissions.Sub.Allow, want) {
+			t.Fatalf("coordinator sub perms %v lack %s", uc.Permissions.Sub.Allow, want)
+		}
+	}
+	for _, want := range []string{"fabric.home.>", "$JS.API.>", "$KV.>", "$O.>"} {
+		if !contains(uc.Permissions.Pub.Allow, want) {
+			t.Fatalf("coordinator pub perms %v lack %s", uc.Permissions.Pub.Allow, want)
+		}
+	}
+}
+
+// TestCredsFileRoundTrips is §A.7's creds-file check: FormatUserConfig's
+// fenced layout, and a seed that parses back to the user nkey that signed
+// the JWT.
+func TestCredsFileRoundTrips(t *testing.T) {
+	a, err := NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := a.MintUser("omen/boot", WorkerPermissions("home", "omen", "omen/boot"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, marker := range []string{
+		"-----BEGIN NATS USER JWT-----", "------END NATS USER JWT------",
+		"-----BEGIN USER NKEY SEED-----", "------END USER NKEY SEED------",
+	} {
+		if !strings.Contains(s, marker) {
+			t.Fatalf("creds file lacks %s", marker)
+		}
+	}
+	// The seed in the file is the seed that was minted.
+	kp, err := nkeys.ParseDecoratedUserNKey(b)
+	if err != nil {
+		t.Fatalf("parse decorated seed: %v", err)
+	}
+	seed2, _ := kp.Seed()
+	if !bytes.Equal(seed2, c.Seed) {
+		t.Fatalf("file seed differs from the minted seed")
+	}
+}
+
+// TestStateRoundTrips: SaveState/LoadState rebuild an authority that signs a
+// user the original authority's account also vouches for — same account key.
+func TestStateRoundTrips(t *testing.T) {
+	a, err := NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := a.SaveState(filepath.Join(dir, "auth")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(filepath.Join(dir, "auth"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aPub, _ := a.AccountPublicKey()
+	gPub, _ := got.AccountPublicKey()
+	if aPub != gPub {
+		t.Fatalf("reloaded account %s != original %s", gPub, aPub)
+	}
+	// And the on-disk secrets are 0600.
+	info, err := os.Stat(filepath.Join(dir, "auth", OperatorSeedFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("operator.seed mode = %o, want 0600", info.Mode().Perm())
+	}
+}
+
+func contains(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// eq compares two allow lists as sets (order inside the JWT is
+// encoding/json's; the builder order is what the decode preserves, but the
+// assertion should not depend on it).
+func eq(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	aa := append([]string(nil), a...)
+	bb := append([]string(nil), b...)
+	sort.Strings(aa)
+	sort.Strings(bb)
+	for i := range aa {
+		if aa[i] != bb[i] {
+			return false
+		}
+	}
+	return true
+}

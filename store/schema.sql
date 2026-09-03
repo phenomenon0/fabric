@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   error_json      TEXT,                          -- fabric.Error
   trace_json      TEXT NOT NULL DEFAULT '{}',    -- OTel MapCarrier
   parent          TEXT,                          -- '<cell>/<task_id>' of the delegating task (§13.2); NULL when local
+  principal       TEXT,                          -- §B.3.2 submitter identity; NULL on rows from before Tier 2
+  run_token       TEXT,                          -- §B.3.1 ValueHash of the run claim; NULL on rows from before Tier 2
   CHECK ((finalized_at IS NULL) = (state NOT IN ('succeeded','failed','cancelled')))   -- River's invariant
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem  ON tasks(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -70,9 +72,23 @@ CREATE TABLE IF NOT EXISTS task_events (
   seq         INTEGER NOT NULL,
   ts          INTEGER NOT NULL,
   epoch       INTEGER NOT NULL,
-  type        TEXT NOT NULL,      -- SUBMITTED ADMITTED ASSIGNED STARTED PROGRESS RENEWED COMPLETED FAILED BLOCKED RESUMED CANCELLED LEASE_EXPIRED HELD
+  type        TEXT NOT NULL,      -- SUBMITTED ADMITTED ASSIGNED STARTED PROGRESS RENEWED COMPLETED FAILED BLOCKED RESUMED CANCELLED LEASE_EXPIRED HELD UNAUTHORIZED
   payload_json TEXT,
   dedupe_key  TEXT,
   PRIMARY KEY (task_id, seq)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS task_events_dedupe ON task_events(task_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+-- §C.2.1 in the coordinator store (§C.3): the ledger half of the secrets vault,
+-- the same table shape as agentd's own SQLite vault. Fabric never encrypts —
+-- ciphertext is an opaque nonce||ct blob agentd produced — and never rewrites
+-- history: RevokeSecret sets revoked_at and a revoked key is refused on resume.
+CREATE TABLE IF NOT EXISTS run_secrets (
+  run_id       TEXT NOT NULL,
+  key_name     TEXT NOT NULL,      -- "llm.api_key", "tool_bridge.token", ...
+  ciphertext   BLOB NOT NULL,      -- nonce||AES-256-GCM(ciphertext), opaque to fabric
+  wrap_key_id  TEXT NOT NULL,      -- wrapping-key identifier (§C.2.3)
+  created_at   INTEGER NOT NULL,
+  revoked_at   INTEGER,            -- NULL = live
+  PRIMARY KEY (run_id, key_name)
+) STRICT;

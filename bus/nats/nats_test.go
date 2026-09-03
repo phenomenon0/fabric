@@ -270,7 +270,7 @@ func TestCAS(t *testing.T) {
 // the progress already emitted.
 func TestDurableReplay(t *testing.T) {
 	srv := open(t)
-	subj := bus.SubjProgress("home")
+	subj := bus.SubjProgress("home", "w1")
 
 	if err := srv.DurablePublish(t.Context(), subj, []byte("before")); err != nil {
 		t.Fatal(err)

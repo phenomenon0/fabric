@@ -690,7 +690,7 @@ func (f *fx) progress(id, worker string, epoch uint64, note string) string {
 	if err != nil {
 		f.t.Fatalf("marshal progress: %v", err)
 	}
-	rb, err := f.bus.Request(f.ctx, bus.SubjProgress("home"), b, 5*time.Second)
+	rb, err := f.bus.Request(f.ctx, bus.SubjProgress("home", worker), b, 5*time.Second)
 	if err != nil {
 		f.t.Fatalf("progress request: %v", err)
 	}
@@ -717,7 +717,7 @@ func (f *fx) complete(id, worker string, epoch uint64, result string) string {
 	if err != nil {
 		f.t.Fatalf("marshal complete: %v", err)
 	}
-	rb, err := f.bus.Request(f.ctx, bus.SubjComplete("home"), b, 5*time.Second)
+	rb, err := f.bus.Request(f.ctx, bus.SubjComplete("home", worker), b, 5*time.Second)
 	if err != nil {
 		f.t.Fatalf("complete request: %v", err)
 	}

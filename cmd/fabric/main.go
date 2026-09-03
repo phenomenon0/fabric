@@ -5,7 +5,9 @@
 // a fact about who is up right now and it lives on the bus. `blocked`,
 // `approve`, `reject` and `quota` are writes to the coordinator's ledger, which
 // is a file — §14's approval and §7's quota are both columns, and there is no
-// bus lane for either, so they take -db.
+// bus lane for either, so they take -db. `enroll` mints §9.4 credentials for a
+// node's worker, writing auth/ files next to the ledger — enroll is not a bus
+// operation, it is the operator ssh'ing to the coordinator host.
 //
 // ponytail: no `submit` or `watch`. §9.2 names fabric.<cell>.task.submit and
 // nothing subscribes it yet, because Submit is a call into the coordinator's
@@ -28,6 +30,7 @@ import (
 
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
+	"github.com/phenomenon0/fabric/enroll"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
 )
@@ -46,6 +49,7 @@ const usage = `usage: fabric [flags] <command>
   approve <task-id>                release one of them
   reject  <task-id> <reason>       refuse it; the caller is told why
   quota   [queue [key=n ...]]      show or set a queue's resource ceiling (§7)
+  enroll  <node>                   mint §9.4 credentials for <node>'s worker
 `
 
 func run() error {
@@ -56,6 +60,9 @@ func run() error {
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
 	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
+	// boot is the worker-id suffix enroll appends to the node name
+	// (cmd/fabric-worker: "the worker id is <node>/<boot>").
+	boot := fs.String("boot", "boot", "worker-id suffix enroll mints for (worker id <node>/<boot>)")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		fs.PrintDefaults()
@@ -72,6 +79,17 @@ func run() error {
 	switch args[0] {
 	case "workers":
 		return workers(*cellN, *url, *creds)
+	case "enroll":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: fabric enroll <node>")
+		}
+		p, err := enroll.CLI(args[1], *cellN, *boot, *db)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("wrote %s; ship it to %s over ssh/Tailscale and run fabric-worker with -creds %s\n",
+			p, args[1], p)
+		return nil
 	case "blocked", "approve", "reject", "quota":
 		st, err := store.Open(*db)
 		if err != nil {
@@ -85,7 +103,11 @@ func run() error {
 			if len(args) != 2 {
 				return fmt.Errorf("usage: fabric approve <task-id>")
 			}
-			return st.Resume(time.Now(), args[1])
+			// §B.3.3's decision-time principal, stated by the caller: this CLI
+			// reads the ledger file, so by §A.2.4's trust rule it is the
+			// operator — the store's PrincipalCoordinator. Tier 1 replaces the
+			// constant with the caller's authenticated identity.
+			return st.Resume(time.Now(), args[1], store.PrincipalCoordinator)
 		case "reject":
 			if len(args) < 3 {
 				// The reason is not optional: it is what Await hands the caller
@@ -93,7 +115,7 @@ func run() error {
 				// after it tells whoever is waiting nothing at all.
 				return fmt.Errorf("usage: fabric reject <task-id> <reason>")
 			}
-			return st.Reject(time.Now(), args[1], strings.Join(args[2:], " "))
+			return st.Reject(time.Now(), args[1], strings.Join(args[2:], " "), store.PrincipalCoordinator)
 		default:
 			return quota(st, args[1:])
 		}

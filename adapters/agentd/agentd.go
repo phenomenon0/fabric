@@ -8,10 +8,13 @@
 // against Bus: InProcess() and against a two-node cell — the fabric is the
 // only thing that changes between the two.
 //
-// ponytail (C3 v1): the read half of the RunStore (replay/dedupe/status
-// lookups) and the resume path are not wired yet — a run here runs to
-// completion in one attempt. The four resume/approval milestone tests land
-// with the read lane in C4.
+// Wired through C5: the read half of the RunStore (replay/dedupe/status
+// lookups) reads the ledger over the bus, and an interrupted run resumes from
+// it on its next attempt (isResumable/resumeRun below).
+//
+// ponytail (still open): the /runs AG-UI surface over the ledger and the
+// approval lane that maps agentd's needs_review onto the task's blocked state
+// are C6, as is the two-node gate NORTHSTAR.md makes the milestone.
 package agentd
 
 import (
@@ -27,15 +30,35 @@ import (
 )
 
 // Config carries what a run needs that the fabric cannot know: where the
-// workspace lives (node-local; shared/replicated storage is the §17-row-5
-// precondition for a resumed run), which LLM to call, and which tools exist.
+// workspace lives (node-local; the D.2 mirror makes it durable as an object
+// set), which LLM to call, and which tools exist.
 type Config struct {
 	WorkspaceRoot string
 	LLMBaseURL    string
 	LLMModel      string
-	MaxSteps      int
-	Tools         []facade.Tool
-	Log           *slog.Logger
+	// LLMAPIKey keys the LLM client of a keyed-provider run. A keyed run's
+	// fresh start stores the key in the secrets vault (spec C.3) before the
+	// loop begins; a resumed attempt on another node restores it from the
+	// vault instead of trusting this node's config (which may not have one).
+	LLMAPIKey string
+	MaxSteps  int
+	Tools     []facade.Tool
+	Log       *slog.Logger
+
+	// VaultDB is the coordinator ledger's SQLite path when a run in fabric
+	// (ledger) mode keeps its secrets in the coordinator store's run_secrets
+	// table instead of agentd's local SQLite (spec C.3). The vault is reached
+	// through a second pool over that file — honest for the in-process /
+	// shared-ledger topologies this gate runs; a worker on a remote host
+	// cannot open the coordinator's file (the bus secrets lane that would
+	// allow it does not exist yet — see the wave-2 report). Empty on nodes
+	// whose runs keep no vault (local unkeyed runs are unchanged).
+	VaultDB string
+	// VaultWrapKey is the vault's wrapping-key material (spec C.2.3). When
+	// nil, AGENTD_WRAP_KEY / AGENTD_WRAP_KEY_FILE (the deployment channel
+	// agentd standalone reads) are consulted; empty material disables the
+	// vault and a keyed start fails closed.
+	VaultWrapKey []byte
 }
 
 // Register advertises `agent.run` on this node. The capability is idempotent
@@ -72,8 +95,37 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		if err != nil {
 			return nil, err
 		}
+
+		// D.2 workspace object-set: the sync that makes the workspace durable
+		// (mirror on write, materialize on resume) rides this attempt. Its
+		// seed read is the same journal read GetRunInfo just made, so it can
+		// only fail if the ledger itself is unreadable — a run that cannot
+		// know its durable workspace state must not start.
+		ws, err := newWorkspaceSync(runCtx, f, taskID, cfg.WorkspaceRoot, log)
+		if err != nil {
+			return nil, err
+		}
+
+		// C.3 secrets vault: a second pool over the coordinator ledger when
+		// this node can reach it and the attempt may need it — a keyed fresh
+		// start writes the run's key, a resume reads it back. Opened per
+		// attempt, closed when the attempt ends; the vault rows themselves
+		// outlive the pool. Nil when no coordinator vault is configured (the
+		// local-unkeyed world is unchanged).
+		needVault := cfg.LLMAPIKey != "" || isResumable(info)
+		var vault *coordinatorVault
+		if needVault {
+			vault, err = openAttemptVault(cfg)
+			if err != nil {
+				return nil, err
+			}
+			if vault != nil {
+				defer vault.Close()
+			}
+		}
+
 		if isResumable(info) {
-			res, err := resumeRun(runCtx, store, cfg, in, maxSteps, taskID, log)
+			res, err := resumeRun(runCtx, store, cfg, ws, vault, in, maxSteps, taskID, info, log)
 			if err != nil {
 				return nil, err
 			}
@@ -81,16 +133,32 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 				Summary: res.Output, Steps: uint32(res.StepsUsed), Status: statusOf(res),
 			}, nil
 		}
+
+		// Fresh start. A keyed run stores its key in the vault BEFORE the loop
+		// begins (spec C.2.4's capture-at-start moved to the ledger half): a
+		// key that cannot be made durable must not let the run start, or a
+		// resumed attempt would find a keyed run with no recoverable key.
+		apiKey := cfg.LLMAPIKey
+		if apiKey != "" {
+			if vault == nil {
+				return nil, fmt.Errorf("agentd: keyed run %s but no ledger vault configured "+
+					"(set Config.VaultDB; the run's key must be durable to resume)", taskID)
+			}
+			if err := vault.SaveSecret(runCtx, facade.RunID(taskID), facade.VaultKeyLLMAPIKey, apiKey); err != nil {
+				return nil, fmt.Errorf("agentd: store run secret for %s: %w", taskID, err)
+			}
+		}
 		loop, err := facade.NewAgentLoop(facade.AgentLoopConfig{
 			WorkspaceRoot: cfg.WorkspaceRoot,
 			LLM: facade.LLMClientConfig{
-				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, Timeout: 60 * time.Second,
+				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey, Timeout: 60 * time.Second,
 			},
 			Mode:                   facade.ModeAuto,
 			MaxSteps:               maxSteps,
 			StepTimeout:            2 * time.Minute,
 			CheckpointStepInterval: 1, // advisory; LedgerStore drops snapshots
 			Tools:                  facade.NewRegistry(cfg.Tools...),
+			WorkspaceSync:          ws.sync, // D.2: make the workspace durable with the run
 		}, store)
 		if err != nil {
 			return nil, err
@@ -130,11 +198,25 @@ func isResumable(info *facade.RunInfo) bool {
 	return false
 }
 
+// parked is the run statuses that mean "this run is waiting on a person", which
+// is what RequireApproval maps onto the task's blocked state. Same two members
+// isResumable treats as resumable — a parked run IS resumable, once answered.
+func parked(st facade.RunStatus) bool {
+	return st == facade.RunStatus("needs_review") || st == facade.RunStatus("awaiting_approval")
+}
+
 // resumeRun drives the ledger-backed recovery: classify the interrupted
 // attempt's tools from the journal, park non-idempotent interruptions for the
 // human, and resume the loop where the journal says it was. Returns the final
 // run result.
-func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, in *fabricv0.RunRequest, maxSteps int, taskID string, log *slog.Logger) (*facade.RunResult, error) {
+//
+// D.2/C.3 hook in: recovery's analyze (the journal replay decision) runs
+// first; then, inside the run handler and under the survivor's lease, the
+// durable workspace is materialized (the files the previous attempt's
+// manifests name — after replay decided what will re-run, before the loop
+// acts) and a keyed run's LLM key is restored from the ledger vault into the
+// rebuilt LLM client. Only then does the loop resume.
+func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, ws *workspaceSync, vault *coordinatorVault, in *fabricv0.RunRequest, maxSteps int, taskID string, info *facade.RunInfo, log *slog.Logger) (*facade.RunResult, error) {
 	// The recovery classifies interrupted tools by idempotency from ITS tool
 	// registry — an empty registry reads as "everything non-idempotent" and
 	// every interruption would park in needs_review instead of being re-run.
@@ -142,18 +224,59 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, in *fabri
 	rc.Tools = facade.NewRegistry(cfg.Tools...)
 	rs := facade.NewRecoveryService(store,
 		facade.NewCheckpointManager(store, facade.DefaultCheckpointConfig()), rc)
+
+	// This attempt IS the human's answer. A run whose journal already says
+	// needs_review parked on an earlier attempt, and the only way its task left
+	// blocked is fabric.Resume (Reject finalizes it instead, and the reaper
+	// cannot move a row with no lease) — so a parked run that is running again
+	// has been approved, and re-parking it would ask the same question forever.
+	//
+	// FailInterruptedTools is agentd's own resolution of needs_review and the
+	// only one: it journals TOOL_CALL_FAILED for each interrupted
+	// non-idempotent tool under that tool's dedupe key, so the replay below
+	// reads it as failed and never re-runs it (Invariant XII — the human
+	// approved continuing the run, not repeating a half-done reboot), and the
+	// loop goes on with the failure in its context.
+	if parked(info.Status) {
+		retired, err := rs.FailInterruptedTools(runCtx, facade.RunID(taskID))
+		if err != nil {
+			return nil, fmt.Errorf("agentd: resolving the review of %s: %w", taskID, err)
+		}
+		log.Info("agentd review resolved by approval", "task", taskID, "not_rerun", retired)
+	}
+
 	var final *facade.RunResult
 	rs.SetRunHandler(func(ctx context.Context, id facade.RunID, snap *facade.Snapshot, _ uint64) error {
+		// D.2.3: materialize the previous attempt's durable workspace before
+		// the loop acts. Runs under this attempt's lease; a run with no
+		// MANIFEST row yet leaves the workspace alone.
+		if err := ws.materialize(ctx); err != nil {
+			return fmt.Errorf("resume %s: %w", id, err)
+		}
+		// C.3: a keyed run restores its key from the ledger vault (spec
+		// C.2.5); a revoked key refuses the attempt with a clear error, never
+		// an auth retry; an absent row (local backends) resumes key-less.
+		apiKey := cfg.LLMAPIKey
+		if vault != nil {
+			restored, err := restoreRunSecret(ctx, vault, id)
+			if err != nil {
+				return fmt.Errorf("resume %s: %w", id, err)
+			}
+			if restored != nil {
+				apiKey = *restored
+			}
+		}
 		loop, err := facade.NewAgentLoop(facade.AgentLoopConfig{
 			WorkspaceRoot: cfg.WorkspaceRoot,
 			LLM: facade.LLMClientConfig{
-				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, Timeout: 60 * time.Second,
+				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey, Timeout: 60 * time.Second,
 			},
 			Mode:                   facade.ModeAuto,
 			MaxSteps:               maxSteps,
 			StepTimeout:            2 * time.Minute,
 			CheckpointStepInterval: 1, // advisory; LedgerStore drops snapshots
 			Tools:                  facade.NewRegistry(cfg.Tools...),
+			WorkspaceSync:          ws.sync, // D.2: keep the workspace durable through the resume
 		}, store)
 		if err != nil {
 			return err
@@ -168,11 +291,80 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, in *fabri
 		return nil, err
 	}
 	if final == nil {
+		// The recovery ran and produced no result: it parked the run rather
+		// than resuming it — an interrupted tool its registry says is not
+		// idempotent, which agentd records as needs_review in the journal
+		// (LedgerStore.SetRunStatus). That is agentd's decision about a step;
+		// §14's blocked is the fabric's word for the same thing at task level,
+		// and until the two are joined a re-placement resumes, parks and
+		// returns an error again on every attempt until max_attempts — the
+		// human is never asked, and the run fails for having needed them.
+		//
+		// RequireApproval is the join: the task parks, the reservation is
+		// released, and one Resume sends the run back to a fresh lease where
+		// the journal replays the steps that already happened.
+		info, ierr := store.GetRunInfo(runCtx, facade.RunID(taskID))
+		if ierr == nil && parked(info.Status) {
+			// block_reason is the whole of what the human is shown (§14), so it
+			// carries agentd's category AND its detail: "tool_review" alone
+			// never says which tool the person is being asked to rule on.
+			reason := info.WaitingReason
+			if reason == "" {
+				reason = string(info.Status)
+			}
+			if info.LastError != "" {
+				reason += ": " + info.LastError
+			}
+			reason = "agentd " + reason
+			log.Info("agentd resume parked for review", "task", taskID, "reason", reason)
+			return nil, fabric.RequireApproval(runCtx, reason)
+		}
 		return nil, fmt.Errorf("agentd: resume of %s produced no result (parked for review?)", taskID)
 	}
 	log.Info("agentd resume", "task", taskID, "success", final.Success,
 		"steps", final.StepsUsed, "tools", final.ToolsCalled, "error", final.Error)
 	return final, nil
+}
+
+// restoreRunSecret is the C.3 vault half of a resume (agentd's server does
+// the same against its own SQLite vault): a live row injects the stored key, a
+// revoked row refuses the attempt (the key must be re-stored by a fresh
+// attempt), an absent row means the run was never keyed.
+func restoreRunSecret(ctx context.Context, vault *coordinatorVault, runID facade.RunID) (*string, error) {
+	switch st, err := vault.SecretState(ctx, runID, facade.VaultKeyLLMAPIKey); {
+	case err != nil:
+		return nil, fmt.Errorf("read secrets vault: %w", err)
+	case st == facade.SecretRevoked:
+		return nil, fmt.Errorf("resume refused: %s was revoked (re-store the key to start a fresh attempt)", facade.VaultKeyLLMAPIKey)
+	case st == facade.SecretLive:
+		secrets, err := vault.LoadSecrets(ctx, runID)
+		if err != nil {
+			return nil, fmt.Errorf("load secrets vault: %w", err)
+		}
+		key, ok := secrets[facade.VaultKeyLLMAPIKey]
+		if !ok {
+			return nil, fmt.Errorf("secrets vault: %s row live but absent from LoadSecrets", facade.VaultKeyLLMAPIKey)
+		}
+		return &key, nil
+	}
+	return nil, nil
+}
+
+// openAttemptVault opens the C.3 ledger vault for one attempt when the node
+// is configured with a vault home: nil when VaultDB is empty (no coordinator
+// vault to reach — local unkeyed runs are unchanged), a crypto-enabled vault
+// when wrap material is available, and a crypto-disabled vault otherwise
+// (SaveSecret fails closed; a keyed run cannot start — agentd's
+// fail-closed-when-needed semantics).
+func openAttemptVault(cfg Config) (*coordinatorVault, error) {
+	if cfg.VaultDB == "" {
+		return nil, nil
+	}
+	key := cfg.VaultWrapKey
+	if len(key) == 0 {
+		key = vaultWrapKeyFromEnv()
+	}
+	return openCoordinatorVault(cfg.VaultDB, key)
 }
 
 func statusOf(res *facade.RunResult) string {

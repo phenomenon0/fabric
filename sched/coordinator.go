@@ -296,20 +296,32 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 // ---- bus -----------------------------------------------------------------
 
 func (c *Coordinator) subscribe(ctx context.Context) error {
+	// Worker-originated task ops ride per-worker subjects — bus.SubjStart(cell,
+	// worker) & co. (§9.4, §21:1118) — so the server itself refuses a forged
+	// publish from another worker's credential before this process sees it.
+	// The coordinator subscribes each op with a ">" wildcard in the worker
+	// token (bus.SubjTaskOp(cell, op, ">")) and every handler parses the
+	// worker out of m.Subject: the subject is the one thing a permission file
+	// can name, and the check each handler makes (subject worker == body
+	// worker_id) is where the identity claim meets the fenced statement.
+	// The wildcard is per op, never "fabric.<cell>.task.>": that would also
+	// cover the assign/cancel lanes the coordinator itself publishes, and the
+	// coordinator would answer its own Requests.
 	type binding struct {
 		subject string
-		h       func([]byte) error
+		h       func(bus.Msg) error
 	}
 	for _, b := range []binding{
-		{bus.SubjStart(c.cell), c.onStart},
-		{bus.SubjComplete(c.cell), c.onComplete},
-		{bus.SubjProgress(c.cell), c.onProgress},
-		{bus.SubjRunAppend(c.cell), c.onRunAppend},
+		{bus.SubjStart(c.cell, ">"), c.onStart},
+		{bus.SubjComplete(c.cell, ">"), c.onComplete},
+		{bus.SubjProgress(c.cell, ">"), c.onProgress},
+		{bus.SubjRunAppend(c.cell, ">"), c.onRunAppend},
+		{bus.SubjBlock(c.cell, ">"), c.onBlock},
 	} {
 		h := b.h
 		s, err := c.bus.Subscribe(b.subject, "coordinator", func(m bus.Msg) {
 			c.Ingest(len(m.Data))
-			c.reply(m, c.serial(func() error { return h(m.Data) }))
+			c.reply(m, c.serial(func() error { return h(m) }))
 		})
 		if err != nil {
 			return err
@@ -319,7 +331,7 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// RENEW answers with a RenewAck, not with the empty "it landed" reply the
 	// other three use, so it gets its own binding rather than a branch inside
 	// reply().
-	s0, err := c.bus.Subscribe(bus.SubjRenew(c.cell), "coordinator", func(m bus.Msg) {
+	s0, err := c.bus.Subscribe(bus.SubjRenew(c.cell, ">"), "coordinator", func(m bus.Msg) {
 		c.Ingest(len(m.Data))
 		c.onRenew(m)
 	})
@@ -327,7 +339,7 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 		return err
 	}
 	c.subs = append(c.subs, s0)
-	s0b, err := c.bus.Subscribe(bus.SubjRunRead(c.cell), "coordinator", func(m bus.Msg) {
+	s0b, err := c.bus.Subscribe(bus.SubjRunRead(c.cell, ">"), "coordinator", func(m bus.Msg) {
 		c.Ingest(len(m.Data))
 		c.onRunRead(m)
 	})
@@ -389,6 +401,69 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 // errStopped is the coordinator being gone; it reaches a worker as TIMEOUT.
 var errStopped = errors.New("fabric/sched: coordinator stopped")
 
+// errUnauthorized is §9.4's denial, returned by checkWorker when the worker a
+// per-worker task-op subject names disagrees with the worker_id the body
+// claims. On an auth-enabled server the server refuses the publish before the
+// coordinator ever sees it (that is what the per-worker subject is for); a
+// message that still arrives is a misconfigured client, a bug, or the no-auth
+// theatre of bus/inproc — and it is journaled as a task_events UNAUTHORIZED
+// row rather than dropped, because the C1 journal is the record of the probe.
+var errUnauthorized = errors.New("fabric/sched: task-op subject worker does not match the worker_id the body claims")
+
+// unauthorizedPayload is the Tier 1 denial's context in the journal row's
+// payload_json: the worker the subject named, the worker_id the body claimed,
+// the op, and the epoch the body claimed.
+type unauthorizedPayload struct {
+	SubjectWorker string `json:"subject_worker"`
+	BodyWorker    string `json:"body_worker"`
+	Op            string `json:"op"`
+	Epoch         uint64 `json:"epoch"`
+}
+
+// checkWorker is the §9.4 identity check every fenced worker-originated op
+// handler runs before its store call: the worker parsed out of the delivery
+// subject must equal the worker_id the message body claims. A mismatch — or an
+// unparseable subject, which no legitimate delivery has — denies the op,
+// journals the denial under the message's task, and returns errUnauthorized;
+// the fenced store statement is never reached.
+//
+// The journal row is written through store.AppendUnauthorized, the shared
+// denial writer (a standalone transaction, so it works where no statement tx
+// is in flight).
+//
+// The one identity check there is no body claim for is RunRead's (the read is
+// unfenced and RunRead carries no worker_id), so onRunRead does not call this.
+func (c *Coordinator) checkWorker(op string, m bus.Msg, bodyWorker string, epoch uint64, id string) error {
+	sw, ok := bus.TaskOpWorker(c.cell, op, m.Subject)
+	if ok && bodyWorker != "" && sw == bodyWorker {
+		return nil
+	}
+	if !ok {
+		sw = ""
+	}
+	c.log.Error("fabric/sched: task-op identity mismatch; denied and journaled",
+		"op", op, "subject", m.Subject, "subject_worker", sw,
+		"body_worker", bodyWorker, "task", id)
+	if err := c.journalUnauthorized(id, epoch, sw, bodyWorker, op); err != nil {
+		// The denial stands even if the journal write fails; the row is the
+		// record of the probe, not the gate on it.
+		c.log.Error("fabric/sched: journaling the denial", "err", err)
+	}
+	return errUnauthorized
+}
+
+// journalUnauthorized is the one call site of store.AppendUnauthorized for the
+// task-op lane: payload is the canonical JSON of the Tier 1 triple.
+func (c *Coordinator) journalUnauthorized(id string, epoch uint64, sw, bodyWorker, op string) error {
+	payload, err := store.CanonJSON(unauthorizedPayload{
+		SubjectWorker: sw, BodyWorker: bodyWorker, Op: op, Epoch: epoch,
+	})
+	if err != nil {
+		return err
+	}
+	return c.st.AppendUnauthorized(c.now(), id, epoch, payload)
+}
+
 // serial runs fn on the cycle goroutine and returns its error.
 func (c *Coordinator) serial(fn func() error) error {
 	var err error
@@ -431,6 +506,12 @@ func (c *Coordinator) wireError(err error) *fabricv0.Error {
 		return &fabricv0.Error{Code: "LEASE_LOST", Message: err.Error()}
 	case errors.Is(err, store.ErrNotFound):
 		return &fabricv0.Error{Code: "NOT_FOUND", Message: err.Error()}
+	case errors.Is(err, errUnauthorized):
+		// §9.4's UNAUTHORIZED: a denial the server should have made. The code
+		// is the thirteenth vocabulary member's neighbour, not a store
+		// failure, and it is deliberately not retryable — retrying a forged
+		// statement is retrying the probe.
+		return &fabricv0.Error{Code: "UNAUTHORIZED", Message: err.Error()}
 	}
 	// A store failure the worker cannot classify. TIMEOUT because from the
 	// worker's side "the coordinator did not answer usefully" is exactly that,
@@ -443,21 +524,42 @@ func (c *Coordinator) wireError(err error) *fabricv0.Error {
 // the same {task_id, lease_epoch, worker_id} fence as Start/Complete. The
 // agentd event vocabulary and per-run dedupe keys ride the open type column
 // and opaque payload_json (NORTHSTAR.md single truth).
-func (c *Coordinator) onRunAppend(data []byte) error {
-	var m fabricv0.RunAppend
-	if err := proto.Unmarshal(data, &m); err != nil {
+func (c *Coordinator) onRunAppend(m bus.Msg) error {
+	var msg fabricv0.RunAppend
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
 		return err
 	}
-	return c.st.AppendRunEvent(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(),
-		m.GetType(), m.GetPayload(), m.GetDedupeKey())
+	if err := c.checkWorker("runappend", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
+		return err
+	}
+	return c.st.AppendRunEvent(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(),
+		msg.GetType(), msg.GetPayload(), msg.GetDedupeKey())
 }
 
-func (c *Coordinator) onStart(data []byte) error {
-	var m fabricv0.Start
-	if err := proto.Unmarshal(data, &m); err != nil {
+// onBlock is §14's handler-level approval gate: the lease holder parks its own
+// task. Same fence as Start/Progress/Complete — a stale worker parking a live
+// attempt would take a running task out of the fleet on the authority of a
+// lease it no longer holds.
+func (c *Coordinator) onBlock(m bus.Msg) error {
+	var msg fabricv0.Block
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
 		return err
 	}
-	return c.st.Start(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId())
+	if err := c.checkWorker("block", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
+		return err
+	}
+	return c.st.Block(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), msg.GetReason())
+}
+
+func (c *Coordinator) onStart(m bus.Msg) error {
+	var msg fabricv0.Start
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
+		return err
+	}
+	if err := c.checkWorker("start", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
+		return err
+	}
+	return c.st.Start(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId())
 }
 
 // onRenew is §5.3's per-worker RENEW: one message covering every lease the
@@ -540,6 +642,26 @@ func (c *Coordinator) onRenew(m bus.Msg) {
 		c.log.Error("fabric/sched: renew decode", "err", err)
 		return
 	}
+	// RENEW carries no task-level epoch of its own (its epochs are per lease),
+	// so a denied renew journals one UNAUTHORIZED row per lease the message
+	// names, under that lease's task and epoch. RenewAck has no error field;
+	// a denied renew answers nothing, which the worker's transport-failure
+	// branch treats as "nothing was extended" — the correct semantics for a
+	// statement that must not be honoured.
+	if sw, ok := bus.TaskOpWorker(c.cell, "renew", m.Subject); !ok || msg.GetWorkerId() == "" || sw != msg.GetWorkerId() {
+		if !ok {
+			sw = ""
+		}
+		c.log.Error("fabric/sched: renew identity mismatch; denied and journaled",
+			"subject", m.Subject, "subject_worker", sw, "body_worker", msg.GetWorkerId())
+		for _, l := range msg.GetLeases() {
+			if err := c.journalUnauthorized(l.GetTaskId(), l.GetEpoch(),
+				sw, msg.GetWorkerId(), "renew"); err != nil {
+				c.log.Error("fabric/sched: journaling the denial", "err", err)
+			}
+		}
+		return
+	}
 	var lost []string
 	err := c.serial(func() error {
 		leases := make([]store.LeaseRef, 0, len(msg.GetLeases()))
@@ -570,24 +692,30 @@ func (c *Coordinator) replyAck(m bus.Msg, lost []string) {
 	m.Reply(b)
 }
 
-func (c *Coordinator) onProgress(data []byte) error {
-	var m fabricv0.Progress
-	if err := proto.Unmarshal(data, &m); err != nil {
+func (c *Coordinator) onProgress(m bus.Msg) error {
+	var msg fabricv0.Progress
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
 		return err
 	}
-	payload, err := store.CanonJSON(&m)
+	if err := c.checkWorker("progress", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
+		return err
+	}
+	payload, err := store.CanonJSON(&msg)
 	if err != nil {
 		return err
 	}
-	return c.st.Progress(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(), payload)
+	return c.st.Progress(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), payload)
 }
 
 // onComplete is the fenced terminal write. A worker reporting a retryable
 // failure sends the error, not the decision: whether there is an attempt left
 // is the coordinator's to know, because only it has max_attempts.
-func (c *Coordinator) onComplete(data []byte) error {
-	var m fabricv0.Complete
-	if err := proto.Unmarshal(data, &m); err != nil {
+func (c *Coordinator) onComplete(m bus.Msg) error {
+	var msg fabricv0.Complete
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
+		return err
+	}
+	if err := c.checkWorker("complete", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
 		return err
 	}
 	now := c.now()
@@ -596,11 +724,11 @@ func (c *Coordinator) onComplete(data []byte) error {
 	// state='succeeded', result=NULL — a caller's Await gets an empty message
 	// for work whose answer was never reported, which is worse than a failure
 	// because nothing looks wrong (Invariant VIII: a remote failure is visible).
-	if m.Outcome == nil {
+	if msg.Outcome == nil {
 		return fmt.Errorf("fabric/sched: complete for %s at epoch %d carries no outcome",
-			m.GetTaskId(), m.GetEpoch())
+			msg.GetTaskId(), msg.GetEpoch())
 	}
-	if werr := m.GetError(); werr != nil {
+	if werr := msg.GetError(); werr != nil {
 		// A worker reporting LEASE_LOST is reporting that it has nothing to
 		// report: it dropped the attempt because its own lease_until passed
 		// (worker.go's holds check), which the coordinator's clock has not
@@ -613,20 +741,20 @@ func (c *Coordinator) onComplete(data []byte) error {
 		// code LEASE_LOST, which is the truth from its side.
 		if werr.GetCode() == "LEASE_LOST" {
 			c.log.Warn("fabric/sched: worker dropped an attempt whose lease it no longer holds",
-				"task", m.GetTaskId(), "epoch", m.GetEpoch(), "worker", m.GetWorkerId())
+				"task", msg.GetTaskId(), "epoch", msg.GetEpoch(), "worker", msg.GetWorkerId())
 			return store.ErrLeaseLost
 		}
-		t, err := c.st.Get(m.GetTaskId())
+		t, err := c.st.Get(msg.GetTaskId())
 		if err != nil {
 			return err
 		}
-		return c.st.Fail(now, m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(), werr,
+		return c.st.Fail(now, msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), werr,
 			werr.GetRetryable(), store.Backoff(t.Attempt))
 	}
 	// CostMicro is read as a pointer, not through GetCostMicro: explicit
 	// presence (§8.5) is the whole point of the field, and an adapter that
 	// reported nothing must leave the queue's spend at the estimate rather
 	// than correct it to zero.
-	return c.st.Commit(now, m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(),
-		m.GetResult(), m.GetResultRef(), m.CostMicro)
+	return c.st.Commit(now, msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(),
+		msg.GetResult(), msg.GetResultRef(), msg.CostMicro)
 }

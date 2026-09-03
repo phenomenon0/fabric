@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -230,5 +231,145 @@ func TestADestructiveCapabilityCannotBeRunAsACommand(t *testing.T) {
 	if strings.Contains(ferr.Hint, "ubmit") {
 		t.Errorf("hint = %q; it points a destructive Command at Submit, which Invariant XII "+
 			"forbids for exactly these verbs", ferr.Hint)
+	}
+}
+
+// §14's other gate: the one a handler calls on itself. The Submit-time gate
+// reads the advert and can only judge a capability that is dangerous by nature;
+// `tool.bash` is not — `ls` and `rm -rf /` are the same capability, and which
+// one this is is only knowable once the arguments are in the handler's hands
+// (hermes-agent's DANGEROUS_PATTERNS). Without RequireApproval a runtime that
+// discovers mid-run that it needs a person has two options, both wrong: do it
+// anyway, or fail the attempt — and failing it retries, discovers the same
+// thing, and burns max_attempts without ever asking anyone.
+//
+// The counter is the whole test. A task sitting in `blocked` whose side effect
+// already happened is not gated; the reason `effects` is checked before the
+// approval and after it is that those are the two ways this can be wrong.
+func TestAHandlerParksItsOwnTaskWhenTheCallIsDangerous(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	fctx, fcancel := context.WithCancel(context.Background())
+	f, err := fabric.Open(fctx, fabric.Config{
+		Node:      "omen",
+		Store:     filepath.Join(t.TempDir(), "fabric.db"),
+		Resources: fabric.Resources{"cpu_milli": 1000},
+		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	if err != nil {
+		fcancel()
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { f.Close(); fcancel() })
+
+	var effects, dangerousEntries atomic.Int64
+	var asked sync.Map // task id -> the approval has already been requested
+	// The capability reserves the node's whole CPU budget, which is how the
+	// release is observed below: while this task is parked, a second one can
+	// only be placed and run if the park handed the capacity back — on the
+	// coordinator's side (the row left leased|running, which is the sum
+	// Reserved() takes) and on the worker's (the attempt ended, so its ledger
+	// entry is gone and the next Assign fits).
+	err = fabric.Provide(f, fabric.Capability{
+		Name: "tool.bash", Idempotent: true,
+		Requires:   fabric.Resources{"cpu_milli": 1000},
+		Risk:       fabric.RiskLowWrite,
+		SideEffect: fabric.SideEffectReversible,
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		if !strings.HasPrefix(in.GetId(), "rm -rf") {
+			return &fabricv0.Envelope{Id: in.GetId()}, nil
+		}
+		dangerousEntries.Add(1)
+		// A real runtime reads its own journal to know the approval was
+		// granted (agentd's approval:<requestID> row survives the epoch
+		// change); in one process a map is the same fact. Without it the
+		// resumed attempt asks again and the task parks forever, which is the
+		// bug this remembering exists to avoid.
+		if _, seen := asked.LoadOrStore(fabric.CallID(ctx), true); !seen {
+			return nil, fabric.RequireApproval(ctx, "DANGEROUS_PATTERN: "+in.GetId())
+		}
+		effects.Add(1)
+		return &fabricv0.Envelope{Id: in.GetId()}, nil
+	})
+	if err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+
+	id, err := fabric.Submit(ctx, f, "tool.bash", &fabricv0.Envelope{Id: "rm -rf /srv"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	st := waitBlocked(ctx, t, f, id)
+	if want := "DANGEROUS_PATTERN: rm -rf /srv"; st.BlockReason != want {
+		t.Errorf("block_reason = %q, want %q: the human is shown the handler's own reason, "+
+			"not a generic one", st.BlockReason, want)
+	}
+	if n := effects.Load(); n != 0 {
+		t.Fatalf("the dangerous command ran %d times before anyone approved it", n)
+	}
+
+	// §14: nothing holds VRAM while a human thinks. Both tasks need the node's
+	// entire cpu_milli, so this one can only be placed and run if the parked
+	// task is no longer counted against the node — which is the guarantee, and
+	// is why a park that merely journalled a BLOCKED row and left the attempt
+	// running would fail here rather than look fine.
+	safe, err := fabric.Submit(ctx, f, "tool.bash", &fabricv0.Envelope{Id: "ls"})
+	if err != nil {
+		t.Fatalf("submit safe: %v", err)
+	}
+	if _, err := fabric.Await[*fabricv0.Envelope](ctx, f, safe); err != nil {
+		t.Fatalf("a task submitted while another is parked never ran (%v): the park did not "+
+			"hand its reservation back, so the node is held for the length of a conversation", err)
+	}
+
+	if err := fabric.Resume(ctx, f, id); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	out, err := fabric.Await[*fabricv0.Envelope](ctx, f, id)
+	if err != nil {
+		t.Fatalf("await after approval: %v", err)
+	}
+	if out.GetId() != "rm -rf /srv" {
+		t.Errorf("result id = %q, want the command that was approved", out.GetId())
+	}
+	if n := effects.Load(); n != 1 {
+		t.Errorf("the dangerous command ran %d times, want exactly 1: an approval releases "+
+			"the task once", n)
+	}
+	if n := dangerousEntries.Load(); n != 2 {
+		t.Errorf("the handler entered %d times, want 2 (the attempt that asked, and the one "+
+			"the approval released)", n)
+	}
+	// The approval is a one-shot, exactly as it is for the Submit-time gate:
+	// both write the same BLOCKED key, so one Resume answers either.
+	var ferr *fabric.Error
+	if err := fabric.Resume(ctx, f, id); !errors.As(err, &ferr) || ferr.Code != "NOT_FOUND" {
+		t.Errorf("second resume = %v, want NOT_FOUND", err)
+	}
+}
+
+// waitBlocked polls until the task is parked. The park is asynchronous — the
+// handler is running on the worker when it asks — so there is no edge to
+// synchronise on from here except the row itself.
+func waitBlocked(ctx context.Context, t *testing.T, f *fabric.Fabric, id fabric.TaskID) fabric.TaskStatus {
+	t.Helper()
+	for {
+		st, err := fabric.Status(f, id)
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		if st.State == "blocked" {
+			return st
+		}
+		if st.State == "succeeded" || st.State == "failed" || st.State == "cancelled" {
+			t.Fatalf("task reached %q without ever parking: a handler that asked for a human "+
+				"and was finalized anyway is the gate failing open", st.State)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("task never parked (last state %q)", st.State)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }

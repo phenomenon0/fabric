@@ -164,3 +164,22 @@ message RunReadReply {
   string task_state = 3;  // the task row's coordination state, for the run projection
   string block_reason = 4;
 }
+
+// Block is §14's approval gate at handler level: the fenced worker→coordinator
+// statement a handler uses to park its own task when it discovers mid-run that
+// *this* call needs a human (a capability whose risk depends on its arguments —
+// hermes-agent's DANGEROUS_PATTERNS for tool.bash, agentd's needs_review for an
+// interrupted non-idempotent tool). It is fenced on {task_id, lease_epoch,
+// worker_id} like Start/Progress/Complete, because parking a task is taking it
+// out of the running set and only its lease holder may.
+//
+// §14's gate at Submit reads the advert's declared Risk and SideEffect and so
+// can only judge a capability; this judges a call. The two write the same
+// BLOCKED row and the same "approval-req:<task>:<attempt>" key, so one Resume
+// answers either.
+message Block {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+  string reason = 4;  // becomes tasks.block_reason; what the human is shown
+}

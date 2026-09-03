@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/phenomenon0/fabric/internal/identity"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -51,6 +52,11 @@ type Task struct {
 	// caller's span context has to survive in the ledger for placement to put
 	// it back on the Envelope the worker receives.
 	Trace map[string]string
+	// Principal is §B.3.2's submitter identity, and RunToken is §B.3.1's
+	// ValueHash of the run claim. Both are written once, at Submit, and never
+	// change for the life of the row (B.3.4: the token dies with the run).
+	Principal string
+	RunToken  string
 }
 
 // Submission is what Submit inserts. The coordinator fills Requires, Idempotent
@@ -74,6 +80,15 @@ type Submission struct {
 	Deadline       time.Time
 	// Trace is the caller's OTel carrier at Submit (§10), nil when untraced.
 	Trace map[string]string
+	// SubmitterPrincipal is §B.3.2's submitter identity: the coordinator's own
+	// caller for an in-process Submit, or — once Tier 1 lands and a remote
+	// submit subject exists — the authenticated connection identity of the
+	// submitting client. Empty means PrincipalCoordinator.
+	SubmitterPrincipal string
+	// CoordEpoch is §13.1's coordinator epoch this task is minted under. It is
+	// the claim's minted_by (§B.3.1): a standby that takes over mints new runs
+	// at its own epoch, while the row keeps the epoch it was born with.
+	CoordEpoch uint64
 	// BlockReason non-empty submits the task straight into `blocked` instead
 	// of `pending`: §14's approval gate, which is a decision about the task
 	// before anything runs. It is a column and not a separate statement
@@ -83,24 +98,81 @@ type Submission struct {
 	BlockReason string
 }
 
+// PrincipalCoordinator is §B.3.2's default submitter identity and §B.3.3's v0
+// operator: the coordinator process and the `fabric approve|reject -db` CLI
+// both act as "coordinator" until Tier 1 gives a caller a real authenticated
+// identity (the submitting client's connection nkey). The operator set is
+// configuration, not code — this constant is the v0 default that configuration
+// replaces.
+const PrincipalCoordinator = "coordinator"
+
+// RunClaim is §B.3.1's run workload identity: the canonical JSON
+// {run_id, capability, scope, queue, submitter_principal, idempotent,
+// minted_by, minted_at_ms}. Its digest is identity.ValueHash over the
+// canonical bytes — no JWT machinery, no crypto; the token is an
+// audit/authorization label whose integrity comes from the ledger row it
+// lives in (B.3.4). Same value ⇒ same token across nodes and binaries.
+type RunClaim struct {
+	RunID              string `json:"run_id"`
+	Capability         string `json:"capability"`
+	Scope              string `json:"scope"`
+	Queue              string `json:"queue"`
+	SubmitterPrincipal string `json:"submitter_principal"`
+	Idempotent         bool   `json:"idempotent"`
+	MintedBy           uint64 `json:"minted_by"`
+	MintedAtMS         int64  `json:"minted_at_ms"`
+}
+
+// RunToken returns the claim's digest: identity.ValueHash over the canonical
+// JSON of the claim. Two marshallings of the same logical claim — different
+// key order, whitespace, number spelling — hash identically, which is the
+// cross-binary stability B.3.1's token needs.
+func (c RunClaim) RunToken() (string, error) {
+	js, err := CanonJSON(c)
+	if err != nil {
+		return "", err
+	}
+	return identity.ValueHash([]byte(js))
+}
+
+// claimOf builds the claim a Submit is about to mint, mirroring the row: the
+// claim is the row's run identity, so every field must equal what the INSERT
+// writes (run_id = the minted task id, minted_at_ms = created_at).
+func (sub Submission) claimOf(id string, now time.Time) RunClaim {
+	principal := sub.SubmitterPrincipal
+	if principal == "" {
+		principal = PrincipalCoordinator
+	}
+	return RunClaim{
+		RunID:              id,
+		Capability:         sub.Capability,
+		Scope:              sub.Scope,
+		Queue:              sub.Queue,
+		SubmitterPrincipal: principal,
+		Idempotent:         sub.Idempotent,
+		MintedBy:           sub.CoordEpoch,
+		MintedAtMS:         ms(now),
+	}
+}
+
 const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request,
 	request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
 	block_reason, attempt, max_attempts, lease_owner, lease_epoch, lease_until, reserved_json, not_before,
-	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json`
+	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json, principal, run_token`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (*Task, error) {
 	var t Task
 	var attrs, requires, inputs, trace string
-	var reqRef, idem, block, owner, resRef, reserved, errJSON sql.NullString
+	var reqRef, idem, block, owner, resRef, reserved, errJSON, principal, runToken sql.NullString
 	var leaseUntil, notBefore, deadline, finalized sql.NullInt64
 	var created, updated int64
 	var idempotent int
 	err := row.Scan(&t.ID, &t.Queue, &t.Capability, &t.Scope, &attrs, &requires, &t.RequestFP, &t.Request,
 		&reqRef, &inputs, &idem, &idempotent, &t.Priority, &t.EstCostMicro, &t.CostMicro, &t.State,
 		&block, &t.Attempt, &t.MaxAttempts, &owner, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
-		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace)
+		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace, &principal, &runToken)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +204,7 @@ func scanTask(row scanner) (*Task, error) {
 	}
 	t.RequestRef, t.IdempotencyKey, t.BlockReason = reqRef.String, idem.String, block.String
 	t.LeaseOwner, t.ResultRef, t.Idempotent = owner.String, resRef.String, idempotent == 1
+	t.Principal, t.RunToken = principal.String, runToken.String
 	t.LeaseUntil, t.NotBefore = tm(leaseUntil), tm(notBefore)
 	t.Deadline, t.FinalizedAt = tm(deadline), tm(finalized)
 	t.CreatedAt, t.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
@@ -210,6 +283,15 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 		idempotent = 1
 	}
 	newID := NewID(now)
+	// §B.3.1/§B.3.2: mint the run claim before the row is written. The token
+	// is the ValueHash of the claim's canonical JSON — stored as run_token
+	// beside the submitter principal, informational for the life of the row
+	// (B.3.4: it dies with the run).
+	claim := sub.claimOf(newID, now)
+	runToken, err := claim.RunToken()
+	if err != nil {
+		return "", false, err
+	}
 
 	tx, err := s.begin()
 	if err != nil {
@@ -231,14 +313,15 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 	row := tx.QueryRow(`INSERT INTO tasks
 		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request, request_ref,
 		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, block_reason, attempt,
-		   max_attempts, not_before, deadline, created_at, updated_at, trace_json)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)
+		   max_attempts, not_before, deadline, created_at, updated_at, trace_json, principal, run_token)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)
 		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING task_id`,
 		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, sub.RequestFP, sub.Request,
 		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
 		sub.EstCostMicro, state, strOrNil(sub.BlockReason), maxAttempts,
-		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now), trace)
+		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now), trace,
+		claim.SubmitterPrincipal, runToken)
 	err = row.Scan(&id)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -749,6 +832,57 @@ func (s *Store) AppendRunEvent(now time.Time, id string, epoch uint64, worker, t
 	})
 }
 
+// Block is §14's approval gate at handler level: leased|running → blocked,
+// fenced on {task_id, lease_epoch, lease_owner} like every other worker-driven
+// statement. A handler that discovers mid-run that *this* call needs a human
+// (fabric.RequireApproval) is taking its own task out of the running set, and
+// only the lease holder may.
+//
+// It releases the reservation: §14's "nothing holds VRAM while a human thinks".
+// The release is the state change — Reserved() sums reserved_json over
+// state IN ('leased','running') only, so a blocked row stops counting the
+// moment it moves. Nulling the column and the lease alongside it is what every
+// other release path does (COMMIT, FAIL, REAP, CANCEL) and it is why the reaper
+// cannot later find this row expired and park it a second time.
+//
+// attempt is NOT advanced. The human is being asked about the attempt that ran,
+// and Resume sends the row back to eligible for a fresh lease; charging an
+// attempt for a question would spend max_attempts on approvals.
+//
+// The journal row carries §14's own key, "approval-req:<task>:<attempt>", the
+// same one the Submit-time gate writes — so Resume's answer ("approval:<id>:
+// <attempt>", §21) matches the question whichever gate asked it, and a handler
+// that calls RequireApproval twice in one attempt parks once.
+func (s *Store) Block(now time.Time, id string, epoch uint64, worker, reason string) error {
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var attempt int64
+	err = tx.QueryRow(`UPDATE tasks
+		SET state='blocked', block_reason=?4,
+		    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?1
+		WHERE task_id=?2 AND lease_epoch=?3 AND lease_owner=?5
+		  AND state IN ('leased','running')
+		RETURNING attempt`, ms(now), id, epoch, reason, worker).Scan(&attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrLeaseLost
+	}
+	if err != nil {
+		return err
+	}
+	if err := appendEvent(tx, id, now, epoch, "BLOCKED", canonObj("reason", reason),
+		"approval-req:"+id+":"+strconv.FormatInt(attempt, 10)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
+}
+
 // Resume is §5.1's blocked --approve/resume--> eligible edge, and §14's
 // approval answer. Without it `blocked` is a hole in the state machine: the
 // reaper parks every interrupted non-idempotent task there and nothing in the
@@ -771,8 +905,16 @@ func (s *Store) AppendRunEvent(now time.Time, id string, epoch uint64, worker, t
 // Not fenced on the lease: the lease that produced the block is gone by
 // definition. The state predicate is the fence — two approvals of the same
 // task move it once, and the second gets ErrNotFound.
-func (s *Store) Resume(now time.Time, id string) error {
-	return s.unblock(now, id, `UPDATE tasks
+//
+// §B.3.3's decision-time principal check is optional and parameter-passed:
+// caller, when given, is the Tier-1 identity of whoever invoked this decision
+// (until Tier 1 exists, the store/CLI caller states who it is). A caller that
+// is neither the task's principal (tasks.principal) nor an operator is refused
+// ErrUnauthorized and the denial is journaled as an UNAUTHORIZED task_events
+// row carrying the run principal. No caller means PrincipalCoordinator, the v0
+// operator: today's principal-less verb, unchanged.
+func (s *Store) Resume(now time.Time, id string, caller ...string) error {
+	return s.unblock(now, id, callerOrCoordinator(caller), "resume", `UPDATE tasks
 		SET state = CASE WHEN lease_epoch=0 THEN 'pending' ELSE 'eligible' END,
 		    block_reason=NULL, error_json=NULL, updated_at=?1
 		WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch, attempt`,
@@ -784,19 +926,73 @@ func (s *Store) Resume(now time.Time, id string) error {
 // the thirteen that is the one that means a decision, not a fault, ended this
 // task. The state is failed rather than cancelled because §5.1 says so:
 // cancelled is the caller withdrawing, this is the approval being denied.
-func (s *Store) Reject(now time.Time, id, reason string) error {
+//
+// caller is §B.3.3's optional principal, as on Resume.
+func (s *Store) Reject(now time.Time, id, reason string, caller ...string) error {
 	js, err := errJSON(&fabricv0.Error{Code: "CANCELLED", Message: "rejected: " + reason})
 	if err != nil {
 		return err
 	}
-	return s.unblock(now, id, `UPDATE tasks SET state='failed', finalized_at=?1, error_json=?3,
+	return s.unblock(now, id, callerOrCoordinator(caller), "reject", `UPDATE tasks SET state='failed', finalized_at=?1, error_json=?3,
 		block_reason=NULL, updated_at=?1 WHERE task_id=?2 AND state='blocked' RETURNING lease_epoch, attempt`,
 		"FAILED", `{"code":"CANCELLED","reason":"rejected"}`, "reject:"+id, ms(now), id, js)
 }
 
-// unblock is the shared body of Resume and Reject: one UPDATE guarded on
-// state='blocked', its journal row, and ErrNotFound when the row was not
-// blocked. Two copies of that would be two places for the guard to drift.
+// callerOrCoordinator resolves Resume/Reject's optional caller argument: absent
+// (or empty) means the caller did not state an identity, which is the v0
+// operator acting on its own ledger — PrincipalCoordinator.
+func callerOrCoordinator(caller []string) string {
+	if len(caller) > 0 && caller[0] != "" {
+		return caller[0]
+	}
+	return PrincipalCoordinator
+}
+
+// authorizeDecision is §B.3.3's decision-time principal check, run before a
+// blocked task is moved. caller must be the task's principal or an operator;
+// anything else is refused ErrUnauthorized, with the denial journaled as an
+// UNAUTHORIZED row carrying the run principal (the C1 journal records the
+// probe, which is the §9.4 point). The check reads the row off the read pool
+// and never touches state: principal is written once at Submit and immutable,
+// so there is nothing to race — the state guard inside unblock stays the fence
+// for the move itself.
+func (s *Store) authorizeDecision(now time.Time, id, op, caller string) error {
+	var (
+		principal string
+		epoch     uint64
+	)
+	err := s.r.QueryRow(`SELECT COALESCE(principal,''), lease_epoch FROM tasks WHERE task_id=?`, id).
+		Scan(&principal, &epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if caller == principal || caller == PrincipalCoordinator {
+		return nil
+	}
+	payload, err := CanonJSON(map[string]string{
+		"op":               op,
+		"caller_principal": caller,
+		"run_principal":    principal,
+	})
+	if err != nil {
+		return err
+	}
+	// The journal write is the point: an intruder's probe must leave a row
+	// even though nothing moved. Its failure is louder than the refusal it
+	// accompanies — the C1 journal just lost the evidence — so it surfaces.
+	if err := s.AppendUnauthorized(now, id, epoch, payload); err != nil {
+		return err
+	}
+	return ErrUnauthorized
+}
+
+// unblock is the shared body of Resume and Reject: the §B.3.3 principal check,
+// one UPDATE guarded on state='blocked', its journal row, and ErrNotFound when
+// the row was not blocked. Two copies of that would be two places for the guard
+// to drift.
 //
 // stmt must RETURNING lease_epoch, attempt, and keyPrefix is completed with
 // that attempt. A task can be blocked more than once — the reaper parks every
@@ -805,7 +1001,10 @@ func (s *Store) Reject(now time.Time, id, reason string) error {
 // ON CONFLICT DO NOTHING in appendEvent: the row moved and nothing in Watch
 // ever said so. §14's own request key is already scoped this way
 // ("approval-req:<id>:<attempt>"), and the answer has to match the question.
-func (s *Store) unblock(now time.Time, id, stmt, evType, payload, keyPrefix string, args ...any) error {
+func (s *Store) unblock(now time.Time, id, caller, op, stmt, evType, payload, keyPrefix string, args ...any) error {
+	if err := s.authorizeDecision(now, id, op, caller); err != nil {
+		return err
+	}
 	tx, err := s.begin()
 	if err != nil {
 		return err

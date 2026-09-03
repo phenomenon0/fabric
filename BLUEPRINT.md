@@ -1665,6 +1665,41 @@ payload hash today, and a hash column nobody checks is a claim rather than a
 guarantee. It is the kind that rots silently. Add the column with its verifier
 or not at all.
 
+### 2026-09-03 — phase 5 commit 7 (`C4` approval: a dangerous interruption parks the task, it does not fail)
+
+The other half of C4 resume, and the case where "resume from the ledger" is
+the wrong answer. A NON-idempotent tool interrupted mid-flight may already
+have done its thing without journaling it, so replaying the call would do it
+twice; agentd refuses to guess and parks the run `needs_review`. Until now
+that parking had nowhere to go: `resumeRun` returned a plain error, so the
+task retried straight past the human and burned its attempts, and §14's
+approval state was reachable only at Submit (the risk gate) — a handler that
+discovered mid-run that *this* call needs a person had no way to say so.
+
+`Block` is that way: one more fenced worker to coordinator statement, built on
+the same template as `RunAppend`. `fabric.RequireApproval(ctx, reason)` is
+what a handler calls; it parks its own task and returns `ErrParked`, so a
+handler only ever writes `return nil, fabric.RequireApproval(...)`.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §10 / §9.2 op table | six fenced task ops | plus `Block` / `fabric.<cell>.task.block.<worker>` (proto message, `bus.SubjBlock`, the 7th `enroll` publish lane) | §14 makes approval a Task *state*; a lease holder that needs a human must be able to move its own row into it, and only its own — same fence and same per-worker subject as the other six. |
+| §14 approval trigger | Submit-time risk gate only | plus `fabric.RequireApproval`, callable from inside a handler | The gate that matters most fires on what a run *discovers*, not on what it declared. A risk classification made before the work started cannot see the `rm -rf` the model proposed at step 4. |
+| §14 park semantics (unwritten) | — | `store.Block` clears the lease and sets `state='blocked'`, `attempt` unchanged, `BLOCKED` under `approval-req:<task>:<attempt>` | Parking hands capacity back to the fleet (`Reserved()` counts `leased`/`running` only), and NOT advancing `attempt` is what makes waiting for a person free: a task can sit blocked for a day without spending a retry. |
+| §17 row 5 review | `needs_review` returned "produced no result" | mapped to `RequireApproval` with agentd's category *and* detail as `block_reason` | `block_reason` is the whole of what the human is shown; "tool_review" alone never says which tool they are being asked to rule on. |
+| §17 row 5 approval | no way for a `Resume` to mean "go on" | a parked run's next attempt calls `FailInterruptedTools` first | The only exit from `blocked` is a human's `Resume`, so a parked run that is running again has been approved. Approval means continue *without* the half-done call — agentd journals it `TOOL_CALL_FAILED` under its own dedupe key so replay reads it as failed and never re-runs it. Without this the run re-parks on the same review forever. |
+
+Pinned by `TestANonIdempotentInterruptionParksTheTaskUntilAHumanApproves` (the
+whole path: effect lands, lease reaped, task parks `blocked` naming the tool,
+lease handed back, one `Resume` completes the run, effects == 1, tool
+invocations == 1, LLM calls == 2, double-approve is `NOT_FOUND`) and by
+`TestBlockIsFencedOnTheLeaseAndReleasesTheReservation` (stale epoch, future
+epoch, and another worker are each refused `ErrLeaseLost` and leave the row
+`leased`; the reaper cannot re-park a parked row). Deleting the
+`FailInterruptedTools` call leaves the first test blocked forever; deleting
+the `RequireApproval` mapping lets it silently succeed on a later retry
+without any human ever seeing the review.
+
 ### 2026-09-03 — phase 8a (failover): the fence holds, the op lane has no fence
 
 §13.1's second half, run on real hardware for the first time. No `.proto`

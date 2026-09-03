@@ -1218,3 +1218,98 @@ func TestAnApprovalGatedTaskIsBornBlockedAndItsDecisionIsDeduped(t *testing.T) {
 			rejected.Error)
 	}
 }
+
+// §14's second gate. The gate at Submit reads the advert and can only judge a
+// capability; this one is a handler judging its own call — the dangerous
+// argument, the interrupted non-idempotent tool — and it moves a task that is
+// already leased and running. That makes the fence the whole test: parking a
+// task takes it out of the running set and releases its reservation, so a
+// stale worker allowed to do it can stop the attempt its successor is running
+// and hand back capacity that is still in use. Delete `AND lease_epoch=?` or
+// `AND lease_owner=?` from BLOCK in tasks.go and this must go red.
+func TestBlockIsFencedOnTheLeaseAndReleasesTheReservation(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true})
+	mustAdmit(t, s, id)
+	epoch, err := s.Lease(t0, id, "omen/a", t0.Add(30*time.Second), map[string]int64{"cpu_milli": 1000})
+	if err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+
+	for _, c := range []struct {
+		name   string
+		epoch  uint64
+		worker string
+	}{
+		{"stale epoch", epoch - 1, "omen/a"},
+		{"future epoch", epoch + 1, "omen/a"},
+		{"another worker at the same epoch", epoch, "omen/b"},
+	} {
+		if err := s.Block(t0, id, c.epoch, c.worker, "DANGEROUS"); !errors.Is(err, ErrLeaseLost) {
+			t.Errorf("block by %s = %v, want ErrLeaseLost", c.name, err)
+		}
+	}
+	if got := mustGet(t, s, id); got.State != "leased" {
+		t.Fatalf("state = %q after three refused parks, want leased: a refused park must not "+
+			"move the row at all", got.State)
+	}
+
+	if err := s.Block(t0, id, epoch, "omen/a", "rm -rf /: DANGEROUS_PATTERN"); err != nil {
+		t.Fatalf("block by the lease holder: %v", err)
+	}
+	got := mustGet(t, s, id)
+	if got.State != "blocked" || got.BlockReason != "rm -rf /: DANGEROUS_PATTERN" {
+		t.Fatalf("state = %q / %q, want blocked / the handler's reason", got.State, got.BlockReason)
+	}
+	// §14: nothing holds VRAM while a human thinks. What actually releases the
+	// capacity is the state — Reserved() sums over leased|running — so these
+	// two check the row is left the way every other release path leaves it
+	// (COMMIT, FAIL, REAP, CANCEL all null both), not the release itself. A
+	// leftover reservation on a blocked row is a row that reads as holding a
+	// card it does not hold, and the next query written without the state
+	// predicate double-counts it.
+	if got.Reserved != nil {
+		t.Errorf("reserved = %v after the park, want released", got.Reserved)
+	}
+	if got.LeaseOwner != "" {
+		t.Errorf("lease_owner = %q after the park, want cleared", got.LeaseOwner)
+	}
+	// The attempt is not spent. The human is being asked about the attempt that
+	// ran, and Resume gives the task a fresh lease; charging an attempt per
+	// question spends max_attempts on approvals and fails a run for having
+	// needed a person three times.
+	if got.Attempt != 1 {
+		t.Errorf("attempt = %d after the park, want 1 (unchanged)", got.Attempt)
+	}
+	// §14's own key, the same one the Submit gate writes, so Resume's answer
+	// ("approval:<id>:<attempt>") matches the question whichever gate asked it.
+	if want := "approval-req:" + id + ":1"; dedupeKeys(t, s, id)["BLOCKED"] != want {
+		t.Errorf("BLOCKED dedupe key = %q, want %q", dedupeKeys(t, s, id)["BLOCKED"], want)
+	}
+
+	// The lease is gone, so the reaper cannot find this row expired and park it
+	// a second time — and the handler's own retry of the park is refused too.
+	if err := s.Block(t0, id, epoch, "omen/a", "DANGEROUS"); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("second park at the same epoch = %v, want ErrLeaseLost", err)
+	}
+	reaped, err := s.Reap(t0.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+	if len(reaped) != 0 {
+		t.Errorf("reaper took %d parked tasks, want 0: a blocked task has no lease to expire", len(reaped))
+	}
+
+	// A parked task that has been leased goes back to eligible, not pending:
+	// the queue already admitted it and charged its estimate.
+	if err := s.Resume(t0, id); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if got := mustGet(t, s, id); got.State != "eligible" {
+		t.Errorf("state after approval = %q, want eligible", got.State)
+	}
+	if err := s.Resume(t0, id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second approval = %v, want ErrNotFound: an approval UI that retries must not "+
+			"resurrect a task that has moved on", err)
+	}
+}

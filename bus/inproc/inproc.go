@@ -16,13 +16,15 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 )
 
-// Bus routes on exact subject strings.
-//
-// ponytail: no wildcards. §9.2's subjects are all exact at the point of
-// delivery — assign and cancel are per worker id, everything else is a fixed
-// name — and the one prefix match the fabric needs (Watch) is spelled with
-// strings.HasPrefix below. Add token matching the day a subscriber wants
-// `task.ev.>`.
+// Bus routes on subject strings, matching NATS-style wildcards: a
+// subscription subject may carry '*' (one token) or a trailing '>' (the rest
+// of the subject). bus.SubjTaskOp(cell, op, ">") is what the coordinator
+// subscribes to hear every worker's lane of one op — §9.4 made the six
+// worker-originated ops per-worker subjects, so without token matching the
+// in-process bus could not host the coordinator the way bus/nats does
+// (Invariant VII). Exact subjects stay the fast path; the only prefix match
+// the fabric needs outside subscriptions (Watch) is still spelled with
+// strings.HasPrefix below.
 type Bus struct {
 	mu   sync.Mutex
 	subs map[string][]*sub
@@ -101,10 +103,55 @@ func (b *Bus) Subscribe(subject, queueGroup string, h func(bus.Msg)) (bus.Sub, e
 	return s, nil
 }
 
+// isPattern reports whether a subscription subject contains a wildcard token
+// and therefore has to be matched per delivery rather than looked up exactly.
+func isPattern(subject string) bool {
+	return strings.ContainsAny(subject, "*>")
+}
+
+// match reports whether subject matches pattern, with NATS semantics: '*'
+// matches exactly one token, a trailing '>' matches the rest of the subject
+// (one or more tokens). Patterns with '>' anywhere but the end are refused by
+// CheckToken on the names that build subjects, so they are not handled here.
+func match(pattern, subject string) bool {
+	pt := strings.Split(pattern, ".")
+	st := strings.Split(subject, ".")
+	for i := range pt {
+		if i >= len(st) {
+			return false
+		}
+		switch pt[i] {
+		case ">":
+			return true
+		case "*":
+			continue
+		default:
+			if pt[i] != st[i] {
+				return false
+			}
+		}
+	}
+	return len(pt) == len(st)
+}
+
+// listeners returns the subscribers of subject: everyone subscribed to the
+// exact subject, plus every wildcard subscription whose pattern matches it.
+// The coordinator's per-op subscriptions ("fabric.<cell>.task.<op>.>") are
+// the wildcard case; the exact lookups that used to be the whole map stay the
+// fast path.
 func (b *Bus) listeners(subject string) []*sub {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return append([]*sub(nil), b.subs[subject]...)
+	ls := append([]*sub(nil), b.subs[subject]...)
+	for pat, subs := range b.subs {
+		if pat == subject || !isPattern(pat) {
+			continue
+		}
+		if match(pat, subject) {
+			ls = append(ls, subs...)
+		}
+	}
+	return ls
 }
 
 // pick takes the next subscriber for a request subject, round-robin.

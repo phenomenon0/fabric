@@ -80,10 +80,10 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 	// whatever the test has declared lost. The Complete is kept, not just
 	// acked: what a worker says when it finishes is the whole of what the
 	// coordinator gets to act on.
-	if _, err := h.b.Subscribe(bus.SubjStart("home"), "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
+	if _, err := h.b.Subscribe(bus.SubjStart("home", h.w.ID()), "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
-	if _, err := h.b.Subscribe(bus.SubjComplete("home"), "coordinator", func(m bus.Msg) {
+	if _, err := h.b.Subscribe(bus.SubjComplete("home", h.w.ID()), "coordinator", func(m bus.Msg) {
 		var c fabricv0.Complete
 		if err := proto.Unmarshal(m.Data, &c); err != nil {
 			t.Errorf("complete: %v", err)
@@ -96,7 +96,7 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 	}); err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
-	sub, err2 := h.b.Subscribe(bus.SubjRenew("home"), "coordinator", func(m bus.Msg) {
+	sub, err2 := h.b.Subscribe(bus.SubjRenew("home", h.w.ID()), "coordinator", func(m bus.Msg) {
 		h.mu.Lock()
 		ack := &fabricv0.RenewAck{Lost: append([]string(nil), h.lost...)}
 		h.mu.Unlock()

@@ -39,11 +39,15 @@ func NewLedgerStoreWithReader(ctx context.Context, taskID string, s *store.Store
 
 // fabricLifecycle is the set of task_events types that are the fabric's own
 // lifecycle rows. Everything else in a run task's journal is agentd vocabulary.
+// MANIFEST is in the set too: the D.2 workspace manifest is fabric vocabulary
+// (written by this adapter through the same fenced lane), not an agentd run
+// event, so the run-event readers skip it exactly like a SUBMITTED row — it
+// shows up only in the raw journal reads the workspace gate makes.
 var fabricLifecycle = map[string]bool{
 	"SUBMITTED": true, "ADMITTED": true, "ASSIGNED": true, "STARTED": true,
 	"PROGRESS": true, "RENEWED": true, "COMPLETED": true, "FAILED": true,
 	"BLOCKED": true, "RESUMED": true, "CANCELLED": true, "LEASE_EXPIRED": true,
-	"HELD": true,
+	"HELD": true, "UNAUTHORIZED": true, ManifestType: true,
 }
 
 // journalRow is one row of the coordinator's RunReadReply JSON array.

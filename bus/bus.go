@@ -140,14 +140,65 @@ type Bus interface {
 // worker id is in the subject for assign and cancel — that is Invariant XIV's
 // hook (§9.4: a worker subscribes only to its own assignments), and it is the
 // one thing a permission file has to be able to name.
+//
+// The six worker-originated task ops (START/RENEW/PROGRESS/COMPLETE/
+// RUNAPPEND/RUNREAD) are per-worker for the same reason (§9.4, §21:1118): the
+// coordinator is a NATS client and never learns another client's authenticated
+// identity, so the only way the server itself can refuse a forged Complete —
+// a body claiming another worker's id, whose task_id and epoch are visible on
+// the assign subject — is to make the subject the identity. A worker
+// publishes only to its own lanes; the coordinator subscribes each op with a
+// ">" wildcard in the worker token and parses the worker out of the delivery
+// subject, where a permission file can name it. The wildcard never covers
+// assign/cancel (the coordinator-originated lanes), so it cannot loop the
+// coordinator's own Requests back to it.
 func SubjAssign(cell, worker string) string { return "fabric." + cell + ".task.assign." + worker }
 func SubjCancel(cell, worker string) string { return "fabric." + cell + ".task.cancel." + worker }
-func SubjStart(cell string) string          { return "fabric." + cell + ".task.start" }
-func SubjRenew(cell string) string          { return "fabric." + cell + ".task.renew" }
-func SubjComplete(cell string) string       { return "fabric." + cell + ".task.complete" }
-func SubjProgress(cell string) string       { return "fabric." + cell + ".task.progress" }
-func SubjRunAppend(cell string) string      { return "fabric." + cell + ".task.runappend" }
-func SubjRunRead(cell string) string        { return "fabric." + cell + ".task.runread" }
+
+// SubjTaskOp is one worker-originated task op subject: the seven ops below are
+// all "fabric.<cell>.task.<op>.<worker>". worker ">" is the coordinator's
+// per-op wildcard subscription over every worker; "" yields the subject
+// prefix TaskOpWorker strips.
+func SubjTaskOp(cell, op, worker string) string {
+	return "fabric." + cell + ".task." + op + "." + worker
+}
+
+// SubjStart and friends are §5.3's fenced worker→coordinator statements. The
+// worker id is a parameter, not part of the body, so the publish permission a
+// §9.4 enroll mints can be "this worker's lanes" and nothing else; the
+// coordinator derives the worker from the delivery subject.
+func SubjStart(cell, worker string) string    { return SubjTaskOp(cell, "start", worker) }
+func SubjRenew(cell, worker string) string    { return SubjTaskOp(cell, "renew", worker) }
+func SubjProgress(cell, worker string) string { return SubjTaskOp(cell, "progress", worker) }
+func SubjComplete(cell, worker string) string { return SubjTaskOp(cell, "complete", worker) }
+func SubjRunAppend(cell, worker string) string {
+	return SubjTaskOp(cell, "runappend", worker)
+}
+func SubjRunRead(cell, worker string) string { return SubjTaskOp(cell, "runread", worker) }
+
+// SubjBlock is §14's handler-level approval gate: the lease holder parking its
+// own task. It is a task op like the rest — same per-worker subject shape, so
+// an enrolled worker can park its own task and no other.
+func SubjBlock(cell, worker string) string { return SubjTaskOp(cell, "block", worker) }
+
+// TaskOpWorker is SubjTaskOp's inverse: it strips the fixed prefix from a
+// per-worker task-op delivery subject and returns the worker token it names.
+// The concatenation is invertible even when the worker id itself contains
+// dots, because the subject was built by appending the id to a known prefix.
+// ok is false when subject is not "fabric.<cell>.task.<op>.<worker>" — the
+// coordinator should never see such a delivery on its own subscription, and a
+// handler treats it as an unparseable identity rather than trusting it.
+func TaskOpWorker(cell, op, subject string) (worker string, ok bool) {
+	prefix := SubjTaskOp(cell, op, "")
+	if !strings.HasPrefix(subject, prefix) {
+		return "", false
+	}
+	w := strings.TrimPrefix(subject, prefix)
+	if w == "" {
+		return "", false
+	}
+	return w, true
+}
 
 // SubjStream is §9.2's stream lane: one subject per named flow. A stream is
 // not per worker id — a Broadcast has one publisher and any number of

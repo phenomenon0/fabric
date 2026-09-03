@@ -605,6 +605,11 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),
 		Deadline: spec.Deadline, NotBefore: spec.NotBefore, BlockReason: block,
+		// §B.3.1's minted_by: the epoch this coordinator mints under. The
+		// submitter identity stays the store's PrincipalCoordinator default —
+		// §B.3.2 — until a remote submit subject exists (the §14 guard above);
+		// CoordEpoch is 0 on a single-process fabric with no lease.
+		CoordEpoch: f.coordEpoch(),
 	})
 	if err != nil {
 		return "", err
@@ -920,13 +925,7 @@ func needsApproval(risk Risk, se SideEffect) bool {
 //
 // NOT_FOUND when the task is not blocked, which is also how two approvals of
 // the same task resolve: the first moves it, the second is told it did not.
-//
-// ponytail: there is still no RequireApproval for a handler to call mid-run.
-// §14's gate is evaluated at Submit, off the advert's declared Risk and
-// SideEffect (needsApproval), which covers the capabilities that are dangerous
-// by nature; a handler that discovers halfway through that *this* call needs a
-// human has no way to say so. Add it when a capability's risk depends on its
-// arguments (hermes-agent's DANGEROUS_PATTERNS for tool.bash is the case).
+// It answers both gates: §14's at Submit and RequireApproval's mid-run.
 func Resume(ctx context.Context, f *Fabric, id TaskID) error {
 	if f.st == nil {
 		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
@@ -942,6 +941,26 @@ func Reject(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 		return &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
 	}
 	return f.translate(f.st.Reject(f.cfg.Now(), string(id), reason))
+}
+
+// ErrParked is worker.ErrParked: what RequireApproval returns once the task is
+// blocked. A handler tests it only if it wants to; returning it is the point.
+var ErrParked = worker.ErrParked
+
+// RequireApproval is §14's approval gate at handler level, re-exported from
+// worker for capability handlers: park THIS task on a human, releasing its
+// reservation, and stop. §14's other gate runs at Submit off the advert's
+// declared Risk and SideEffect (needsApproval) and can only judge a capability
+// that is dangerous by nature; this is the one a handler calls when it
+// discovers halfway through that this particular call needs a person —
+// hermes-agent's DANGEROUS_PATTERNS for tool.bash, agentd's needs_review for an
+// interrupted non-idempotent tool.
+//
+// It returns ErrParked on success and the handler must return it: the attempt
+// is over. Resume (or the CLI, or the deck) is the answer, and it sends the row
+// back to eligible for a fresh lease on whichever node is free then.
+func RequireApproval(ctx context.Context, reason string) error {
+	return worker.RequireApproval(ctx, reason)
 }
 
 // JournalRunEvent is worker.JournalRunEvent re-exported for capability
@@ -1084,6 +1103,8 @@ func (f *Fabric) translate(err error) error {
 		return &Error{Code: ErrNotFound.Code, Message: err.Error()}
 	case errors.Is(err, store.ErrLeaseLost):
 		return &Error{Code: ErrLeaseLost.Code, Message: err.Error()}
+	case errors.Is(err, store.ErrUnauthorized):
+		return &Error{Code: ErrUnauthorized.Code, Message: err.Error()}
 	}
 	return err
 }

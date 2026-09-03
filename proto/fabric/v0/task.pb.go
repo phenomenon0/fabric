@@ -959,6 +959,86 @@ func (x *RunReadReply) GetBlockReason() string {
 	return ""
 }
 
+// Block is §14's approval gate at handler level: the fenced worker→coordinator
+// statement a handler uses to park its own task when it discovers mid-run that
+// *this* call needs a human (a capability whose risk depends on its arguments —
+// hermes-agent's DANGEROUS_PATTERNS for tool.bash, agentd's needs_review for an
+// interrupted non-idempotent tool). It is fenced on {task_id, lease_epoch,
+// worker_id} like Start/Progress/Complete, because parking a task is taking it
+// out of the running set and only its lease holder may.
+//
+// §14's gate at Submit reads the advert's declared Risk and SideEffect and so
+// can only judge a capability; this judges a call. The two write the same
+// BLOCKED row and the same "approval-req:<task>:<attempt>" key, so one Resume
+// answers either.
+type Block struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	WorkerId      string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason" json:"reason,omitempty"` // becomes tasks.block_reason; what the human is shown
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Block) Reset() {
+	*x = Block{}
+	mi := &file_fabric_v0_task_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Block) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Block) ProtoMessage() {}
+
+func (x *Block) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Block.ProtoReflect.Descriptor instead.
+func (*Block) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *Block) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *Block) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *Block) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *Block) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
@@ -1037,7 +1117,12 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1d\n" +
 	"\n" +
 	"task_state\x18\x03 \x01(\tR\ttaskState\x12!\n" +
-	"\fblock_reason\x18\x04 \x01(\tR\vblockReasonBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+	"\fblock_reason\x18\x04 \x01(\tR\vblockReason\"k\n" +
+	"\x05Block\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
+	"\tworker_id\x18\x03 \x01(\tR\bworkerId\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reasonBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
 var (
 	file_fabric_v0_task_proto_rawDescOnce sync.Once
@@ -1051,7 +1136,7 @@ func file_fabric_v0_task_proto_rawDescGZIP() []byte {
 	return file_fabric_v0_task_proto_rawDescData
 }
 
-var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_fabric_v0_task_proto_goTypes = []any{
 	(*Assign)(nil),                // 0: fabric.v0.Assign
 	(*AssignAck)(nil),             // 1: fabric.v0.AssignAck
@@ -1065,21 +1150,22 @@ var file_fabric_v0_task_proto_goTypes = []any{
 	(*RunAppend)(nil),             // 9: fabric.v0.RunAppend
 	(*RunRead)(nil),               // 10: fabric.v0.RunRead
 	(*RunReadReply)(nil),          // 11: fabric.v0.RunReadReply
-	nil,                           // 12: fabric.v0.Assign.CapAttrsEntry
-	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
-	(*Envelope)(nil),              // 14: fabric.v0.Envelope
-	(*Resources)(nil),             // 15: fabric.v0.Resources
-	(*Error)(nil),                 // 16: fabric.v0.Error
+	(*Block)(nil),                 // 12: fabric.v0.Block
+	nil,                           // 13: fabric.v0.Assign.CapAttrsEntry
+	(*timestamppb.Timestamp)(nil), // 14: google.protobuf.Timestamp
+	(*Envelope)(nil),              // 15: fabric.v0.Envelope
+	(*Resources)(nil),             // 16: fabric.v0.Resources
+	(*Error)(nil),                 // 17: fabric.v0.Error
 }
 var file_fabric_v0_task_proto_depIdxs = []int32{
-	13, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
-	14, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
-	15, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
-	12, // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
-	15, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
-	16, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
+	14, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
+	15, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
+	16, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
+	13, // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
+	16, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
+	17, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
 	4,  // 6: fabric.v0.Renew.leases:type_name -> fabric.v0.LeaseRef
-	16, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
+	17, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
 	8,  // [8:8] is the sub-list for method output_type
 	8,  // [8:8] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
@@ -1105,7 +1191,7 @@ func file_fabric_v0_task_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_v0_task_proto_rawDesc), len(file_fabric_v0_task_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -635,10 +635,58 @@ func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) 
 		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
 			Message: "worker.JournalRunEvent: ctx has no task id (Command lane has no task row)"}}
 	}
-	return w.call(ctx, bus.SubjRunAppend(w.cfg.Cell), &fabricv0.RunAppend{
+	return w.call(ctx, bus.SubjRunAppend(w.cfg.Cell, w.ID()), &fabricv0.RunAppend{
 		TaskId: id, Epoch: CallEpoch(ctx), WorkerId: w.ID(),
 		Type: eventType, Payload: payload, DedupeKey: dedupeKey,
 	})
+}
+
+// ErrParked is what RequireApproval returns once the task is blocked. It is an
+// error because the handler cannot continue — the attempt is over, the lease is
+// released and the row is waiting on a human — so `return nil, err` is the only
+// correct thing a handler can write, and the one it would write anyway.
+//
+// The worker recognises it and sends no Complete: the row already moved, and a
+// Complete would only fail a fence this attempt no longer holds.
+var ErrParked = errors.New("fabric: task parked for approval")
+
+// RequireApproval is §14's gate at handler level: the handler half of the Block
+// op. §14's Submit-time gate judges a capability (the advert's Risk and
+// SideEffect); this judges a call — the case where a capability's risk depends
+// on its arguments, which is hermes-agent's DANGEROUS_PATTERNS for tool.bash
+// and agentd's needs_review for an interrupted non-idempotent tool.
+//
+// The task id and lease epoch come from the handler's own ctx and the worker id
+// from the worker that owns the attempt, exactly as JournalRunEvent: a handler
+// can only park its own task, under its own lease. On success it returns
+// ErrParked and the handler must return; the coordinator has already released
+// the reservation, so nothing holds VRAM while a human thinks. A human's Resume
+// sends the row back to eligible and the handler runs again from the top — for
+// a runtime with a journal (agentd) the completed steps dedupe, which is what
+// makes re-entry cheap rather than a re-run.
+//
+// Any other error means the park did not land: the fence was gone (LEASE_LOST)
+// or the coordinator refused, and the handler is still holding an attempt it
+// must fail or finish normally.
+func RequireApproval(ctx context.Context, reason string) error {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	if w == nil {
+		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "worker.RequireApproval: ctx has no worker (not a task attempt?)"}}
+	}
+	id := CallID(ctx)
+	if id == "" {
+		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "worker.RequireApproval: ctx has no task id (the Command lane has no task row to block)"}}
+	}
+	// Sent on the worker's context, not the handler's: the park has to land
+	// even when what prompted it also cancelled ctx.
+	if err := w.call(w.ctx, bus.SubjBlock(w.cfg.Cell, w.ID()), &fabricv0.Block{
+		TaskId: id, Epoch: CallEpoch(ctx), WorkerId: w.ID(), Reason: reason,
+	}); err != nil {
+		return err
+	}
+	return ErrParked
 }
 
 // ReadRunJournal fetches a task's journal rows after a seq from the
@@ -660,7 +708,7 @@ func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (events
 	if merr != nil {
 		return "", "", "", merr
 	}
-	rb, rerr := w.cfg.Bus.Request(ctx, bus.SubjRunRead(w.cfg.Cell), b, CallTimeout)
+	rb, rerr := w.cfg.Bus.Request(ctx, bus.SubjRunRead(w.cfg.Cell, w.ID()), b, CallTimeout)
 	if rerr != nil {
 		return "", "", "", rerr
 	}
@@ -813,7 +861,7 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 		w.log.Error("fabric/worker: marshal renew", "err", err)
 		return
 	}
-	rb, err := w.cfg.Bus.Request(ctx, bus.SubjRenew(w.cfg.Cell), b, CallTimeout)
+	rb, err := w.cfg.Bus.Request(ctx, bus.SubjRenew(w.cfg.Cell, w.cfg.ID), b, CallTimeout)
 	if err != nil {
 		w.log.Warn("fabric/worker: renew", "err", err)
 		return
@@ -1114,7 +1162,7 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	// START is fenced like every other worker write: if it is refused this
 	// attempt never legitimately began, and running the handler anyway would
 	// be work whose result is guaranteed to be discarded.
-	if err := w.call(w.ctx, bus.SubjStart(w.cfg.Cell), &fabricv0.Start{
+	if err := w.call(w.ctx, bus.SubjStart(w.cfg.Cell, w.cfg.ID), &fabricv0.Start{
 		TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID,
 	}); err != nil {
 		w.log.Warn("fabric/worker: start", "task", id, "err", err)
@@ -1131,6 +1179,22 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	var out []byte
 	if herr == nil {
 		out, herr = h(ctx, in)
+	}
+
+	// A handler that parked its own task (RequireApproval) has already moved
+	// the row to blocked through the fenced Block op, and that op released the
+	// lease. There is no outcome to report. The Complete this skips would be
+	// refused anyway — its fence names a lease the park released — so what the
+	// branch buys is not correctness but honesty: without it every approval in
+	// the fleet ends with the worker logging LEASE_LOST and OnDone reporting a
+	// failure for a task that did exactly what it was asked to do, and a
+	// LEASE_LOST that fires on the happy path is one operators learn to ignore.
+	if errors.Is(herr, ErrParked) {
+		w.log.Info("fabric/worker: attempt parked for approval", "task", id, "epoch", epoch)
+		if w.cfg.OnDone != nil {
+			w.cfg.OnDone(id, nil)
+		}
+		return
 	}
 
 	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID}
@@ -1186,7 +1250,7 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	}
 	// Sent on the worker's context, not the task's: a cancelled attempt still
 	// has to report, and reporting on a cancelled context would drop it.
-	err := w.call(w.ctx, bus.SubjComplete(w.cfg.Cell), c)
+	err := w.call(w.ctx, bus.SubjComplete(w.cfg.Cell, w.cfg.ID), c)
 	if err != nil {
 		w.log.Warn("fabric/worker: complete", "task", id, "err", err)
 	}

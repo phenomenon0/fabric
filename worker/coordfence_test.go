@@ -75,7 +75,7 @@ func coordFence(t *testing.T, wrap func(*inproc.Bus) fenceBus) {
 	}, func(_ context.Context, req []byte) ([]byte, error) { return req, nil }); err != nil {
 		t.Fatal(err)
 	}
-	for _, subj := range []string{bus.SubjStart("home"), bus.SubjComplete("home")} {
+	for _, subj := range []string{bus.SubjStart("home", w.ID()), bus.SubjComplete("home", w.ID())} {
 		if _, err := b.Subscribe(subj, "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +138,7 @@ func fenceRig(t *testing.T, b fenceBus) func(task, capability string, coordEpoch
 	}, func(_ context.Context, req []byte) ([]byte, error) { return req, nil }); err != nil {
 		t.Fatal(err)
 	}
-	for _, subj := range []string{bus.SubjStart("home"), bus.SubjComplete("home")} {
+	for _, subj := range []string{bus.SubjStart("home", w.ID()), bus.SubjComplete("home", w.ID())} {
 		if _, err := b.Subscribe(subj, "coordinator", func(m bus.Msg) { m.Reply(nil) }); err != nil {
 			t.Fatal(err)
 		}

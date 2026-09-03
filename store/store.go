@@ -29,6 +29,13 @@ var ErrLeaseLost = errors.New("fabric/store: lease lost")
 // ErrNotFound is §4.2's NOT_FOUND: this coordinator has no such task.
 var ErrNotFound = errors.New("fabric/store: task not found")
 
+// ErrUnauthorized is §B.3.3's refusal of a decision statement (Resume/Reject)
+// to a caller whose identity is neither the task's principal nor an operator
+// (§9.4's UNAUTHORIZED, BLUEPRINT §4.2). Like the other two it is a plain
+// sentinel — the root package translates it to its own §4.2 vocabulary — and
+// the denial is always journaled as a task_events row before it is returned.
+var ErrUnauthorized = errors.New("fabric/store: unauthorized")
+
 // Store owns two pools over one file.
 //
 // w is the single writer: SetMaxOpenConns(1) plus _txlock=immediate, so a

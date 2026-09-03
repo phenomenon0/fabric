@@ -726,7 +726,7 @@ func (f *fx) racesStart(id string, out chan<- error) {
 			f.t.Errorf("start: %v", err)
 			return
 		}
-		rep, err := f.bus.Request(f.ctx, bus.SubjStart("home"), start, 5*time.Second)
+		rep, err := f.bus.Request(f.ctx, bus.SubjStart("home", id), start, 5*time.Second)
 		if err != nil {
 			out <- err
 			return

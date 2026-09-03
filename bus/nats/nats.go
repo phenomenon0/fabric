@@ -21,6 +21,7 @@ import (
 
 	"github.com/zeebo/blake3"
 
+	jwt "github.com/nats-io/jwt/v2"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -59,6 +60,58 @@ type Config struct {
 	Host     string
 	Port     int
 	StoreDir string
+
+	// ServerAuth turns the embedded server on when set: the server starts in
+	// §9.4's operator-trusted mode instead of with no auth at all. nil means
+	// today's server exactly (TrustedKeys empty, no resolver), so every test
+	// that dials without credentials is untouched. A caller that sets it must
+	// also set Creds — the server now refuses anonymous connections — or Open
+	// fails at connect, which is the honest error for an auth-enabled server
+	// nobody can get into.
+	ServerAuth *ServerAuth
+}
+
+// ServerAuth is what §9.4's fabricd hands embed(): the operator JWT that is
+// the trust anchor and the account JWTs the in-process memory resolver serves.
+// fabric enroll / fabricd's boot self-mint produce exactly these strings
+// (spec A.2.1/A.2.5); the account JWT is what the resolver answers for a
+// connecting user's account, and minting a new user needs no server reload as
+// long as the account key signs it.
+type ServerAuth struct {
+	OperatorJWT string   // signed operator claims; its nkey is trusted
+	Accounts    []string // account JWTs, keyed by account public key in the resolver
+}
+
+// apply writes the trusted-operator options into a server.Options. It is the
+// in-process pattern of nats-server's own tests (TrustedOperators +
+// MemAccResolver seeded by Store): a newly minted user JWT is accepted without
+// any server reload, because the account it was signed by is already there.
+func (sa *ServerAuth) apply(o *natsserver.Options) error {
+	op, err := jwt.DecodeOperatorClaims(sa.OperatorJWT)
+	if err != nil {
+		return fmt.Errorf("fabric/bus/nats: decode operator JWT: %w", err)
+	}
+	o.TrustedOperators = []*jwt.OperatorClaims{op}
+	// The operator's declared system account, if any. In trusted-operator mode
+	// the server refuses an unsigned internal "$SYS" — JetStream's internal
+	// subscriptions need a real account the operator signed — and the
+	// config-file path defaults Options.SystemAccount from the operator claims
+	// itself; the programmatic path does not, so embed() has to.
+	if op.SystemAccount != "" {
+		o.SystemAccount = op.SystemAccount
+	}
+	mr := &natsserver.MemAccResolver{}
+	for _, aj := range sa.Accounts {
+		acc, err := jwt.DecodeAccountClaims(aj)
+		if err != nil {
+			return fmt.Errorf("fabric/bus/nats: decode account JWT: %w", err)
+		}
+		if err := mr.Store(acc.Subject, aj); err != nil {
+			return fmt.Errorf("fabric/bus/nats: resolver store %s: %w", acc.Subject, err)
+		}
+	}
+	o.AccountResolver = mr
+	return nil
 }
 
 // Bus is the §9.1 Bus and, for the CAS half, bus.KV.
@@ -167,7 +220,10 @@ func (b *Bus) openKV(ctx context.Context, cfg jetstream.KeyValueConfig) (jetstre
 	return b.js.CreateOrUpdateKeyValue(ctx, cfg)
 }
 
-// embed is §9.3's "fabricd embeds nats-server with JetStream".
+// embed is §9.3's "fabricd embeds nats-server with JetStream". With
+// cfg.ServerAuth nil it is today's no-auth server; with it set, the server
+// runs in §9.4's operator-trusted mode and refuses every connection that is
+// not a valid user JWT of one of the served accounts (spec A.2.5).
 func embed(cfg Config) (*natsserver.Server, error) {
 	port := cfg.Port
 	if port == 0 {
@@ -177,10 +233,16 @@ func embed(cfg Config) (*natsserver.Server, error) {
 	if dir == "" {
 		return nil, errors.New("fabric/bus/nats: embedded server needs Config.StoreDir for JetStream")
 	}
-	srv, err := natsserver.NewServer(&natsserver.Options{
+	o := &natsserver.Options{
 		Host: cfg.Host, Port: port, JetStream: true, StoreDir: dir,
 		NoLog: true, NoSigs: true,
-	})
+	}
+	if cfg.ServerAuth != nil {
+		if err := cfg.ServerAuth.apply(o); err != nil {
+			return nil, err
+		}
+	}
+	srv, err := natsserver.NewServer(o)
 	if err != nil {
 		return nil, err
 	}

@@ -592,7 +592,7 @@ func TestPlacementCannotStarveWorkerCalls(t *testing.T) {
 	fastest := time.Duration(1<<63 - 1)
 	for i := range 3 {
 		start := time.Now()
-		if _, err := n1.b.Request(f.ctx, bus.SubjRenew("home"), msg, worker.CallTimeout); err != nil {
+		if _, err := n1.b.Request(f.ctx, bus.SubjRenew("home", n1.id), msg, worker.CallTimeout); err != nil {
 			t.Fatalf("renew %d took longer than the worker's CallTimeout (%v): %v; the cycle "+
 				"goroutine is stuck in placement", i, time.Since(start), err)
 		}
