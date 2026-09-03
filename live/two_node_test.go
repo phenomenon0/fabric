@@ -405,7 +405,7 @@ func (fl *fleet) placement(t *testing.T) {
 func (fl *fleet) crash(t *testing.T) {
 	const n = 20
 	ids := fl.submit(t, fl.macModel, n, injectTokens, longPrompt)
-	fl.awaitRunning(t, ids, 3, 90*time.Second)
+	fl.awaitRunning(t, ids, "", 3, 90*time.Second)
 
 	pid := fl.mac.Pid(t)
 	// The worker_id, not the node name: §5.2 makes it "<node>/<boot_id>" so a
@@ -416,7 +416,7 @@ func (fl *fleet) crash(t *testing.T) {
 	// The ids in flight at the instant of the kill, so a batch that finished
 	// during the ssh round trip is reported as this test missing its window
 	// rather than as the coordinator failing to reap.
-	inflight := fl.runningIDs(t, ids)
+	inflight := fl.runningIDs(t, ids, "")
 	t0 := time.Now()
 	fl.mac.Signal(t, "KILL")
 	// killed is when the signal had certainly landed, not when it was sent:
@@ -586,7 +586,7 @@ func (fl *fleet) crash(t *testing.T) {
 func (fl *fleet) stall(t *testing.T) {
 	const n = 5
 	ids := fl.submit(t, fl.macModel, n, injectTokens, longPrompt)
-	fl.awaitRunning(t, ids, 1, 90*time.Second)
+	fl.awaitRunning(t, ids, "", 1, 90*time.Second)
 
 	// The offset is taken from the file's size on the host, not from the
 	// length of a copy pulled back here: the crash sub-test restarted this
@@ -594,7 +594,7 @@ func (fl *fleet) stall(t *testing.T) {
 	// re-read string by a stale length silently reads the wrong window if
 	// anything was written between the two reads.
 	before := fl.mac.LogSize(t)
-	inflight := fl.runningIDs(t, ids)
+	inflight := fl.runningIDs(t, ids, "")
 	// Before the signal, not after: a t.Fatal on the far side of a SIGSTOP
 	// leaves the worker frozen, and Host.Stop's SIGTERM cannot be delivered to
 	// a stopped process — cleanup would burn its whole liveness loop and only
@@ -1009,39 +1009,52 @@ func (fl *fleet) awaitAll(t *testing.T, ids []fabric.TaskID, budget time.Duratio
 	}
 }
 
-// awaitRunning waits until at least n of the tasks are executing on a worker,
-// which is the moment a kill or a freeze has something to interrupt.
-func (fl *fleet) awaitRunning(t *testing.T, ids []fabric.TaskID, n int, budget time.Duration) {
+// awaitRunning waits until at least n of the tasks are executing, on `node` or
+// on any node when it is "" — the moment a kill or a freeze has something to
+// interrupt.
+func (fl *fleet) awaitRunning(t *testing.T, ids []fabric.TaskID, node string, n int, budget time.Duration) {
 	t.Helper()
-	in, args := inClause(ids)
 	deadline := until(t, budget)
+	where := "the fleet"
+	if node != "" {
+		where = node
+	}
 	for {
-		var running int
-		if err := fl.db.QueryRow(`SELECT count(*) FROM tasks WHERE task_id IN `+in+
-			` AND state='running'`, args...).Scan(&running); err != nil {
-			t.Fatalf("counting running tasks: %v", err)
-		}
-		if running >= n {
+		if got := len(fl.runningIDs(t, ids, node)); got >= n {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("only %d of %d tasks were running within %s; states: %v",
-				running, n, budget, fl.states(t, ids))
+			t.Fatalf("only %d of %d tasks were running on %s within %s; states: %v, so a signal sent "+
+				"now would land on a node holding nothing",
+				len(fl.runningIDs(t, ids, node)), n, where, budget, fl.states(t, ids))
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
 
-// runningIDs is the subset of ids the ledger currently has executing on a
-// worker. The injected-failure sub-tests read it immediately before they send
-// their signal so they can say afterwards *which* attempts were in flight: an
-// assertion over the whole batch cannot tell "the fabric failed to reap a
-// killed lease" from "the kill arrived after everything had committed", and
-// the second one is this suite losing a race with itself.
-func (fl *fleet) runningIDs(t *testing.T, ids []fabric.TaskID) []fabric.TaskID {
+// runningIDs is the subset of ids the ledger currently has executing, on `node`
+// or anywhere when node is "". The injected-failure sub-tests read it
+// immediately before they send their signal so they can say afterwards *which*
+// attempts were in flight: an assertion over the whole batch cannot tell "the
+// fabric failed to reap a killed lease" from "the kill arrived after everything
+// had committed", and the second one is this suite losing a race with itself.
+//
+// The node is not on the task row — it is on the ASSIGNED event of the epoch the
+// lease belongs to — so the per-node form joins. One reader rather than two:
+// "which of these is running right now" answered in two places is two
+// definitions of running, free to disagree the day one of them is changed.
+func (fl *fleet) runningIDs(t *testing.T, ids []fabric.TaskID, node string) []fabric.TaskID {
 	t.Helper()
 	in, args := inClause(ids)
-	rows, err := fl.db.Query(`SELECT task_id FROM tasks WHERE task_id IN `+in+` AND state='running'`, args...)
+	like := "%"
+	if node != "" {
+		like = node + "/%"
+	}
+	args = append(args, like)
+	rows, err := fl.db.Query(`SELECT t.task_id FROM tasks t JOIN task_events e
+		  ON e.task_id=t.task_id AND e.epoch=t.lease_epoch AND e.type='ASSIGNED'
+		WHERE t.task_id IN `+in+` AND t.state='running'
+		  AND json_extract(e.payload_json,'$.worker') LIKE ?`, args...)
 	if err != nil {
 		t.Fatalf("listing running tasks: %v", err)
 	}
@@ -1088,6 +1101,13 @@ func (fl *fleet) assignedWorkers(t *testing.T, ids []fabric.TaskID, node string)
 // already aged out.
 func (fl *fleet) assignedAfter(t *testing.T, ids []fabric.TaskID, workers []string, t0 time.Time) int {
 	t.Helper()
+	// An empty list builds `... IN ()`, which SQLite accepts and evaluates
+	// false: the helper would answer 0 for "nothing was assigned to nobody" and
+	// the caller's assertion would pass on an empty set.
+	if len(workers) == 0 {
+		t.Fatalf("assignedAfter with no workers: the caller has no worker to ask about, so this " +
+			"assertion would pass vacuously rather than check anything")
+	}
 	in, args := inClause(ids)
 	q := make([]string, len(workers))
 	for i, w := range workers {
@@ -1198,11 +1218,29 @@ func (a *assignLog) since(t0 time.Time, workers []string) []assignRec {
 	for _, w := range workers {
 		want[w] = true
 	}
+	return a.filter(t0, func(w string) bool { return want[w] })
+}
+
+// sinceOn is the same question asked by node rather than by worker id, for a
+// caller that never saw the process and so cannot name its boot id: a worker id
+// is "<node>/<boot>".
+func (a *assignLog) sinceOn(t0 time.Time, nodes ...string) []assignRec {
+	return a.filter(t0, func(w string) bool {
+		for _, n := range nodes {
+			if strings.HasPrefix(w, n+"/") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (a *assignLog) filter(t0 time.Time, want func(worker string) bool) []assignRec {
 	a.rec.mu.Lock()
 	defer a.rec.mu.Unlock()
 	var out []assignRec
 	for _, r := range a.rec.all {
-		if want[r.worker] && !r.at.Before(t0) {
+		if !r.at.Before(t0) && want(r.worker) {
 			out = append(out, r)
 		}
 	}

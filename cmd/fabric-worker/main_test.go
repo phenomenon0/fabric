@@ -189,34 +189,3 @@ func TestResourcesFlagParsesTheUnitsAnOperatorWillType(t *testing.T) {
 		})
 	}
 }
-
-// -node is the only place a node name is minted, and bus.SubjCmdAt builds
-// fabric.<cell>.at.<node>.cmd.<capability> from it by concatenation. A name
-// with a dot in it splits into two subject tokens; a name of "*" or ">"
-// subscribes a wildcard that answers every other node's pinned Do — the fan-out
-// fabric.Prefer exists to prevent, and silent, because the caller still gets a
-// plausible reply. The default is os.Hostname, which can be anything.
-func TestCheckNodeRefusesANameThatIsNotOneSubjectToken(t *testing.T) {
-	for _, c := range []struct {
-		node string
-		bad  bool
-	}{
-		{node: "omen"}, {node: "depths-mac"}, {node: "fedora-1"}, {node: "pi_4"},
-		{node: "", bad: true},
-		{node: "omen.local", bad: true},
-		{node: "*", bad: true},
-		{node: ">", bad: true},
-		{node: "two words", bad: true},
-	} {
-		t.Run(c.node, func(t *testing.T) {
-			err := checkNode(c.node)
-			if c.bad && err == nil {
-				t.Fatalf("checkNode(%q) = nil; that name is a wildcard or an extra token in "+
-					"fabric.<cell>.at.<node>.cmd.<cap>", c.node)
-			}
-			if !c.bad && err != nil {
-				t.Fatalf("checkNode(%q) = %v; that is a legal node name on this fleet", c.node, err)
-			}
-		})
-	}
-}

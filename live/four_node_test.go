@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,14 @@ const (
 	// the kill lands on a running attempt rather than on an empty node.
 	holdSleep = 25000
 
+	// freezeSleep is (e)'s, and it has to outlast the freeze itself
+	// (LeaseTTL + CycleEvery + 5 s) by enough that the handler is still running
+	// when the process thaws: a probe that had already returned would have its
+	// attempt ended by the finished handler racing the renew tick, and the
+	// worker-side expiry (e) exists to observe might never be the thing that
+	// ended it. Under probe.echo's own 2-minute advertised timeout.
+	freezeSleep = 60000
+
 	// probeRunning is what `agents` max_running is raised to for this suite.
 	//
 	// §7's 8 is two nodes' worth of concurrency and this is a four-node test:
@@ -86,6 +95,14 @@ type quad struct {
 	// hardcoded: the ceiling in (a) is "what this node said it had", and a
 	// literal here would make the assertion a statement about this file.
 	cpu map[string]int64
+	// skew is each host's clock minus omen's. It is reported, not enforced:
+	// since Assign carries the lease as a duration (§10 lease_ms) no deadline in
+	// this fabric is a subtraction across two machines' clocks, so a fleet out
+	// of sync is a fact about the fleet rather than a precondition of the suite.
+	// It is logged because the number is what makes (e) worth running on the Pi
+	// rather than on the Mac: that node is ~4.6 days behind omen, and while the
+	// grant was an instant its worker-side expiry was dead there.
+	skew map[string]time.Duration
 }
 
 // TestFourNodes is BLUEPRINT §17 row 2 across heterogeneous hardware: an x86
@@ -93,13 +110,14 @@ type quad struct {
 // headless x86 machine on the tailnet, sharing exactly one capability
 // (probe.echo) and two of them also serving llm.generate.
 //
-// The four sub-tests are the four claims that only get interesting once the
-// nodes are not interchangeable: work spreads across all of them without any
-// node exceeding what it advertised (and the smallest node is filled to
-// exactly what it did), the advert decides where work can go both by
-// capability name and by attribute, a node that is unplugged has its work
-// finished by the others, and the two links have measurably different round
-// trips.
+// The sub-tests are the claims that only get interesting once the nodes are not
+// interchangeable: work spreads across all of them without any node exceeding
+// what it advertised (and the smallest node is filled to exactly what it did),
+// the advert decides where work can go both by capability name and by
+// attribute, a node that is unplugged has its work finished by the others, the
+// two links have measurably different round trips, and a worker frozen past its
+// lease abandons the attempt on its own clock — which on this fleet means the
+// clock of a machine days out of sync with the coordinator.
 func TestFourNodes(t *testing.T) {
 	q := setup4(t)
 
@@ -107,6 +125,7 @@ func TestFourNodes(t *testing.T) {
 	t.Run("filter", q.filter)
 	t.Run("unplug", q.unplug)
 	t.Run("latency", q.latency)
+	t.Run("freeze", q.freeze)
 }
 
 func setup4(t *testing.T) *quad {
@@ -174,9 +193,18 @@ func setup4(t *testing.T) *quad {
 	if err != nil {
 		t.Fatalf("embedded NATS on 0.0.0.0:4222: %v", err)
 	}
+	// The coordinator's own placement log. The ledger cannot answer what (b) and
+	// (c) need to ask — a worker that is dead, or that does not serve the
+	// capability, never acks, and ASSIGNED is only written after an ack, so a
+	// coordinator that keeps *choosing* it writes nothing to the ledger at all.
+	// Both of those are logged at Warn or Info, so the default handler's level
+	// is enough; only §7's ADMISSION_REJECTED is Debug and neither sub-test
+	// asks about queue admission.
+	assigns := &assignLog{Handler: slog.Default().Handler(), rec: &assignRecs{}}
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "fabricd-live", Cell: liveCell, Store: dbPath,
 		Objects: filepath.Join(dir, "objects"), Bus: b,
+		Log: slog.New(assigns),
 	})
 	if err != nil {
 		b.Close()
@@ -191,8 +219,9 @@ func setup4(t *testing.T) *quad {
 	t.Cleanup(func() { db.Close() })
 
 	q := &quad{
-		fleet: &fleet{f: f, db: db, mac: mac, omenLog: filepath.Join(dir, "omen-worker.log")},
-		pi:    pi, fed: fed, cpu: map[string]int64{},
+		fleet: &fleet{f: f, db: db, mac: mac, assigns: assigns,
+			omenLog: filepath.Join(dir, "omen-worker.log")},
+		pi: pi, fed: fed, cpu: map[string]int64{}, skew: map[string]time.Duration{},
 	}
 
 	t.Cleanup(func() {
@@ -252,8 +281,15 @@ func setup4(t *testing.T) *quad {
 	// true of a fabric that could only ever place on one machine.
 	q.macModel, _ = q.advertised(t, "depths-mac", 15*time.Second, func() string { return q.mac.Log(t) })
 	q.omenModel, _ = q.advertised(t, "omen", 15*time.Second, q.omenWorkerLog)
-	t.Logf("fleet: cpu_milli %v; llm.generate on omen=%s depths-mac=%s; probe.echo on all four",
-		q.cpu, q.omenModel, q.macModel)
+	for _, n := range []struct {
+		node string
+		h    Host
+	}{{"depths-mac", mac}, {piNode, pi}, {fedNode, fed}} {
+		q.skew[n.node] = n.h.Skew(t)
+	}
+	t.Logf("fleet: cpu_milli %v; llm.generate on omen=%s depths-mac=%s; probe.echo on all four; "+
+		"clock skew vs omen %v (measured, not required: §10's lease_ms makes every worker-side "+
+		"deadline two readings of one machine's clock)", q.cpu, q.omenModel, q.macModel, q.skew)
 	return q
 }
 
@@ -283,6 +319,15 @@ func setup4(t *testing.T) *quad {
 // fleet's placement down with it.
 func (q *quad) spread(t *testing.T) {
 	const n = 200
+	// arches is a literal, and a node missing from it makes the hardware check
+	// below compare "" against "": the one assertion that this is four machines
+	// would pass for a fleet of four processes on omen.
+	for node := range q.cpu {
+		if arches[node] == "" {
+			t.Fatalf("node %s is in the fleet but not in arches, so no probe of its can be checked "+
+				"against the hardware it claims to run on", node)
+		}
+	}
 	if _, ok := q.total(t, piNode)["vram_bytes"]; ok {
 		t.Fatalf("%s advertises a vram_bytes total, so the scoring pass below no longer divides by a "+
 			"missing denominator and §21's Frac=1 rule is untested", piNode)
@@ -303,11 +348,22 @@ func (q *quad) spread(t *testing.T) {
 			t.Errorf("task %s took %d attempts and lost %d lease(s) on an undisturbed fleet",
 				id, o.attempts, o.expired)
 		}
-		// The executing machine's own statement of what it is. It is the
-		// cheapest proof that this batch crossed a machine boundary at all:
-		// four processes started on omen with -node pi and -node fedora-1
-		// would give an identical split, identical ceilings and an identical
-		// reap, and nothing else here would notice.
+		// The ledger names the worker the coordinator assigned; the payload
+		// names the machine that executed. They have to be the same machine —
+		// a reply from somewhere else would make every per-node number below a
+		// statement about the wrong node.
+		if o.probe.GetNode() != o.node {
+			t.Errorf("probe %s was assigned to %s and its reply says it ran on %s",
+				id, o.node, o.probe.GetNode())
+		}
+		// And the executing machine's own statement of what hardware it is.
+		// This is what makes the batch demonstrably heterogeneous rather than
+		// four processes on omen wearing four -node flags: darwin/arm64 and
+		// linux/arm64 cannot be produced here at all. It does not separate
+		// fedora-1 from omen — both are linux/amd64 — and nothing on the wire
+		// can; what puts that worker on another machine is that setup4 starts
+		// it over ssh omen@fedora-1 and (d) measures its round trip over the
+		// tailnet.
 		if want := arches[o.node]; o.probe.GetArch() != want {
 			t.Errorf("probe %s was assigned to %s, whose hardware is %s, and the reply says it ran on "+
 				"%s: the fleet is not the four machines this test claims to be measuring",
@@ -326,12 +382,12 @@ func (q *quad) spread(t *testing.T) {
 
 	// The ceiling, from the journal's own timestamps rather than from anything
 	// this test remembers submitting.
-	held := q.occupancy(t, ids)
+	held, most := q.occupancy(t, ids)
 	for node, cpu := range q.cpu {
 		allow := int(cpu / 1000)
 		p50, p95 := pct(lat[node], 50), pct(lat[node], 95)
-		t.Logf("spread: node=%s completed=%d max_concurrent=%d allowed=%d (cpu_milli %d) p50=%dms p95=%dms",
-			node, len(lat[node]), held[node], allow, cpu, p50, p95)
+		t.Logf("spread: node=%s completed=%d max_concurrent=%d..%d allowed=%d (cpu_milli %d) p50=%dms p95=%dms",
+			node, len(lat[node]), held[node], most[node], allow, cpu, p50, p95)
 		if held[node] > allow {
 			t.Errorf("%s held %d probes at once but advertised cpu_milli %d, which is %d of them: the "+
 				"reservation ledger was over-booked, so a node with real capacity limits would have "+
@@ -343,10 +399,15 @@ func (q *quad) spread(t *testing.T) {
 	// thing that can stop it being handed a fifth probe — which makes "the Pi
 	// reached exactly four" the evidence that the "<=" above was load-bearing
 	// rather than vacuous.
-	if pi := int(q.cpu[piNode] / 1000); held[piNode] < pi {
+	//
+	// Read off `most`, the generous sweep: this is the only assertion here whose
+	// safe direction is upward, and charging it the conservative tie-break would
+	// fail a fleet that did fill the node on nothing worse than one probe ending
+	// on the same millisecond another began.
+	if pi := int(q.cpu[piNode] / 1000); most[piNode] < pi {
 		t.Errorf("%s peaked at %d concurrent probes of the %d it advertised: this batch never filled "+
 			"the only node on the fleet whose cpu_milli can bind, so the ceiling checks above passed "+
-			"without anything having to enforce a ceiling", piNode, held[piNode], pi)
+			"without anything having to enforce a ceiling", piNode, most[piNode], pi)
 	}
 }
 
@@ -377,6 +438,7 @@ var arches = map[string]string{
 // ledger to respect and goes through the same filter as everything else.
 func (q *quad) filter(t *testing.T) {
 	const n = 20
+	t0 := time.Now()
 	ids := make([]fabric.TaskID, 0, n)
 	for i := 0; i < n; i++ {
 		id, err := fabric.Submit(context.Background(), q.f, "llm.generate",
@@ -399,6 +461,28 @@ func (q *quad) filter(t *testing.T) {
 			t.Errorf("task %s ran llm.generate on %s, which advertises no such capability: §8's filter "+
 				"placed work on a node that cannot do it", id, o.node)
 		}
+	}
+	// Both model nodes, not one. Every task here is unconstrained, so a filter
+	// that had collapsed the fleet to a single llm.generate candidate would
+	// produce the identical "nothing on the CPU nodes" pass above — the claim
+	// is that §8 chose between the two that can serve it, and one empty column
+	// is a fabric that can only ever place on one machine.
+	for _, node := range []string{"omen", "depths-mac"} {
+		if on[node] == 0 {
+			t.Errorf("%s advertises llm.generate with a loaded model and completed none of the %d "+
+				"unconstrained tasks (split %v): §8 never chose it", node, n, on)
+		}
+	}
+	// The ledger can only show where work *landed*. The stronger claim is that
+	// the two CPU nodes were never even candidates: an assign to a node that
+	// does not serve the capability has nobody subscribed, so it times out and
+	// is logged rather than written to the journal — the count above stays zero
+	// while every cycle burns a placement pass on a machine that cannot do the
+	// work.
+	if late := q.assigns.sinceOn(t0, piNode, fedNode); len(late) > 0 {
+		t.Errorf("the coordinator tried to place llm.generate on %s/%s %d time(s), first %v: neither "+
+			"advertises the capability, so §8's filter never had them as candidates",
+			piNode, fedNode, len(late), late[0])
 	}
 	// And the pass itself kept running: a scoring panic or a refusal on the
 	// two CPU nodes would show up as tasks that never left the queue, which
@@ -438,17 +522,24 @@ func (q *quad) unplug(t *testing.T) {
 	ids := q.submitProbe(t, probeRunning, holdSleep, "")
 	// Three concurrent probes on the Pi is the brief's floor and four is its
 	// ledger's ceiling, so this waits for the fleet to actually fill it.
-	q.awaitRunningOn(t, ids, piNode, 3, 2*time.Minute)
+	q.awaitRunning(t, ids, piNode, 3, 2*time.Minute)
 
 	pid := q.pi.Pid(t)
 	doomed := q.assignedWorkers(t, ids, piNode)
+	// Fatal, and before the kill: every assertion about the dead worker below
+	// is quantified over this list, so an empty one turns the whole sub-test
+	// into a green run that checked nothing.
+	if len(doomed) == 0 {
+		t.Fatalf("no ASSIGNED event names a %s worker for this batch, so the ledger cannot say the "+
+			"killed process ever held any of it", piNode)
+	}
 	// The advert of the process about to die, so the restart at the bottom can
 	// be told apart from its own corpse: the row outlives the process.
 	dead, ok := q.advert(t, piNode)
 	if !ok {
 		t.Fatalf("%s has no advert in the ledger just before the kill", piNode)
 	}
-	inflight := q.runningOn(t, ids, piNode)
+	inflight := q.runningIDs(t, ids, piNode)
 	q.pi.Signal(t, "KILL")
 	killed := time.Now()
 	t.Logf("unplug: kill -9 to the %s worker (pid %d), %d probe(s) in flight on it: %v",
@@ -542,17 +633,24 @@ func (q *quad) unplug(t *testing.T) {
 				"one from a worker that stopped renewing", w)
 		}
 	}
-	if len(doomed) == 0 {
-		t.Errorf("no ASSIGNED event names a %s worker for this batch, so the ledger cannot say the "+
-			"killed process ever held any of it", piNode)
-	}
-	// And it stopped *choosing* the dead worker. A coordinator that keeps
-	// picking a killed node leaves no ASSIGNED row to notice — the ACK never
-	// comes — so it burns a placement pass per cycle while the batch drains
-	// around it, and every assertion above still passes.
-	if late := q.assignedAfter(t, ids, doomed, reapAt); late > 0 {
-		t.Errorf("%d probes were assigned to the killed %s worker after it died; §6 ages an advert "+
-			"out in %s and placement must stop offering work to it", late, piNode, sched.WorkerDeadAfter)
+	// And it stopped *choosing* the dead worker. This cannot be asked of the
+	// ledger: ASSIGNED is written when the worker acks, and a process killed
+	// with -9 acks nothing, so a coordinator that picks the corpse every cycle
+	// writes no row at all — the assign fails, the task goes back, and a
+	// ledger-side count is zero while the fleet burns a placement pass per
+	// cycle on a machine that is not there. The coordinator's own log is the
+	// only witness, which is why crash asks it the same way.
+	//
+	// The cutoff is the kill plus the two intervals §6 and §7 are allowed:
+	// WorkerDeadAfter for the advert to go stale, and one CycleEvery because a
+	// pass that started just before it did is still choosing from that
+	// snapshot.
+	cutoff := killed.Add(sched.WorkerDeadAfter + sched.CycleEvery)
+	if late := q.assigns.since(cutoff, doomed); len(late) > 0 {
+		t.Errorf("the coordinator was still trying to place work on the killed %s worker %v %s after "+
+			"the kill — %d attempt(s), first %v: §6 ages an advert out in %s and placement must stop "+
+			"offering work to it", piNode, doomed, sched.WorkerDeadAfter+sched.CycleEvery,
+			len(late), late[0], sched.WorkerDeadAfter)
 	}
 
 	// Back up for (d), and for the cleanup check that the host is left as it
@@ -595,11 +693,107 @@ func (q *quad) latency(t *testing.T) {
 				t.Fatalf("probe.echo %d was pinned to %s and answered by %q (%s)",
 					i, node, rep.GetNode(), rep.GetArch())
 			}
+			// GetNode is the -node flag echoed back; GetArch is the hardware.
+			// The Pi's link is the one whose 0.2 ms number only means anything
+			// if the far end really is the arm64 board on the gadget cable.
+			if want := arches[node]; rep.GetArch() != want {
+				t.Fatalf("probe.echo %d pinned to %s was answered by a %s machine, not the %s this "+
+					"link is supposed to reach", i, node, rep.GetArch(), want)
+			}
 		}
 		t.Logf("latency: node=%s calls=%d p50=%.1fms p95=%.1fms min=%.1fms max=%.1fms",
 			node, n, float64(pct(rtt, 50))/1000, float64(pct(rtt, 95))/1000,
 			float64(slices.Min(rtt))/1000, float64(slices.Max(rtt))/1000)
 	}
+}
+
+// ---- (e) freeze ----------------------------------------------------------
+
+// freeze is §16's worker-side lease expiry on the node whose clock is wrong.
+//
+// The Pi, not the Mac (which is where R1's stall froze a worker), because the
+// Pi is the machine that makes the property falsifiable: setup4 measures its
+// clock at about 4.6 days behind omen's. While Assign carried the grant only as
+// an instant on the coordinator's clock (lease_until), a 30 s lease landed there
+// dated 4.6 days out, and RenewAll — the ONLY worker-side expiry there is — could
+// never fire. What that costs is the second half of Invariant XII: the renew
+// round trip is exactly what a frozen or partitioned worker cannot complete, so
+// nothing aborts, the handler runs to completion past a lease the coordinator
+// has already re-placed, and the task takes effect twice. On probe.echo that is
+// invisible (it is idempotent, which is why the reap tests can use it); on the
+// display and reboot lane §15.2 puts on this same Pi it is a second reboot.
+//
+// So the assertion is the worker's own log line, per frozen task, and not the
+// task outcome: a coordinator-side fence refusing the late Complete produces the
+// right outcome either way, and that is the check R1's stall already makes.
+// SIGSTOP rather than a pulled cable because it is the honest version — the
+// process keeps its lease, its socket and its ledger and simply stops being
+// scheduled.
+//
+// The probes sleep longer than the freeze on purpose: the handler has to still
+// be running when the process thaws, or the renew tick and the finished handler
+// race and the abort this is about may never be the thing that ends the attempt.
+func (q *quad) freeze(t *testing.T) {
+	const n = 8
+	ids := q.submitProbe(t, n, freezeSleep, "")
+	q.awaitRunning(t, ids, piNode, 1, 2*time.Minute)
+
+	// Before the signal, not after: a t.Fatal on the far side of a SIGSTOP
+	// leaves the worker frozen, and Host.Stop's SIGTERM cannot be delivered to a
+	// stopped process.
+	before := q.pi.LogSize(t)
+	inflight := q.runningIDs(t, ids, piNode)
+	if len(inflight) == 0 {
+		t.Fatalf("nothing was running on %s when the freeze was about to land, so no attempt was "+
+			"holding a lease for its own worker to expire", piNode)
+	}
+	q.pi.Signal(t, "STOP")
+	held := sched.LeaseTTL + sched.CycleEvery + 5*time.Second
+	t.Logf("freeze: SIGSTOP to the %s worker (clock skew %v), %d probe(s) in flight: %v; holding for %s",
+		piNode, q.skew[piNode], len(inflight), inflight, held)
+	time.Sleep(held)
+	q.pi.Signal(t, "CONT")
+
+	q.awaitAll(t, ids, drainBudget)
+	tail := q.pi.LogFrom(t, before)
+	for _, id := range inflight {
+		o := q.probeOutcome(t, id)
+		if o.expired == 0 {
+			t.Errorf("probe %s was running on %s when it froze past its lease and records no "+
+				"LEASE_EXPIRED, so the coordinator never reaped the attempt this sub-test is about", id, piNode)
+			continue
+		}
+		// The line RenewAll writes when the grant it is holding has run out on
+		// this worker's own clock, before it even tries to renew.
+		if !expiredHere(tail, string(id)) {
+			t.Errorf("the %s worker never expired its own lease on probe %s (%s past a %s grant): its "+
+				"deadline is not being measured on its own clock, so on this node — %v out of sync with "+
+				"the coordinator — a partitioned handler runs to completion past a lease that has been "+
+				"given away.\nIts log for the freeze was:\n%s",
+				piNode, id, held, sched.LeaseTTL, q.skew[piNode], tail)
+		}
+		if o.epoch <= o.expiredEpoch {
+			t.Errorf("probe %s committed at epoch %d, not past the reaped attempt's epoch %d: the "+
+				"thawed worker's result was the one that won", id, o.epoch, o.expiredEpoch)
+		}
+	}
+	t.Logf("freeze: %d attempt(s) frozen past a %s lease on %s; every one expired by the worker itself "+
+		"and committed at a later epoch, one COMPLETED each", len(inflight), sched.LeaseTTL, piNode)
+}
+
+// expiredHere reports whether the worker cancelled this task's handler because
+// the grant it was holding ran out — RenewAll's own check, the one that does not
+// need the coordinator to answer. Deliberately not "lease lost", which is the
+// coordinator naming it in a RenewAck: that path needs the round trip a frozen
+// or partitioned worker cannot make, so accepting it would let this pass on the
+// exact failure it exists to catch.
+func expiredHere(log, id string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, id) && strings.Contains(line, "fabric/worker: lease expired") {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- helpers -------------------------------------------------------------
@@ -690,52 +884,20 @@ func (q *quad) total(t *testing.T, node string) map[string]int64 {
 	return ad.GetTotal().GetUnits()
 }
 
-// runningOn is the subset of ids the ledger currently has executing on one
-// node. runningIDs cannot answer it: the node is not on the task row, it is on
-// the ASSIGNED event of the epoch the lease belongs to.
-func (q *quad) runningOn(t *testing.T, ids []fabric.TaskID, node string) []fabric.TaskID {
-	t.Helper()
-	in, args := inClause(ids)
-	args = append(args, node+"/%")
-	rows, err := q.db.Query(`SELECT t.task_id FROM tasks t JOIN task_events e
-		  ON e.task_id=t.task_id AND e.epoch=t.lease_epoch AND e.type='ASSIGNED'
-		WHERE t.task_id IN `+in+` AND t.state='running'
-		  AND json_extract(e.payload_json,'$.worker') LIKE ?`, args...)
-	if err != nil {
-		t.Fatalf("listing tasks running on %s: %v", node, err)
-	}
-	defer rows.Close()
-	var out []fabric.TaskID
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			t.Fatalf("listing tasks running on %s: %v", node, err)
-		}
-		out = append(out, fabric.TaskID(id))
-	}
-	return out
-}
-
-// awaitRunningOn waits until at least n of the tasks are executing on one node.
-func (q *quad) awaitRunningOn(t *testing.T, ids []fabric.TaskID, node string, n int, budget time.Duration) {
-	t.Helper()
-	deadline := until(t, budget)
-	for {
-		if got := len(q.runningOn(t, ids, node)); got >= n {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("fewer than %d of the %d probes were running on %s within %s; states %v, so the "+
-				"kill would have landed on a node holding nothing",
-				n, len(ids), node, budget, q.states(t, ids))
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-}
-
 // occupancy is the largest number of these tasks any node held at once,
 // reconstructed from the journal by sweeping every attempt's ASSIGNED and the
-// event that ended it.
+// event that ended it. It answers with BOTH bounds, because its two callers
+// want the error to fall in opposite directions and one number cannot serve
+// them: `low` assumes an end and a start on the same millisecond did not
+// overlap, `high` assumes they did.
+//
+// The journal's resolution is milliseconds and a busy node's edges do collide,
+// so a single sweep is only ever a bound. `low` is the one that is safe to
+// compare against a ceiling — it can under-count, and under-counting cannot
+// invent an over-booked node — while `high` is the one that is safe to compare
+// against a floor, since only a peak that is low even under the most generous
+// reading is evidence that the node was never filled. Reading the floor off
+// `low`, as this did, made a healthy fleet red on one coincident millisecond.
 //
 // Assign, not start. §8.3's reservation is taken when the worker ACKs the
 // Assign and released on the COMMIT/FAIL ack, so an interval opened at STARTED
@@ -751,7 +913,7 @@ func (q *quad) awaitRunningOn(t *testing.T, ids []fabric.TaskID, node string, n 
 // held the node's reservation, and a ceiling computed only from the attempts
 // that committed would report a node that over-booked itself as obeying its
 // own advert.
-func (q *quad) occupancy(t *testing.T, ids []fabric.TaskID) map[string]int {
+func (q *quad) occupancy(t *testing.T, ids []fabric.TaskID) (low, high map[string]int) {
 	t.Helper()
 	type edge struct {
 		ts   int64
@@ -811,24 +973,29 @@ func (q *quad) occupancy(t *testing.T, ids []fabric.TaskID) map[string]int {
 		t.Errorf("task %s epoch %d was assigned and never ended; the sweep below cannot close it",
 			k.id, k.epoch)
 	}
-	// Ends before starts at the same millisecond: the journal's resolution is
-	// milliseconds, and a task that ended at exactly T did not overlap one that
-	// started at T. Sorting the other way manufactures an overlap the hardware
-	// never had.
-	slices.SortFunc(edges, func(a, b edge) int {
-		if a.ts != b.ts {
-			return int(a.ts - b.ts)
+	// The same edge list swept twice, differing only in what a tie means.
+	// endsFirst is "a task that ended at exactly T did not overlap one that
+	// started at T"; the other reading is that it did.
+	peak := func(endsFirst bool) map[string]int {
+		slices.SortFunc(edges, func(a, b edge) int {
+			if a.ts != b.ts {
+				return int(a.ts - b.ts)
+			}
+			if endsFirst {
+				return a.d - b.d
+			}
+			return b.d - a.d
+		})
+		now, max := map[string]int{}, map[string]int{}
+		for _, e := range edges {
+			now[e.node] += e.d
+			if now[e.node] > max[e.node] {
+				max[e.node] = now[e.node]
+			}
 		}
-		return a.d - b.d
-	})
-	now, max := map[string]int{}, map[string]int{}
-	for _, e := range edges {
-		now[e.node] += e.d
-		if now[e.node] > max[e.node] {
-			max[e.node] = now[e.node]
-		}
+		return max
 	}
-	return max
+	return peak(true), peak(false)
 }
 
 // reapedOff names the workers whose attempts on these tasks were reaped: for

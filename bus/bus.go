@@ -11,7 +11,9 @@ package bus
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -176,6 +178,42 @@ func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd."
 // and wait for a placement cycle.
 func SubjCmdAt(cell, node, capability string) string {
 	return "fabric." + cell + ".at." + node + ".cmd." + capability
+}
+
+// CheckToken refuses a node or cell name that is not one usable subject token.
+// It lives here because every subject above is built by concatenation and this
+// is the premise they all reason from; the callers that mint the two names —
+// fabric.Open for Config.Node and Config.Cell, cmd/fabricd for -cell — get the
+// same answer rather than each having its own idea of a legal name.
+//
+// What it rejects is exactly what changes subscription semantics, and nothing
+// else. A wildcard (`*`, `>`) in the node token subscribes every *other* node's
+// pinned Do (SubjCmdAt), which is the fan-out fabric.Prefer exists to prevent
+// and is silent because the caller still gets a plausible reply; in the cell
+// token it is strictly worse, since §13's cell is the isolation boundary and
+// `-cell '*'` answers every cell's commands. Whitespace and an empty token are
+// not subjects NATS will accept at all, and it refuses those at Subscribe —
+// loudly, but a long way from the flag that caused it.
+//
+// A dot is NOT rejected. It adds a subject token, and both sides of every
+// subject that carries these names build the identical literal by
+// concatenation, so an extra token matches an extra token; `os.Hostname` on
+// this fleet's Mac is "Depths-Mac-Studio.local", and refusing it would make the
+// -node default a startup error on a real node to guard a hazard that is not
+// there. Only an *empty* token (a leading, trailing or doubled dot) is refused.
+func CheckToken(what, v string) error {
+	switch {
+	case v == "":
+		return fmt.Errorf("%s is empty; it is one token of a bus subject like "+
+			"fabric.<cell>.at.<node>.cmd.<capability>", what)
+	case strings.ContainsAny(v, "*> \t\r\n"):
+		return fmt.Errorf("%s %q contains a wildcard or whitespace; a wildcard there subscribes "+
+			"every other name's subjects — for a node, every other node's pinned commands", what, v)
+	case strings.HasPrefix(v, "."), strings.HasSuffix(v, "."), strings.Contains(v, ".."):
+		return fmt.Errorf("%s %q has an empty subject token; NATS refuses the subscription and the "+
+			"failure surfaces nowhere near the name that caused it", what, v)
+	}
+	return nil
 }
 
 // WorkerTTL is §9.2's FABRIC_WORKERS TTL and §6's "a worker that stops

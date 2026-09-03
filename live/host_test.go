@@ -164,6 +164,28 @@ func (h Host) Alive(t *testing.T) bool {
 	return strings.TrimSpace(out) == "yes"
 }
 
+// Skew is the host's clock minus this machine's, measured over the ssh that is
+// already open. Seconds, not milliseconds: BSD date on the Mac has no %N, and
+// the quantity this exists to report is days — the Pi on this fleet runs about
+// 4.6 days behind omen. The ssh round trip is halved out for tidiness, not for
+// precision; nothing here is asked to resolve a second.
+//
+// It is a measurement rather than a precondition. §10's Assign carries the
+// lease as a duration (lease_ms), so every worker-side deadline is now two
+// readings of one machine's clock, and a fleet out of sync is a fact about the
+// fleet rather than something this suite has to demand be fixed first.
+func (h Host) Skew(t *testing.T) time.Duration {
+	t.Helper()
+	before := time.Now()
+	out := h.Run(t, "date -u +%s")
+	mid := before.Add(time.Since(before) / 2)
+	sec, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		t.Fatalf("%s: `date -u +%%s` answered %q, which is not a Unix time", h.Addr, strings.TrimSpace(out))
+	}
+	return time.Unix(sec, 0).Sub(mid).Round(time.Second)
+}
+
 // Log is everything the worker has written this run. Best-effort by design: its
 // only callers are the diagnostic interpolations inside a fatal message, where
 // a second failure would bury the first.

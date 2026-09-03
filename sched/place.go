@@ -207,6 +207,11 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			TaskId:     t.ID,
 			Epoch:      epoch,
 			LeaseUntil: timestamppb.New(grant.Add(LeaseTTL)),
+			// The same grant the worker actually measures with: an instant is
+			// this coordinator's clock and the worker's deadline has to be on
+			// the worker's (§10 Assign.lease_ms). lease_until stays because it
+			// is what this ledger reaps against and what an operator reads.
+			LeaseMs: uint64(LeaseTTL / time.Millisecond),
 			Task: &fabricv0.Envelope{
 				Id:         t.ID,
 				Kind:       fabricv0.Kind_TASK,

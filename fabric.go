@@ -80,8 +80,17 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	if cfg.Cell == "" {
 		cfg.Cell = "home"
 	}
-	if cfg.Node == "" {
-		return nil, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: Config.Node is required"}
+	// Both names, here, because this is the gate every embedder passes: §9.2
+	// builds `fabric.<cell>.at.<node>.cmd.<capability>` by concatenation, and a
+	// wildcard in either token subscribes work addressed to somebody else — the
+	// node's pinned Do (Invariant XII's second reboot), or every other cell's
+	// commands, §13's isolation boundary. Checking it in cmd/fabric-worker only
+	// left cmd/fabricd, examples/dayone and every library caller reaching the
+	// same subjects unguarded.
+	for _, c := range []struct{ what, v string }{{"Config.Node", cfg.Node}, {"Config.Cell", cfg.Cell}} {
+		if err := bus.CheckToken(c.what, c.v); err != nil {
+			return nil, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+		}
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

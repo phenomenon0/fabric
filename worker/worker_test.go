@@ -541,7 +541,7 @@ func TestAnExpiredLeaseStopsTheHandlerEvenWhenRenewsCannotBeSent(t *testing.T) {
 	h.expect("doomed", false)
 
 	base := time.Now()
-	if ack := h.assignLeased("T", "doomed", 1, 0, base.Add(30*time.Second)); !ack.GetAccepted() {
+	if ack := h.assignLeased("T", "doomed", 1, 0, 30*time.Second, 0); !ack.GetAccepted() {
 		t.Fatalf("assign refused: %v", ack.GetReason())
 	}
 	h.waitEntered("doomed")
@@ -574,7 +574,7 @@ func TestARenewedLeaseIsNotExpiredByItsOwnWorker(t *testing.T) {
 	h.expect("long", false)
 
 	base := time.Now()
-	h.assignLeased("T", "long", 1, 0, base.Add(30*time.Second))
+	h.assignLeased("T", "long", 1, 0, 30*time.Second, 0)
 	h.waitEntered("long")
 
 	h.w.RenewAll(context.Background(), base.Add(10*time.Second)) // granted: not in Lost
@@ -588,12 +588,68 @@ func TestARenewedLeaseIsNotExpiredByItsOwnWorker(t *testing.T) {
 	}
 }
 
-// assignLeased is assign with the lease grant §8 puts on every Assign.
-func (h *harness) assignLeased(task, payload string, epoch, coordEpoch uint64, until time.Time) *fabricv0.AssignAck {
+// A worker measures its own deadline on its own clock, whatever the
+// coordinator's says. This is not hypothetical tidiness: on this project's own
+// fleet the Pi 4 runs ~4.6 days behind omen, and while the grant was an instant
+// (Assign.lease_until) that node's 30 s lease landed 4.6 days in the future, so
+// RenewAll — the ONLY worker-side expiry there is — never fired. What that
+// costs is Invariant XII: when the renew round trip itself fails (the partition
+// the whole check exists for) nothing aborts, the handler runs to completion
+// past a lease the coordinator has already re-placed, and the task produces a
+// second side effect. The mirror is as bad — a node whose clock ran days ahead
+// would expire every attempt on its first renew tick and complete nothing —
+// which is why both directions are asserted here.
+func TestTheLeaseDeadlineIsMeasuredOnTheWorkersOwnClockNotTheCoordinators(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		skew time.Duration
+	}{
+		{"a coordinator whose clock is days ahead of this worker's", 4*24*time.Hour + 15*time.Hour},
+		{"a coordinator whose clock is days behind this worker's", -(4*24*time.Hour + 15*time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, oneCPU)
+			h.expect("skewed", false)
+
+			base := time.Now()
+			if ack := h.assignLeased("T", "skewed", 1, 0, 30*time.Second, tc.skew); !ack.GetAccepted() {
+				t.Fatalf("assign refused: %v", ack.GetReason())
+			}
+			h.waitEntered("skewed")
+			h.renewSub.Unsubscribe() // the partition: no ack can arrive
+
+			// Inside the grant measured here, whatever lease_until says.
+			h.w.RenewAll(context.Background(), base.Add(10*time.Second))
+			if err := h.taskCtx("skewed").Err(); err != nil {
+				t.Fatalf("the handler was cancelled %s into a 30s lease: the worker read the "+
+					"coordinator's instant, so a clock %s ahead expired the attempt at once", 10*time.Second, tc.skew)
+			}
+			// Past it — and past it by this worker's clock, which is the only
+			// clock that can be compared with the one the deadline was set on.
+			h.w.RenewAll(context.Background(), base.Add(31*time.Second))
+			h.waitDone()
+			if err := h.taskCtx("skewed").Err(); err == nil {
+				t.Errorf("the handler is still running 31s into a 30s grant: the deadline was taken "+
+					"from lease_until, which this coordinator dated %s away, so the worker will never "+
+					"abort and the task can run twice", tc.skew)
+			}
+			if got := h.w.Ledger().Held(); got != 0 {
+				t.Errorf("ledger holds %d after the lease expired, want 0", got)
+			}
+		})
+	}
+}
+
+// assignLeased is assign with the lease grant §8 puts on every Assign: a
+// duration, plus the coordinator's own instant for the same grant. skew is what
+// the coordinator's clock is offset by, so a test can hand this worker the
+// grant a machine whose clock disagrees with the fleet's would receive.
+func (h *harness) assignLeased(task, payload string, epoch, coordEpoch uint64, ttl, skew time.Duration) *fabricv0.AssignAck {
 	h.t.Helper()
 	b, err := proto.Marshal(&fabricv0.Assign{
 		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
-		LeaseUntil: timestamppb.New(until),
+		LeaseMs:    uint64(ttl / time.Millisecond),
+		LeaseUntil: timestamppb.New(time.Now().Add(skew + ttl)),
 		Task:       &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
 		Reserve:    &fabricv0.Resources{Units: oneCPU},
 	})

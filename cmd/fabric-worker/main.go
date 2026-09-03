@@ -114,29 +114,6 @@ func pick(names string) ([]string, error) {
 	return out, nil
 }
 
-// checkNode refuses a node name that is not one bus subject token.
-//
-// This is the only place a node name is minted, so it is the only place the
-// premise bus.SubjCmdAt reasons from can be enforced: that subject is
-// `fabric.<cell>.at.<node>.cmd.<capability>` built by concatenation, so a name
-// containing a dot silently splits into two tokens and a name of `*` or `>`
-// subscribes a wildcard that answers every *other* node's pinned Do — which is
-// exactly what the pin exists to prevent, and it would fail silently. Fatal at
-// startup rather than a check in bus/: the bus builds that subject on every
-// call, and there is nothing it could do about a bad name by then.
-func checkNode(node string) error {
-	if node == "" {
-		return fmt.Errorf("-node is empty; the worker id is <node>/<boot> and the bus addresses this " +
-			"machine by name")
-	}
-	if strings.ContainsAny(node, ".*> \t") {
-		return fmt.Errorf("-node %q contains one of . * > or whitespace; a node name is one NATS "+
-			"subject token in fabric.<cell>.at.<node>.cmd.<capability>, and a wildcard there would "+
-			"answer other nodes' pinned commands", node)
-	}
-	return nil
-}
-
 // units are the suffixes -resources accepts. Binary only: every resource the
 // blueprint names in bytes (§8.3's vram_bytes) is a hardware quantity, and a
 // card advertised as 24GB when it has 24GiB is a reservation that fits on
@@ -250,9 +227,6 @@ func run() error {
 
 	chosen, err := pick(*names)
 	if err != nil {
-		return err
-	}
-	if err := checkNode(*node); err != nil {
 		return err
 	}
 	// ponytail: CPU is the only capacity derived from the machine; everything

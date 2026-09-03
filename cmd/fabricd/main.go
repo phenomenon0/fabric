@@ -71,6 +71,14 @@ type config struct {
 }
 
 func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
+	// The coordinator mints every subject in §9.2 from this one name, and it
+	// never reaches fabric.Open — where the same guard runs for an embedder —
+	// because fabricd builds the scheduler directly. `-cell '*'` would put this
+	// coordinator on every cell's task lane at once, and §13's cell is the
+	// isolation boundary.
+	if err := bus.CheckToken("-cell", cfg.cell); err != nil {
+		return err
+	}
 	st, err := store.Open(cfg.db)
 	if err != nil {
 		return err

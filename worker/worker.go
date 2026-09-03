@@ -993,9 +993,21 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	}
 	ctx, cancel := context.WithCancel(base)
 	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
-	if lu := a.GetLeaseUntil(); lu.IsValid() {
-		at.expires = lu.AsTime()
-		at.ttl = at.expires.Sub(w.now())
+	// The grant is a duration, and both edges of the deadline are read from this
+	// worker's clock — never Assign.lease_until, which is an instant on the
+	// coordinator's. Subtracting one machine's clock from another's is what
+	// makes the expiry below either dead or instant on a fleet that is not in
+	// sync: the Pi on this fleet is ~4.6 days behind omen, so a 30 s grant read
+	// as an instant is a 4.6-day one there and RenewAll — the only worker-side
+	// expiry there is — never fires. That is the case Invariant XII's second
+	// side effect comes from: a partition drops the renew round trip, nothing
+	// aborts, and the handler runs to completion past a lease the coordinator
+	// has already re-placed. The renew path (RenewAll) has always re-dated the
+	// deadline as now+ttl on one clock; this is the same arithmetic for the
+	// first grant.
+	if ms := a.GetLeaseMs(); ms > 0 {
+		at.ttl = time.Duration(ms) * time.Millisecond
+		at.expires = w.now().Add(at.ttl)
 	}
 	w.mu.Lock()
 	w.held[a.GetTaskId()] = at

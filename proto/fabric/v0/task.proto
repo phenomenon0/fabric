@@ -25,6 +25,18 @@ message Assign {
   // to know which instance was priced, so it re-decided from the request body
   // and could run 30 GiB of weights against a 4 GiB reservation (Invariant XI).
   map<string, string> cap_attrs = 7;
+  // How long the grant lasts, as a DURATION from the moment the worker receives
+  // it. lease_until above is the same grant as an instant on the coordinator's
+  // clock, and it is the coordinator's own bookkeeping (it is what §5.3's
+  // reaper compares against); a worker must not measure its own deadline with
+  // it, because the two ends of that subtraction are read from two machines'
+  // clocks. On this fleet the Pi is ~4.6 days behind omen, which turns a 30 s
+  // grant into a 4.6-day one there and disables the worker-side expiry
+  // entirely — and a node whose clock ran that far *ahead* would abort every
+  // attempt on its first renew tick. The renew path already re-dates the
+  // deadline as now+ttl on one clock (§8.3); this makes the first grant do the
+  // same.
+  uint64 lease_ms = 8;
 }
 
 message AssignAck {

@@ -37,7 +37,19 @@ type Assign struct {
 	// requires_json. Without the attrs travelling with it the handler had no way
 	// to know which instance was priced, so it re-decided from the request body
 	// and could run 30 GiB of weights against a 4 GiB reservation (Invariant XI).
-	CapAttrs      map[string]string `protobuf:"bytes,7,rep,name=cap_attrs,json=capAttrs" json:"cap_attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	CapAttrs map[string]string `protobuf:"bytes,7,rep,name=cap_attrs,json=capAttrs" json:"cap_attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// How long the grant lasts, as a DURATION from the moment the worker receives
+	// it. lease_until above is the same grant as an instant on the coordinator's
+	// clock, and it is the coordinator's own bookkeeping (it is what §5.3's
+	// reaper compares against); a worker must not measure its own deadline with
+	// it, because the two ends of that subtraction are read from two machines'
+	// clocks. On this fleet the Pi is ~4.6 days behind omen, which turns a 30 s
+	// grant into a 4.6-day one there and disables the worker-side expiry
+	// entirely — and a node whose clock ran that far *ahead* would abort every
+	// attempt on its first renew tick. The renew path already re-dates the
+	// deadline as now+ttl on one clock (§8.3); this makes the first grant do the
+	// same.
+	LeaseMs       uint64 `protobuf:"varint,8,opt,name=lease_ms,json=leaseMs" json:"lease_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -119,6 +131,13 @@ func (x *Assign) GetCapAttrs() map[string]string {
 		return x.CapAttrs
 	}
 	return nil
+}
+
+func (x *Assign) GetLeaseMs() uint64 {
+	if x != nil {
+		return x.LeaseMs
+	}
+	return 0
 }
 
 type AssignAck struct {
@@ -723,7 +742,7 @@ var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
 	"\n" +
-	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe9\x02\n" +
+	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x84\x03\n" +
 	"\x06Assign\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12;\n" +
@@ -733,7 +752,8 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\areserve\x18\x05 \x01(\v2\x14.fabric.v0.ResourcesR\areserve\x12\x1f\n" +
 	"\vcoord_epoch\x18\x06 \x01(\x04R\n" +
 	"coordEpoch\x12<\n" +
-	"\tcap_attrs\x18\a \x03(\v2\x1f.fabric.v0.Assign.CapAttrsEntryR\bcapAttrs\x1a;\n" +
+	"\tcap_attrs\x18\a \x03(\v2\x1f.fabric.v0.Assign.CapAttrsEntryR\bcapAttrs\x12\x19\n" +
+	"\blease_ms\x18\b \x01(\x04R\aleaseMs\x1a;\n" +
 	"\rCapAttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc0\x01\n" +

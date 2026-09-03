@@ -51,7 +51,12 @@ var frozen = []struct {
 	// Rotated by phase 4 round 1: Assign gained `cap_attrs`, the attrs of the
 	// capability instance placement chose (§8.2 — the model that was priced is
 	// now the model that runs).
-	{&fabricv0.Assign{}, "e4a64ac0b6f1016528355623f08ea2c088e3323ad2ee1c4dfb1c684c0b1bdfc7"},
+	// Rotated by stage R2 round 2: Assign gained `lease_ms`, the grant as a
+	// duration. A worker that measured its deadline from `lease_until` was
+	// subtracting the coordinator's clock from its own, which on a fleet whose
+	// smallest node is days out of sync is either no deadline at all or an
+	// instant one.
+	{&fabricv0.Assign{}, "fa741e353d33d13307ccc5e4e428242a4e3f0cbcbb31c89b25efd8caff501d3d"},
 	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 
