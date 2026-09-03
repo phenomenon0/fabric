@@ -148,14 +148,23 @@ message RunAppend {
   string dedupe_key = 6; // "" = no dedupe; otherwise one row per (task, key)
 }
 
-// RunRead is §17 row 5's journal read: anyone who can reach the coordinator —
-// a worker resuming a run, a /runs server — asks for a task's journal rows
-// after a seq. The reply is a dedicated message (like RenewAck), because the
-// rows are data, not "it landed": the coordinator always answers RunReadReply,
-// with the error inside when the read failed.
+// RunRead is §17 row 5's journal read: the worker running a task asks for that
+// task's journal rows after a seq — the replay a resume reads to skip what the
+// previous attempt already did. The reply is a dedicated message (like
+// RenewAck), because the rows are data, not "it landed": the coordinator
+// always answers RunReadReply, with the error inside when the read failed.
+//
+// It carries the same {task_id, lease_epoch, worker_id} triple as every other
+// worker→coordinator op (§9.4). A read mutates nothing, but a journal holds
+// block reasons, tool arguments and whole run transcripts, so who may read one
+// is as much an authorization question as who may write one — and unlike the
+// mutating ops there is no fenced statement here to answer it. The coordinator
+// checks the triple itself: a worker reads only a task it currently holds.
 message RunRead {
   string task_id = 1;
   uint64 after_seq = 2;
+  uint64 epoch = 3;
+  string worker_id = 4;
 }
 
 message RunReadReply {

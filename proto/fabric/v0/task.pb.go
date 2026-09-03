@@ -834,15 +834,24 @@ func (x *RunAppend) GetDedupeKey() string {
 	return ""
 }
 
-// RunRead is §17 row 5's journal read: anyone who can reach the coordinator —
-// a worker resuming a run, a /runs server — asks for a task's journal rows
-// after a seq. The reply is a dedicated message (like RenewAck), because the
-// rows are data, not "it landed": the coordinator always answers RunReadReply,
-// with the error inside when the read failed.
+// RunRead is §17 row 5's journal read: the worker running a task asks for that
+// task's journal rows after a seq — the replay a resume reads to skip what the
+// previous attempt already did. The reply is a dedicated message (like
+// RenewAck), because the rows are data, not "it landed": the coordinator
+// always answers RunReadReply, with the error inside when the read failed.
+//
+// It carries the same {task_id, lease_epoch, worker_id} triple as every other
+// worker→coordinator op (§9.4). A read mutates nothing, but a journal holds
+// block reasons, tool arguments and whole run transcripts, so who may read one
+// is as much an authorization question as who may write one — and unlike the
+// mutating ops there is no fenced statement here to answer it. The coordinator
+// checks the triple itself: a worker reads only a task it currently holds.
 type RunRead struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
 	AfterSeq      uint64                 `protobuf:"varint,2,opt,name=after_seq,json=afterSeq" json:"after_seq,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch" json:"epoch,omitempty"`
+	WorkerId      string                 `protobuf:"bytes,4,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -889,6 +898,20 @@ func (x *RunRead) GetAfterSeq() uint64 {
 		return x.AfterSeq
 	}
 	return 0
+}
+
+func (x *RunRead) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *RunRead) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
 }
 
 type RunReadReply struct {
@@ -1107,10 +1130,12 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x04type\x18\x04 \x01(\tR\x04type\x12\x18\n" +
 	"\apayload\x18\x05 \x01(\tR\apayload\x12\x1d\n" +
 	"\n" +
-	"dedupe_key\x18\x06 \x01(\tR\tdedupeKey\"?\n" +
+	"dedupe_key\x18\x06 \x01(\tR\tdedupeKey\"r\n" +
 	"\aRunRead\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1b\n" +
-	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\"\x87\x01\n" +
+	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12\x1b\n" +
+	"\tworker_id\x18\x04 \x01(\tR\bworkerId\"\x87\x01\n" +
 	"\fRunReadReply\x12\x1f\n" +
 	"\vevents_json\x18\x01 \x01(\tR\n" +
 	"eventsJson\x12\x14\n" +

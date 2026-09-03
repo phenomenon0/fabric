@@ -691,9 +691,15 @@ func RequireApproval(ctx context.Context, reason string) error {
 
 // ReadRunJournal fetches a task's journal rows after a seq from the
 // coordinator (BLUEPRINT §17 row 5): the read half of the run's ledger, used
-// by a resume to replay what the previous attempt wrote. Unlike JournalRunEvent
-// it needs no fence — reading is not mutating — but it does need the worker
-// that ctx belongs to, so it is only available inside a running attempt.
+// by a resume to replay what the previous attempt wrote.
+//
+// It carries the same {task_id, lease_epoch, worker_id} triple as
+// JournalRunEvent, from the same places: the epoch from the handler's own ctx,
+// the worker id from the worker that owns the attempt. Reading mutates
+// nothing, so there is no fenced statement to check the triple — the
+// coordinator checks it itself, and answers only for a task this worker
+// currently holds. A journal is not public within the cell: it holds block
+// reasons, tool arguments and the run's whole transcript.
 //
 // eventsJSON is the coordinator's JSON array of {seq, ts_ms, type, payload}
 // rows; taskState and blockReason are the task row's coordination state, for
@@ -704,7 +710,8 @@ func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (events
 		return "", "", "", &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
 			Message: "worker.ReadRunJournal: ctx has no worker (not a task attempt?)"}}
 	}
-	b, merr := proto.Marshal(&fabricv0.RunRead{TaskId: taskID, AfterSeq: afterSeq})
+	b, merr := proto.Marshal(&fabricv0.RunRead{TaskId: taskID, AfterSeq: afterSeq,
+		Epoch: CallEpoch(ctx), WorkerId: w.ID()})
 	if merr != nil {
 		return "", "", "", merr
 	}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	natsgo "github.com/nats-io/nats.go"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
@@ -418,4 +419,108 @@ func TestCoordinatorJournalsUnauthorizedMismatch(t *testing.T) {
 		t.Fatalf("task state = %q result = %v after a denied Complete; the fence was bypassed",
 			task.State, task.Result)
 	}
+}
+
+// TestWorkerCannotReadAnotherWorkersJournal is the read half of the same gate,
+// and the one place the per-worker subject permission cannot help. B forges
+// nothing: it asks on B's own lane, with a body that truthfully says B, for
+// the journal of a task A is running. The server permits the publish (it is
+// B's lane) and checkWorker passes (subject == body == B), so §9.4 Tier 0 and
+// Tier 1 both wave it through — every enrolled worker in the cell would be
+// able to read every task's ledger, and a ledger holds block reasons, tool
+// arguments and the run's whole transcript. Only the lease check refuses it.
+//
+// The refusal has to leak nothing: no rows, and no task state either, since
+// "blocked: reboot prod-db" is itself the sensitive part. It is journaled
+// under the task that was reached for, so the probe is on the record.
+func TestWorkerCannotReadAnotherWorkersJournal(t *testing.T) {
+	f := newAuthNet(t)
+	block := make(chan struct{})
+	f.addNode("A", map[string]string{"model": "a"}, block)
+	f.addNode("B", map[string]string{"model": "b"}, nil)
+	f.waitWorkers(2)
+
+	id := f.submit("job", map[string]string{"model": "a"})
+	f.waitState(id, "running")
+	task, err := f.st.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ncB, errsB := forgeConn(t, f.url, credsFile(t, f.a, "B", enroll.WorkerPermissions("home", "B", "B")))
+	raw, err := proto.Marshal(&fabricv0.RunRead{
+		TaskId: id, Epoch: task.LeaseEpoch, WorkerId: "B",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := ncB.Request(bus.SubjRunRead("home", "B"), raw, 5*time.Second)
+	if err != nil {
+		t.Fatalf("B's read of A's task on B's own lane: %v", err)
+	}
+	select {
+	case err := <-errsB:
+		t.Fatalf("the server refused B's own lane (%v); this test must reach the coordinator "+
+			"to prove the permission tier cannot see a cross-task read", err)
+	default:
+	}
+
+	var reply fabricv0.RunReadReply
+	if err := proto.Unmarshal(rb.Data, &reply); err != nil {
+		t.Fatalf("decode reply: %v", err)
+	}
+	if reply.GetEventsJson() != "" {
+		t.Fatalf("A's journal came back to B: %q", reply.GetEventsJson())
+	}
+	if reply.GetTaskState() != "" || reply.GetBlockReason() != "" {
+		t.Fatalf("A's task state leaked to B: state=%q block_reason=%q",
+			reply.GetTaskState(), reply.GetBlockReason())
+	}
+	var werr fabricv0.Error
+	if err := protojson.Unmarshal([]byte(reply.GetError()), &werr); err != nil {
+		t.Fatalf("reply error %q: %v", reply.GetError(), err)
+	}
+	if werr.GetCode() != "UNAUTHORIZED" {
+		t.Fatalf("denial code = %q, want UNAUTHORIZED", werr.GetCode())
+	}
+	if got := f.events(id, "UNAUTHORIZED"); got != 1 {
+		t.Fatalf("UNAUTHORIZED rows under A's task = %d, want 1: the probe is not on the record", got)
+	}
+
+	// Same lane, but now the body lies: B claims to be A, who really does
+	// hold this lease. The lease check alone would wave this through — the
+	// worker_id it compares is the one the body supplied — so this is the
+	// half checkWorker holds, on the read lane as on every write lane.
+	raw, err = proto.Marshal(&fabricv0.RunRead{
+		TaskId: id, Epoch: task.LeaseEpoch, WorkerId: "A",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err = ncB.Request(bus.SubjRunRead("home", "B"), raw, 5*time.Second)
+	if err != nil {
+		t.Fatalf("B's read claiming to be A: %v", err)
+	}
+	reply.Reset()
+	if err := proto.Unmarshal(rb.Data, &reply); err != nil {
+		t.Fatalf("decode reply: %v", err)
+	}
+	if reply.GetEventsJson() != "" {
+		t.Fatalf("A's journal came back to B on a body claiming A: %q", reply.GetEventsJson())
+	}
+	werr.Reset()
+	if err := protojson.Unmarshal([]byte(reply.GetError()), &werr); err != nil {
+		t.Fatalf("reply error %q: %v", reply.GetError(), err)
+	}
+	if werr.GetCode() != "UNAUTHORIZED" {
+		t.Fatalf("denial code = %q for a forged body, want UNAUTHORIZED", werr.GetCode())
+	}
+	if got := f.events(id, "UNAUTHORIZED"); got != 2 {
+		t.Fatalf("UNAUTHORIZED rows under A's task = %d, want 2 (one per probe)", got)
+	}
+
+	// The lane is not closed, only the reader is gated: A's own attempt has
+	// been reading and writing its own journal throughout, and finishes.
+	close(block)
+	f.waitState(id, "succeeded")
 }

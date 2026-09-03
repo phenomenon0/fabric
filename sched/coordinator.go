@@ -431,8 +431,9 @@ type unauthorizedPayload struct {
 // denial writer (a standalone transaction, so it works where no statement tx
 // is in flight).
 //
-// The one identity check there is no body claim for is RunRead's (the read is
-// unfenced and RunRead carries no worker_id), so onRunRead does not call this.
+// Every worker→coordinator op goes through it except RENEW, whose epochs are
+// per lease rather than per message and which does the same comparison inline,
+// one journal row per lease it names.
 func (c *Coordinator) checkWorker(op string, m bus.Msg, bodyWorker string, epoch uint64, id string) error {
 	sw, ok := bus.TaskOpWorker(c.cell, op, m.Subject)
 	if ok && bodyWorker != "" && sw == bodyWorker {
@@ -462,6 +463,36 @@ func (c *Coordinator) journalUnauthorized(id string, epoch uint64, sw, bodyWorke
 		return err
 	}
 	return c.st.AppendUnauthorized(c.now(), id, epoch, payload)
+}
+
+// leaseHolder is the fence an unfenced op has to make explicit: the task named
+// must exist and its lease must be held by exactly this {worker, epoch}. It is
+// what the fenced UPDATE in Start/Progress/Complete does implicitly, hoisted
+// out for RunRead, which reads and so has no UPDATE. It returns the row it
+// checked, so the caller reads the task's state from the same look.
+//
+// A stale epoch under the right owner is the ordinary lost-lease race — the
+// attempt was reaped and reassigned while its handler was still running — and
+// answers LEASE_LOST like every other op. A different owner is not a race: it
+// is one worker asking for another's ledger, so it is journaled UNAUTHORIZED
+// under the task it reached for, the same row a forged subject would leave.
+func (c *Coordinator) leaseHolder(op, id string, epoch uint64, worker string) (*store.Task, error) {
+	t, err := c.st.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case t.LeaseOwner == worker && t.LeaseEpoch == epoch:
+		return t, nil
+	case t.LeaseOwner == worker:
+		return nil, store.ErrLeaseLost
+	}
+	c.log.Error("fabric/sched: task read by a worker that does not hold it; denied and journaled",
+		"op", op, "worker", worker, "lease_owner", t.LeaseOwner, "task", id)
+	if err := c.journalUnauthorized(id, epoch, worker, worker, op); err != nil {
+		c.log.Error("fabric/sched: journaling the denial", "err", err)
+	}
+	return nil, errUnauthorized
 }
 
 // serial runs fn on the cycle goroutine and returns its error.
@@ -578,10 +609,19 @@ func (c *Coordinator) onStart(m bus.Msg) error {
 // documents: nothing is aborted and nothing is extended, so the granted
 // lease_until still expires on schedule. The reaper is the backstop either way.
 // onRunRead answers §17 row 5's journal read: a task's task_events rows after
-// a seq, as JSON, with the task's coordination state alongside. Reads are
-// unfenced (anyone may read a journal) but serialized like every store op;
-// the reply is a dedicated message because rows are data, not "it landed"
-// (the RenewAck precedent).
+// a seq, as JSON, with the task's coordination state alongside. Serialized
+// like every store op; the reply is a dedicated message because rows are data,
+// not "it landed" (the RenewAck precedent).
+//
+// A read moves nothing, but a journal holds block reasons, tool arguments and
+// the run's whole transcript, so it is authorized like the ops that do move
+// something: the same {task_id, lease_epoch, worker_id} triple, and a worker
+// reads only the task it currently holds. Two checks, because the mutating ops
+// get the second one for free from their fenced statement and this one has no
+// statement to get it from — checkWorker proves the sender is the worker it
+// claims to be (§9.4 Tier 1), and leaseHolder proves that worker is this
+// task's lease holder. Without the second, any enrolled worker could read
+// every task in the cell over its own legitimate lane.
 func (c *Coordinator) onRunRead(m bus.Msg) {
 	var msg fabricv0.RunRead
 	if err := proto.Unmarshal(m.Data, &msg); err != nil {
@@ -589,29 +629,33 @@ func (c *Coordinator) onRunRead(m bus.Msg) {
 		return
 	}
 	var reply fabricv0.RunReadReply
-	err := c.serial(func() error {
-		evs, err := c.st.Events(msg.GetTaskId(), msg.GetAfterSeq())
-		if err != nil {
-			return err
-		}
-		rows := make([]map[string]any, 0, len(evs))
-		for _, e := range evs {
-			rows = append(rows, map[string]any{
-				"seq": e.Seq, "ts_ms": e.At.UnixMilli(), "type": e.Type,
-				"payload": e.Payload, "key": e.DedupeKey,
-			})
-		}
-		b, err := json.Marshal(rows)
-		if err != nil {
-			return err
-		}
-		reply.EventsJson = string(b)
-		if t, err := c.st.Get(msg.GetTaskId()); err == nil {
-			reply.TaskState = t.State
-			reply.BlockReason = t.BlockReason
-		}
-		return nil
-	})
+	err := c.checkWorker("runread", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId())
+	if err == nil {
+		err = c.serial(func() error {
+			t, err := c.leaseHolder("runread", msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId())
+			if err != nil {
+				return err
+			}
+			evs, err := c.st.Events(msg.GetTaskId(), msg.GetAfterSeq())
+			if err != nil {
+				return err
+			}
+			rows := make([]map[string]any, 0, len(evs))
+			for _, e := range evs {
+				rows = append(rows, map[string]any{
+					"seq": e.Seq, "ts_ms": e.At.UnixMilli(), "type": e.Type,
+					"payload": e.Payload, "key": e.DedupeKey,
+				})
+			}
+			b, err := json.Marshal(rows)
+			if err != nil {
+				return err
+			}
+			reply.EventsJson = string(b)
+			reply.TaskState, reply.BlockReason = t.State, t.BlockReason
+			return nil
+		})
+	}
 	if err != nil {
 		b, merr := protojson.Marshal(c.wireError(err))
 		if merr != nil {

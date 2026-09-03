@@ -1071,11 +1071,30 @@ Each op is subscribed once as `SubjTaskOp(cell, op, ">")` in the queue group `co
 
 #### A.3.5 Tier 1: the body-vs-subject check
 
-`Coordinator.checkWorker(op, msg, bodyWorker, epoch, taskID)` guards five of the seven ops — `onStart`, `onProgress`, `onComplete`, `onRunAppend`, `onBlock`. It passes only when the subject parses **and** the body's `worker_id` is non-empty **and** the two are equal.
+`Coordinator.checkWorker(op, msg, bodyWorker, epoch, taskID)` guards six of the seven ops — `onStart`, `onProgress`, `onComplete`, `onRunAppend`, `onBlock`, `onRunRead`. It passes only when the subject parses **and** the body's `worker_id` is non-empty **and** the two are equal.
 
 `onRenew` makes the same comparison inline rather than through the helper, because `Renew` carries no task-level epoch of its own — its epochs are per lease — so a denial journals one `UNAUTHORIZED` row per lease the message names, under that lease's task and epoch. `RenewAck` has no error field; a denied renew answers nothing, which the worker's transport-failure branch reads as "nothing was extended", the correct semantics for a statement that must not be honoured.
 
-`onRunRead` checks **nothing** (A.5): any enrolled worker can read any task's journal. Anything else is `UNAUTHORIZED`, logged, and journaled as an `UNAUTHORIZED` `task_events` row via `store.AppendUnauthorized` — §9.4's "a mismatch is either a bug or an intruder and both deserve a journal entry". The denial stands even if the journal write fails; the row is the record of the probe, not the gate on it.
+Anything else is `UNAUTHORIZED`, logged, and journaled as an `UNAUTHORIZED` `task_events` row via `store.AppendUnauthorized` — §9.4's "a mismatch is either a bug or an intruder and both deserve a journal entry". The denial stands even if the journal write fails; the row is the record of the probe, not the gate on it.
+
+#### A.3.6 Tier 2: the lease check, for the op that has no fence
+
+Tier 1 proves a message came from the worker it claims to be. For the six mutating ops that is enough, because the *statement* is fenced: `lease_owner = :worker AND lease_epoch = :epoch` is in the SQL, so a worker that authenticated honestly still cannot move a task it does not hold.
+
+`RunRead` has no statement. It reads, so there is no fenced `UPDATE` to inherit that second guarantee from, and Tier 1 alone would leave every enrolled worker able to ask for every task in the cell over its own perfectly legitimate lane — no forgery required, nothing for the server permission to refuse. A journal is not public within the cell: it holds §14 block reasons, tool arguments, and the run's whole transcript.
+
+So `RunRead` carries the same `{task_id, lease_epoch, worker_id}` triple as every other op (`worker.ReadRunJournal` fills the epoch from the handler's ctx and the id from the worker that owns the attempt, exactly as `JournalRunEvent` does), and `Coordinator.leaseHolder` makes the fence explicit: read the task row, and answer only when its `lease_owner` and `lease_epoch` are this worker's. **A worker reads only a task it currently holds.**
+
+The two failures are told apart, because here they are distinguishable and elsewhere they are not:
+
+| Row says | Meaning | Answer |
+|---|---|---|
+| owner matches, epoch stale | the ordinary lost-lease race — reaped and reassigned while the handler still ran | `LEASE_LOST`, like every other op |
+| owner is someone else | not a race: one worker reaching for another's ledger | `UNAUTHORIZED`, journaled under the task that was reached for |
+
+A denial leaks nothing: `events_json`, `task_state` and `block_reason` all come back empty, since `blocked: reboot prod-db` is itself the sensitive part.
+
+This is why a legitimate reader is always the lease holder: every caller — agentd's `LedgerStore` replay, `workspaceSync`'s manifest read — runs inside the handler, under the attempt's own lease. A read-only observer (a `/runs` server, §21 C5) is a coordinator-side reader of `store.Events`, not a client of this lane.
 
 On an auth-enabled server this check is belt to the server's braces: the publish is refused before the coordinator sees it. It is the *only* gate on `bus/inproc` (no auth by construction) and against a client that reaches the right subject with the wrong body.
 
@@ -1090,7 +1109,6 @@ On an auth-enabled server this check is belt to the server's braces: the publish
 - **`fabricd` never turns it on.** It has `-creds` but no `-auth`, no boot self-mint, and never constructs a `ServerAuth`. Only tests do. So the mechanism is complete and tested end to end while a real `fabricd` deployment still embeds a **no-auth** server — which is why §9.3's `-host` still defaults to `127.0.0.1`.
 - **No `auth.json`.** §9.4 promises one principal table (nkey → worker_id → allowed capabilities). What exists is the authority directory plus one `.creds` per node; the capability half has no representation at all.
 - **No `fabric enroll --rotate`.** Rotation today is deleting a `.creds` and enrolling again, which does not revoke the old user — the old JWT stays valid until the account key changes, and changing it invalidates every worker at once.
-- **`onRunRead` is unauthenticated.** It is the one op with no identity check on either side: the server lets a worker publish on its own `runread` lane, and the handler then serves whatever `task_id` the body names. Every other op's subject/body comparison is missing here, so an enrolled worker can read the full event ledger of any task in the cell. It is a read, so nothing moves — but §14 block reasons, tool arguments and run journals all live in that ledger. The fix is one `checkWorker` call plus a decision about *which* tasks a worker may read, which is why it is a gap and not an oversight to patch blind.
 - **No client principal.** §9.4's "a client may publish `task.submit`" has no subject to grant: §9.2's submit lane still has no subscriber (§21, phase 1). `Submission.SubmitterPrincipal` (§B.3.2) is the field waiting for it.
 
 ### A.6 The gate
@@ -1724,7 +1742,7 @@ attempt). This is what a resume replays over on a later attempt, and what
 
 | § | Was | Now | Why |
 |---|---|---|---|
-| §9.2 subject table | run writes only | plus `…task.runread` | Reads are a coordinator service, not a worker's local file: any node that can reach the coordinator can replay a run's journal. |
+| §9.2 subject table | run writes only | plus `…task.runread` | Reads are a coordinator service, not a worker's local file: a node replays a run's journal by asking the coordinator. **Superseded 2026-09-03 (§A.3.6): "any node that can reach the coordinator" was the hole — a reader must hold the task's lease.** |
 | §10 message list | RunAppend | plus `RunRead`/`RunReadReply` | The reply is a dedicated message (the RenewAck precedent): rows are data, not "it landed", so errors ride inside the reply rather than colliding with the error-bytes convention. |
 | §17 row 5 read path | injected second pool (tests) | the bus lane, bound by default in LedgerStore | The in-process and two-node shapes now share one read path; the pool remains for tests constructed outside an attempt. |
 
@@ -1869,7 +1887,7 @@ the subject had to become the identity.
 | § | Was | Now | Why |
 |---|---|---|---|
 | §9.4 permissions | worker publishes `fabric.<cell>.task.{renew,progress,complete,fail}` — one shared subject per op | per-worker `fabric.<cell>.task.<op>.<worker>` for all seven ops (`bus.SubjTaskOp`), and no `fail` op at all — a failure is a `Complete` carrying an `Error` | Above: a shared subject cannot carry an identity a server can enforce. Recorded as a spec change and not a detail, because the negative control (§A.6.2) shows the fence alone does not stop a forged `Complete` — the per-worker *permission* is what does. |
-| §9.4 identity check | "the coordinator checks the identity claim" | `checkWorker` parses the worker out of the delivery subject (`bus.TaskOpWorker`) and compares it to the body before five of the seven ops, with `onRenew` doing it inline (per-lease epochs, so one row per lease); a mismatch is `UNAUTHORIZED`, logged, and journaled as an `UNAUTHORIZED` `task_events` row. **`onRunRead` is not checked at all (§A.5).** | §9.4 asks for the journal row by name. On an auth-enabled server this is belt to the server's braces; on `bus/inproc` (no auth by construction) it is the only gate. `lease_owner=:worker` is a fence, not an authentication. |
+| §9.4 identity check | "the coordinator checks the identity claim" | `checkWorker` parses the worker out of the delivery subject (`bus.TaskOpWorker`) and compares it to the body before six of the seven ops, with `onRenew` doing it inline (per-lease epochs, so one row per lease); a mismatch is `UNAUTHORIZED`, logged, and journaled as an `UNAUTHORIZED` `task_events` row. | §9.4 asks for the journal row by name. On an auth-enabled server this is belt to the server's braces; on `bus/inproc` (no auth by construction) it is the only gate. `lease_owner=:worker` is a fence, not an authentication. |
 | §9.4 principal table | one file, `fabricd`'s `auth.json` (nkey → worker_id → allowed capabilities) | an authority directory `<db-dir>/auth/` (operator + system + business seeds and JWTs, 0600) plus one `<node>.creds` per node; **the capability half is not represented at all** | Two accounts because `nats-server` refuses JetStream on the operator's system account and refuses an unsigned `$SYS`. The capability half has no consumer yet: nothing reads a per-principal capability list, and a table nothing reads is a file to keep in sync. Named in §A.5 rather than built. |
 | §9.4 rotation | `fabric enroll --rotate <node>` | not built | Re-enrolling mints a new user but revokes nothing: the old JWT stays valid until the account key changes, and changing it invalidates every worker at once. Rotation needs either a revocation list in the resolver or per-worker accounts, and both are a decision this row does not make. §A.5. |
 | §9.4 enablement | — | `natsbus.Config.ServerAuth` (nil = today's no-auth server), set only by tests; **`fabricd` has no flag and no boot self-mint** | The honest disclosure: the mechanism is complete and tested end to end on a live coordinator, and a real `fabricd` deployment still embeds a server with no auth. This is why §9.3's `-host` still defaults to `127.0.0.1`. §A.5. |
@@ -1979,3 +1997,32 @@ Three ways out, in preference order:
 
 Not done here because (1) is a subject-table decision, and this document owns
 the subject table.
+
+### 2026-09-03 — `run.read` gets a fence: a worker reads only the task it holds
+
+The read hole named in §A.5 the day it was written, now closed. `task.proto`
+changed (`RunRead` gained `epoch` and `worker_id`), so `frozen.binpb` and the
+`Assign` fingerprint rotate with it — additive, `buf breaking` clean.
+
+`run.read` was the one worker→coordinator op with no identity check on either
+side. §9.4's per-worker subject permission cannot see this one: a worker asks
+on **its own** lane, with a body that truthfully names itself, for a task
+belonging to someone else. Nothing is forged, so nothing is refused — and a
+task's ledger holds §14 block reasons, tool arguments, and the run's whole
+transcript.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §17 row 5 `RunRead` | `{task_id, after_seq}` | plus `{epoch, worker_id}` | The same `{task_id, lease_epoch, worker_id}` triple as every other op, filled in `worker.ReadRunJournal` from the handler's ctx and the worker that owns the attempt — never from the caller's argument, exactly as `JournalRunEvent` (§10). |
+| §A.3.5 Tier 1 | five of seven ops through `checkWorker`, `onRunRead` none | six, `onRunRead` included | A body claiming another worker is denied on the read lane as on every write lane. On `bus/inproc` this is the only gate. |
+| §A.3.6 Tier 2 (new) | — | `Coordinator.leaseHolder` | Tier 1 proves *who sent it*; the fenced `UPDATE` proves *they hold it*. A read has no `UPDATE`, so the fence is made explicit. Owner matches with a stale epoch → `LEASE_LOST` (the ordinary reaped-mid-handler race); a different owner → `UNAUTHORIZED`, journaled under the task reached for. |
+| §9.2 subject table note | "any node that can reach the coordinator can replay a run's journal" | superseded: the reader must hold the lease | It read as a design statement and was in fact the hole. Every real caller already conformed — agentd's `LedgerStore` replay and `workspaceSync`'s manifest read both run inside the handler, under the attempt's lease. A read-only observer (`/runs`, C5) reads `store.Events` coordinator-side, not over this lane. |
+| denial reply | n/a | `events_json`, `task_state`, `block_reason` all empty | `blocked: reboot prod-db` is itself the sensitive part; a denial that returned the state would leak most of what the rows were protecting. |
+
+**Pinned by** `sched.TestWorkerCannotReadAnotherWorkersJournal`, on the real
+auth-enabled embedded server, two enrolled workers, one lane each. Two probes:
+B asks honestly as B for A's task, and B asks as A on B's lane. Mutation-verified
+red both ways — replace `leaseHolder` with a plain `st.Get` and the first probe
+returns A's five ledger rows; drop `checkWorker` and the second does. The test
+asserts the server does **not** refuse either publish, which is the point: this
+is the read the permission tier is structurally unable to see.

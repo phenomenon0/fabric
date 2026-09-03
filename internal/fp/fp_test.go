@@ -64,10 +64,10 @@ var frozen = []struct {
 	// Rotated by phase 5 C4 read lane: task.proto gained RunRead/RunReadReply
 	// (the coordinator-side journal read), an additive change whose file bytes
 	// moved again (twice: the reply gained task_state/block_reason).
-	// Rotated by phase 5 C4 approval lane: task.proto gained Block, §14's
-	// fenced handler-level park (the lease holder blocking its own task).
-	// Additive again, and again the file's bytes moved.
-	{&fabricv0.Assign{}, "428a4d1eaf39eb9a24fc215405bae5cd92b54283519d88673096dd8fd5537d7b"},
+	// Rotated 2026-09-03 by RunRead's identity fields (epoch, worker_id):
+	// closing §9.4's read hole, where any enrolled worker could ask for any
+	// task's ledger. Additive, and again the file's bytes moved.
+	{&fabricv0.Assign{}, "ef8c37196a6494213302373404b2b520ed5acafb03b736910b525e87c38d50b9"},
 	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 
