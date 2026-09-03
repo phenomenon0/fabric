@@ -323,7 +323,7 @@ func buildFabricd(t *testing.T, out string) string {
 // file that needs to know the process has exited — the restart step's kill and
 // setupRestart's t.Cleanup — selects on the returned channel instead of
 // calling cmd.Wait() itself.
-func startCoord(t *testing.T, bin, dbPath, logPath, cell string, port int, appendLog bool) (*exec.Cmd, <-chan struct{}) {
+func startCoord(t *testing.T, bin, dbPath, logPath, cell string, port int, appendLog bool, extra ...string) (*exec.Cmd, <-chan struct{}) {
 	t.Helper()
 	flags := os.O_CREATE | os.O_WRONLY
 	if appendLog {
@@ -335,7 +335,9 @@ func startCoord(t *testing.T, bin, dbPath, logPath, cell string, port int, appen
 	if err != nil {
 		t.Fatalf("opening %s: %v", logPath, err)
 	}
-	cmd := exec.Command(bin, "-db", dbPath, "-host", "0.0.0.0", "-port", strconv.Itoa(port), "-cell", cell)
+	cmd := exec.Command(bin, append([]string{
+		"-db", dbPath, "-host", "0.0.0.0", "-port", strconv.Itoa(port), "-cell", cell,
+	}, extra...)...)
 	cmd.Stdout, cmd.Stderr = lf, lf
 	if err := cmd.Start(); err != nil {
 		lf.Close()

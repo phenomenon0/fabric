@@ -57,9 +57,16 @@ func run() error {
 		// host. Empty keeps the default: embed a server on -host/-port, which is
 		// the single-coordinator deployment every phase before 8 runs.
 		natsURL = flag.String("nats", "", "join an existing NATS server at this URL instead of embedding one (§13.1 standby)")
+		// Exposed because a leader that renews rarely is the only shape of
+		// partitioned leader a test can actually build: SIGSTOP cuts a
+		// coordinator off from the KV and its workers alike, so the interval
+		// is what decides how long it goes on believing it still leads after
+		// the standby has taken over. 0 keeps cell.RenewEvery, which is what
+		// every deployment wants.
+		renew = flag.Duration("renew", 0, "how often to renew leadership; 0 means the §16 default")
 	)
 	flag.Parse()
-	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, natsURL: *natsURL}
+	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, natsURL: *natsURL, renew: *renew}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
