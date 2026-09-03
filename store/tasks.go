@@ -728,6 +728,27 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 	return nil
 }
 
+// AppendRunEvent is §17 row 5's journal seam (NORTHSTAR.md, single truth):
+// the fenced append an agent runtime (agentd on fabric) uses to write a run's
+// semantic events into its task's ledger. It is the same one-tx discipline as
+// every other statement — the row is touched only by the lease holder at its
+// current epoch, then the event lands with gapless SQL-assigned seq and an
+// idempotent dedupe key — so agentd's vocabulary (RUN_STARTED,
+// LLM_CALL_COMPLETED, TOOL_CALL_*, CONFIRMATION_*) and per-run keys
+// (llm:<step>, tool:<step>:<id>, approval:<requestID>) ride task_events
+// unmodified. The per-run key scoping is the point: a resume after a node
+// change is a new attempt at a new epoch, and the successor must replay (and
+// dedupe against) the rows the predecessor wrote — an approval decision keyed
+// by the agentd requestID survives the epoch change, where fabric's own
+// per-attempt keys would not.
+func (s *Store) AppendRunEvent(now time.Time, id string, epoch uint64, worker, typ, payload, dedupeKey string) error {
+	return s.fenced(now, id, epoch, typ, payload, dedupeKey, func(tx *sql.Tx) (sql.Result, error) {
+		return tx.Exec(`UPDATE tasks SET updated_at=?
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
+			ms(now), id, epoch, worker)
+	})
+}
+
 // Resume is §5.1's blocked --approve/resume--> eligible edge, and §14's
 // approval answer. Without it `blocked` is a hole in the state machine: the
 // reaper parks every interrupted non-idempotent task there and nothing in the

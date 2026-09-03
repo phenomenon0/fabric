@@ -1419,3 +1419,28 @@ The R2 measured paragraph above describes the code at `b5a2a95` (stage R2), not 
 | `proto/fabric/v0/task.proto` | `lease_until` carried no comment while `lease_ms`'s explained it | `lease_until` says it is the coordinator's own clock, for the reaper's column and for operators, and that the worker's deadline is `lease_ms` measured locally | A field a reader takes for the deadline and that no production code reads is the next reader's wrong assumption. Comment only: `make proto` regenerated the descriptor, and `buf breaking` does not compare comments, so `frozen.binpb` was **not** re-frozen and the drift test is green against it. |
 
 Measured on this commit, `go test -race -tags live -count=1 -timeout 25m ./live/...` — green, 454.1 s. 200 `probe.echo` at `sleep_ms 200` drained in **31.3 s**, split depths-mac 58 / fedora-1 56 / omen 51 / **pi 35**, peak concurrent 7 / 7 / 6 / **4** against advertised ceilings 28 / 8 / 16 / **4**, and every node's advertised `cpu_milli` now checked against its machine's core count (16000/28000/8000/4000). 20 unconstrained `llm.generate` split omen 11 / depths-mac 9, with neither CPU node offered one in the coordinator's own log; 8 probes pinned with `Attr("node","pi")` all landed there. `kill -9` on the Pi holding 4 probes: first lease reaped **31.6 s** later, all four completed elsewhere, one attempt each beyond the one they lost. Pinned `Do[probe.echo]`, 50 calls: **pi p50 0.3 ms / p95 2.0 ms** over the USB link, **fedora-1 p50 3.0 ms / p95 12.6 ms** over Tailscale. `SIGSTOP` on the Pi (measured skew **−111 h 28 m 34 s**) held 40 s past a 30 s lease: both frozen attempts were expired by the worker itself and re-committed at a later epoch. Two-node: 110 tasks in 74.4 s, depths-mac 56.4 tok/s node-side against omen 27.1; crash reap 33.6 s, advert aged out 14.3 s after the kill; stall lost 4 of 5 attempts to the freeze, each re-committed once.
+
+### 2026-09-02 — phase 5 commit 1 (`C1`: the single-truth decision, in code)
+
+§17 row 5's first commit (NORTHSTAR.md). The decision it pins: **an agentd
+run's journal is its task's `task_events` ledger** — agentd's semantic events
+(RUN_STARTED, LLM_CALL_COMPLETED, TOOL_CALL_*, CONFIRMATION_*) are rows in the
+run task's journal, written by the lease holder through one fenced statement,
+with agentd's **per-run** dedupe keys. No `.proto` in an existing file's
+closure changed, so the three fingerprints in `internal/fp/fp_test.go` stand;
+`agent.proto` is new and `frozen.binpb` was re-recorded through the Makefile in
+the same commit (additive — `buf breaking` passes against the old baseline,
+the probe.proto precedent).
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §10 message list | `envelope worker task llm probe` | plus `agent.proto` (`RunRequest`/`RunReply`, the `agent.run` capability's wire) | `tasks.request_fp` is NOT NULL (schema.sql:34) and placement filters on it, so a task cannot exist without a fingerprinted request descriptor; the capability is one contract and a caller must not import an adapter package to speak to it (Invariant VI). Field set is v0-minimal; additive evolution is non-breaking. |
+| §17 row 5 journal seam | agentd's own store writes `run_events` | `store.AppendRunEvent` — one fenced statement: touch the task row only as its lease holder at its current epoch, then append the event with gapless SQL-assigned seq and an idempotent dedupe key | The single-truth decision. agentd's vocabulary and per-run keys (`llm:<step>`, `tool:<step>:<id>`, `approval:<requestID>`) ride the existing `task_events` shape (open `type`, opaque `payload_json`) — no schema change — and the decision is pinned by `TestAnAgentRunsJournalIsItsTasksEventLedger`, which would fail if seq-in-SQL, the dedupe index, or the fence were deleted. |
+| §14 approval keying | fabric's own decision rows are `approval:<id>:<attempt>` | agentd-run decisions are keyed by the agentd `requestID` (`approval:<requestID>`) across attempts | The human approves once under attempt N; the resume that consumes the decision runs under N+1. Scoping the key to the attempt would make the second epoch's re-delivery a second row and the run would ask the human again. Pinned in C1's test (decision re-delivered at epoch 2 dedupes to one row). |
+| §17 row 5 run semantics | (not yet written) | `agent.run` is declared idempotent so REAP re-places and resumes; a *specific* interrupted non-idempotent tool parks the run in blocked as agentd's own decision, not fabric's task-level auto-block | Run-level resume is safe by journal dedupe (step-level exactly-once); fabric's `INTERRUPTED_NON_IDEMPOTENT` auto-block stays for other capabilities. (Recorded at C1; enforced from C4.) |
+| §17 row 5 environment fact | (not yet written) | a run resumed on node B runs against B's `WorkspaceRoot` (journaled at RUN_STARTED, immutable) | Multi-node agentd presumes the workspace is shared/replicated (or tools tolerate absence); flagged here so it is a decision, not a discovery. |
+
+Keyed by the dossier `.phase5-recon/03-gate-and-single-truth.md`; commits C2-C7
+(agentd importable + store interface, ledger-backed adapter with agentd's four
+resume/approval tests unchanged, fence/reap/approval semantics, `/runs` on the
+ledger, the two-node live gate, snapshot fast path) follow from here.
