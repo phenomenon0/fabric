@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
@@ -638,6 +639,43 @@ func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) 
 		TaskId: id, Epoch: CallEpoch(ctx), WorkerId: w.ID(),
 		Type: eventType, Payload: payload, DedupeKey: dedupeKey,
 	})
+}
+
+// ReadRunJournal fetches a task's journal rows after a seq from the
+// coordinator (BLUEPRINT §17 row 5): the read half of the run's ledger, used
+// by a resume to replay what the previous attempt wrote. Unlike JournalRunEvent
+// it needs no fence — reading is not mutating — but it does need the worker
+// that ctx belongs to, so it is only available inside a running attempt.
+//
+// eventsJSON is the coordinator's JSON array of {seq, ts_ms, type, payload}
+// rows; taskState and blockReason are the task row's coordination state, for
+// the run projection the caller derives.
+func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (eventsJSON, taskState, blockReason string, err error) {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	if w == nil {
+		return "", "", "", &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "worker.ReadRunJournal: ctx has no worker (not a task attempt?)"}}
+	}
+	b, merr := proto.Marshal(&fabricv0.RunRead{TaskId: taskID, AfterSeq: afterSeq})
+	if merr != nil {
+		return "", "", "", merr
+	}
+	rb, rerr := w.cfg.Bus.Request(ctx, bus.SubjRunRead(w.cfg.Cell), b, CallTimeout)
+	if rerr != nil {
+		return "", "", "", rerr
+	}
+	var reply fabricv0.RunReadReply
+	if err := proto.Unmarshal(rb, &reply); err != nil {
+		return "", "", "", err
+	}
+	if reply.Error != "" {
+		var we fabricv0.Error
+		if err := protojson.Unmarshal([]byte(reply.Error), &we); err != nil {
+			return "", "", "", fmt.Errorf("decode read error: %w", err)
+		}
+		return "", "", "", &RemoteError{E: &we}
+	}
+	return reply.EventsJson, reply.TaskState, reply.BlockReason, nil
 }
 
 // Serve subscribes and heartbeats once, then returns; it does not block. The

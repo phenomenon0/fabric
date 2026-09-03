@@ -834,6 +834,131 @@ func (x *RunAppend) GetDedupeKey() string {
 	return ""
 }
 
+// RunRead is §17 row 5's journal read: anyone who can reach the coordinator —
+// a worker resuming a run, a /runs server — asks for a task's journal rows
+// after a seq. The reply is a dedicated message (like RenewAck), because the
+// rows are data, not "it landed": the coordinator always answers RunReadReply,
+// with the error inside when the read failed.
+type RunRead struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	AfterSeq      uint64                 `protobuf:"varint,2,opt,name=after_seq,json=afterSeq" json:"after_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunRead) Reset() {
+	*x = RunRead{}
+	mi := &file_fabric_v0_task_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunRead) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunRead) ProtoMessage() {}
+
+func (x *RunRead) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunRead.ProtoReflect.Descriptor instead.
+func (*RunRead) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *RunRead) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *RunRead) GetAfterSeq() uint64 {
+	if x != nil {
+		return x.AfterSeq
+	}
+	return 0
+}
+
+type RunReadReply struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	EventsJson    string                 `protobuf:"bytes,1,opt,name=events_json,json=eventsJson" json:"events_json,omitempty"` // JSON array of {seq, ts_ms, type, payload} rows
+	Error         string                 `protobuf:"bytes,2,opt,name=error" json:"error,omitempty"`                             // protojson of fabricv0.Error; empty = ok
+	TaskState     string                 `protobuf:"bytes,3,opt,name=task_state,json=taskState" json:"task_state,omitempty"`    // the task row's coordination state, for the run projection
+	BlockReason   string                 `protobuf:"bytes,4,opt,name=block_reason,json=blockReason" json:"block_reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunReadReply) Reset() {
+	*x = RunReadReply{}
+	mi := &file_fabric_v0_task_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunReadReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunReadReply) ProtoMessage() {}
+
+func (x *RunReadReply) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunReadReply.ProtoReflect.Descriptor instead.
+func (*RunReadReply) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *RunReadReply) GetEventsJson() string {
+	if x != nil {
+		return x.EventsJson
+	}
+	return ""
+}
+
+func (x *RunReadReply) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *RunReadReply) GetTaskState() string {
+	if x != nil {
+		return x.TaskState
+	}
+	return ""
+}
+
+func (x *RunReadReply) GetBlockReason() string {
+	if x != nil {
+		return x.BlockReason
+	}
+	return ""
+}
+
 var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
@@ -902,7 +1027,17 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x04type\x18\x04 \x01(\tR\x04type\x12\x18\n" +
 	"\apayload\x18\x05 \x01(\tR\apayload\x12\x1d\n" +
 	"\n" +
-	"dedupe_key\x18\x06 \x01(\tR\tdedupeKeyBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+	"dedupe_key\x18\x06 \x01(\tR\tdedupeKey\"?\n" +
+	"\aRunRead\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1b\n" +
+	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\"\x87\x01\n" +
+	"\fRunReadReply\x12\x1f\n" +
+	"\vevents_json\x18\x01 \x01(\tR\n" +
+	"eventsJson\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1d\n" +
+	"\n" +
+	"task_state\x18\x03 \x01(\tR\ttaskState\x12!\n" +
+	"\fblock_reason\x18\x04 \x01(\tR\vblockReasonBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
 var (
 	file_fabric_v0_task_proto_rawDescOnce sync.Once
@@ -916,7 +1051,7 @@ func file_fabric_v0_task_proto_rawDescGZIP() []byte {
 	return file_fabric_v0_task_proto_rawDescData
 }
 
-var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_fabric_v0_task_proto_goTypes = []any{
 	(*Assign)(nil),                // 0: fabric.v0.Assign
 	(*AssignAck)(nil),             // 1: fabric.v0.AssignAck
@@ -928,21 +1063,23 @@ var file_fabric_v0_task_proto_goTypes = []any{
 	(*Complete)(nil),              // 7: fabric.v0.Complete
 	(*Progress)(nil),              // 8: fabric.v0.Progress
 	(*RunAppend)(nil),             // 9: fabric.v0.RunAppend
-	nil,                           // 10: fabric.v0.Assign.CapAttrsEntry
-	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
-	(*Envelope)(nil),              // 12: fabric.v0.Envelope
-	(*Resources)(nil),             // 13: fabric.v0.Resources
-	(*Error)(nil),                 // 14: fabric.v0.Error
+	(*RunRead)(nil),               // 10: fabric.v0.RunRead
+	(*RunReadReply)(nil),          // 11: fabric.v0.RunReadReply
+	nil,                           // 12: fabric.v0.Assign.CapAttrsEntry
+	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
+	(*Envelope)(nil),              // 14: fabric.v0.Envelope
+	(*Resources)(nil),             // 15: fabric.v0.Resources
+	(*Error)(nil),                 // 16: fabric.v0.Error
 }
 var file_fabric_v0_task_proto_depIdxs = []int32{
-	11, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
-	12, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
-	13, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
-	10, // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
-	13, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
-	14, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
+	13, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
+	14, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
+	15, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
+	12, // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
+	15, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
+	16, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
 	4,  // 6: fabric.v0.Renew.leases:type_name -> fabric.v0.LeaseRef
-	14, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
+	16, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
 	8,  // [8:8] is the sub-list for method output_type
 	8,  // [8:8] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
@@ -968,7 +1105,7 @@ func file_fabric_v0_task_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_v0_task_proto_rawDesc), len(file_fabric_v0_task_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

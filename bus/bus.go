@@ -147,6 +147,7 @@ func SubjRenew(cell string) string          { return "fabric." + cell + ".task.r
 func SubjComplete(cell string) string       { return "fabric." + cell + ".task.complete" }
 func SubjProgress(cell string) string       { return "fabric." + cell + ".task.progress" }
 func SubjRunAppend(cell string) string      { return "fabric." + cell + ".task.runappend" }
+func SubjRunRead(cell string) string        { return "fabric." + cell + ".task.runread" }
 
 // SubjStream is §9.2's stream lane: one subject per named flow. A stream is
 // not per worker id — a Broadcast has one publisher and any number of

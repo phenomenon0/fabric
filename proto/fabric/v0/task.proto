@@ -147,3 +147,20 @@ message RunAppend {
   string payload = 5;    // JSON, as agentd journals it; opaque to the ledger
   string dedupe_key = 6; // "" = no dedupe; otherwise one row per (task, key)
 }
+
+// RunRead is §17 row 5's journal read: anyone who can reach the coordinator —
+// a worker resuming a run, a /runs server — asks for a task's journal rows
+// after a seq. The reply is a dedicated message (like RenewAck), because the
+// rows are data, not "it landed": the coordinator always answers RunReadReply,
+// with the error inside when the read failed.
+message RunRead {
+  string task_id = 1;
+  uint64 after_seq = 2;
+}
+
+message RunReadReply {
+  string events_json = 1; // JSON array of {seq, ts_ms, type, payload} rows
+  string error = 2;       // protojson of fabricv0.Error; empty = ok
+  string task_state = 3;  // the task row's coordination state, for the run projection
+  string block_reason = 4;
+}

@@ -9,6 +9,7 @@ package sched
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -326,6 +327,14 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 		return err
 	}
 	c.subs = append(c.subs, s0)
+	s0b, err := c.bus.Subscribe(bus.SubjRunRead(c.cell), "coordinator", func(m bus.Msg) {
+		c.Ingest(len(m.Data))
+		c.onRunRead(m)
+	})
+	if err != nil {
+		return err
+	}
+	c.subs = append(c.subs, s0b)
 	// Adverts are durability class C — rebuilt from heartbeats — so this write
 	// does not go through the cycle goroutine. Making the heartbeat wait for a
 	// running cycle would stall a worker for the length of a placement round
@@ -466,6 +475,64 @@ func (c *Coordinator) onStart(data []byte) error {
 // worker's transport-failure branch instead, which is the semantics it already
 // documents: nothing is aborted and nothing is extended, so the granted
 // lease_until still expires on schedule. The reaper is the backstop either way.
+// onRunRead answers §17 row 5's journal read: a task's task_events rows after
+// a seq, as JSON, with the task's coordination state alongside. Reads are
+// unfenced (anyone may read a journal) but serialized like every store op;
+// the reply is a dedicated message because rows are data, not "it landed"
+// (the RenewAck precedent).
+func (c *Coordinator) onRunRead(m bus.Msg) {
+	var msg fabricv0.RunRead
+	if err := proto.Unmarshal(m.Data, &msg); err != nil {
+		c.log.Error("fabric/sched: runread decode", "err", err)
+		return
+	}
+	var reply fabricv0.RunReadReply
+	err := c.serial(func() error {
+		evs, err := c.st.Events(msg.GetTaskId(), msg.GetAfterSeq())
+		if err != nil {
+			return err
+		}
+		rows := make([]map[string]any, 0, len(evs))
+		for _, e := range evs {
+			rows = append(rows, map[string]any{
+				"seq": e.Seq, "ts_ms": e.At.UnixMilli(), "type": e.Type, "payload": e.Payload,
+			})
+		}
+		b, err := json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+		reply.EventsJson = string(b)
+		if t, err := c.st.Get(msg.GetTaskId()); err == nil {
+			reply.TaskState = t.State
+			reply.BlockReason = t.BlockReason
+		}
+		return nil
+	})
+	if err != nil {
+		b, merr := protojson.Marshal(c.wireError(err))
+		if merr != nil {
+			c.log.Error("fabric/sched: runread marshal error", "err", merr)
+			return
+		}
+		reply.Error = string(b)
+	}
+	c.replyRunRead(m, &reply)
+}
+
+// replyRunRead is replyAck's twin for RunReadReply: the answer is data.
+func (c *Coordinator) replyRunRead(m bus.Msg, reply *fabricv0.RunReadReply) {
+	if m.Reply == nil {
+		return
+	}
+	b, err := proto.Marshal(reply)
+	if err != nil {
+		c.log.Error("fabric/sched: marshal runread reply", "err", err)
+		return
+	}
+	m.Reply(b)
+}
+
 func (c *Coordinator) onRenew(m bus.Msg) {
 	var msg fabricv0.Renew
 	if err := proto.Unmarshal(m.Data, &msg); err != nil {

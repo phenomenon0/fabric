@@ -2,6 +2,7 @@ package fabric_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -124,5 +125,71 @@ func TestARunJournalsThroughTheFenceToItsTasksLedger(t *testing.T) {
 		t.Error("JournalRunEvent outside an attempt = nil, want an error")
 	} else if !strings.Contains(err.Error(), "no worker") && !strings.Contains(err.Error(), "no task") {
 		t.Errorf("outside-attempt error = %v, want it to name the missing attempt", err)
+	}
+}
+
+// The read half of the lane, over the real path: inside one task attempt, a
+// handler journals events through the fence and then reads its own journal
+// back from the coordinator over the bus. This is the replay path a resume
+// uses on a later attempt — same wire, later epoch.
+func TestAHandlerReadsItsRunJournalBackOverTheBus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db := filepath.Join(t.TempDir(), "fabric.db")
+	f, err := fabric.Open(ctx, fabric.Config{
+		Node: "omen", Store: db, Resources: fabric.Resources{"cpu_milli": 4000},
+		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { f.Close() })
+
+	err = fabric.Provide[*fabricv0.RunRequest, *fabricv0.RunReply](f, fabric.Capability{
+		Name: "journal.roundtrip", Idempotent: true,
+	}, func(ctx context.Context, in *fabricv0.RunRequest) (*fabricv0.RunReply, error) {
+		taskID := fabric.CallID(ctx)
+		if taskID == "" {
+			t.Fatal("no task id in handler ctx")
+		}
+		for _, e := range []struct {
+			typ, payload, key string
+		}{
+			{"RUN_STARTED", `{"config":{"max_steps":1}}`, ""},
+			{"LLM_CALL_COMPLETED", `{"message":"turn 1"}`, "llm:1"},
+			{"LLM_CALL_COMPLETED", `{"message":"turn 1"}`, "llm:1"}, // dedupes
+			{"RUN_COMPLETED", `{}`, ""},
+		} {
+			if err := fabric.JournalRunEvent(ctx, e.typ, e.payload, e.key); err != nil {
+				return nil, err
+			}
+		}
+		js, state, _, err := fabric.ReadRunJournal(ctx, taskID, 0)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.Contains(js, "LLM_CALL_COMPLETED") || !strings.Contains(js, "RUN_STARTED") {
+			return nil, fmt.Errorf("journal read back %q, want the run's events", js)
+		}
+		if state == "" {
+			return nil, fmt.Errorf("task state not returned by the read")
+		}
+		// The dedupe held: exactly one llm:1 row on the wire.
+		if n := strings.Count(js, "LLM_CALL_COMPLETED"); n != 1 {
+			return nil, fmt.Errorf("LLM_CALL_COMPLETED rows = %d on the wire, want 1 (dedupe held)", n)
+		}
+		return &fabricv0.RunReply{Summary: "ok", Status: "completed"}, nil
+	})
+	if err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+	id, err := fabric.Submit(ctx, f, "journal.roundtrip", &fabricv0.RunRequest{Prompt: "go"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if out, err := fabric.Await[*fabricv0.RunReply](ctx, f, id); err != nil {
+		t.Fatalf("await: %v", err)
+	} else if out.GetStatus() != "completed" {
+		t.Fatalf("status = %q, want completed", out.GetStatus())
 	}
 }

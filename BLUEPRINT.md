@@ -1530,3 +1530,25 @@ Pinned by `adapters/agentd/read_test.go`: a run journals through the fence,
 and a fresh ledger-backed store with a reader decodes RUN_STARTED /
 LLM_CALL_COMPLETED / RUN_COMPLETED back with seqs intact, no fabric lifecycle
 rows leaking, and status derived as completed.
+
+### 2026-09-02 — phase 5 commit 5 (`C4`/`C5` read lane: the journal reads over the bus)
+
+The run's journal now reads back over the bus: `RunRead`/`RunReadReply` on the
+wire (task.proto; frozen + closure fingerprint re-recorded, Invariant IX), a
+dedicated coordinator binding that answers a task's task_events rows after a
+seq with the task's coordination state, `worker.ReadRunJournal` +
+`fabric.ReadRunJournal` for handlers, and LedgerStore's reads go over that
+lane by default (the second-pool reader remains for tests outside an
+attempt). This is what a resume replays over on a later attempt, and what
+"any node answers any run" (C5's /runs) will read through.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §9.2 subject table | run writes only | plus `…task.runread` | Reads are a coordinator service, not a worker's local file: any node that can reach the coordinator can replay a run's journal. |
+| §10 message list | RunAppend | plus `RunRead`/`RunReadReply` | The reply is a dedicated message (the RenewAck precedent): rows are data, not "it landed", so errors ride inside the reply rather than colliding with the error-bytes convention. |
+| §17 row 5 read path | injected second pool (tests) | the bus lane, bound by default in LedgerStore | The in-process and two-node shapes now share one read path; the pool remains for tests constructed outside an attempt. |
+
+Pinned by `TestAHandlerReadsItsRunJournalBackOverTheBus`: inside one attempt,
+a handler journals four events (one deduped) and reads its own journal back
+over the bus — the rows are there, the dedupe held (one LLM_CALL_COMPLETED on
+the wire), and the task's coordination state comes back with them.

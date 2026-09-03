@@ -59,12 +59,38 @@ type LedgerStore struct {
 // ever journal to its own task under its own lease. Reads are not available
 // until a reader is injected (NewLedgerStoreWithReader).
 func NewLedgerStore(ctx context.Context, taskID string) *LedgerStore {
-	return &LedgerStore{
+	ls := &LedgerStore{
 		taskID: taskID,
 		append: func(typ, payload, key string) error {
 			return fabric.JournalRunEvent(ctx, typ, payload, key)
 		},
 	}
+	// Reads go over the bus to the coordinator (the read lane, live now): a
+	// resume on any node replays what the previous attempt wrote. One round
+	// trip fetches the events and the task row's coordination state together.
+	readAll := func(afterSeq uint64) ([]*facade.RunEvent, string, string, error) {
+		eventsJSON, taskState, blockReason, err := fabric.ReadRunJournal(ctx, taskID, afterSeq)
+		if err != nil {
+			return nil, "", "", err
+		}
+		evs, err := decodeRunEventRows(eventsJSON)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return evs, taskState, blockReason, nil
+	}
+	ls.read = func(afterSeq uint64) ([]*facade.RunEvent, error) {
+		evs, _, _, err := readAll(afterSeq)
+		return evs, err
+	}
+	ls.readInfo = func() (*facade.RunInfo, error) {
+		evs, taskState, blockReason, err := readAll(0)
+		if err != nil {
+			return nil, err
+		}
+		return deriveRunInfo(evs, taskState, blockReason), nil
+	}
+	return ls
 }
 
 // Append journals one run event. The event's correlation/conversation/agent

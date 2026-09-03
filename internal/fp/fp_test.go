@@ -61,7 +61,10 @@ var frozen = []struct {
 	// Additive — buf breaking passes against the old image — but the file's
 	// bytes moved, so every message whose closure contains task.proto moves
 	// with it.
-	{&fabricv0.Assign{}, "9b1aa45ae8292696ddcef58927588d17156d1e7afdd9bc9a7155649625c4017f"},
+	// Rotated by phase 5 C4 read lane: task.proto gained RunRead/RunReadReply
+	// (the coordinator-side journal read), an additive change whose file bytes
+	// moved again (twice: the reply gained task_state/block_reason).
+	{&fabricv0.Assign{}, "17d88d48c3c2d1c2369677ff1ae64ab31fdafa4873a8c87d6d596bcb95c30d50"},
 	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 

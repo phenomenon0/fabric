@@ -963,6 +963,13 @@ func CallID(ctx context.Context) string { return worker.CallID(ctx) }
 // belongs to, or 0 on a lane with no lease.
 func CallEpoch(ctx context.Context) uint64 { return worker.CallEpoch(ctx) }
 
+// ReadRunJournal re-exports worker.ReadRunJournal: fetch a task's journal
+// rows after a seq from the coordinator (BLUEPRINT §17 row 5, the read half
+// of a run's ledger). Available inside a task attempt.
+func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (eventsJSON, taskState, blockReason string, err error) {
+	return worker.ReadRunJournal(ctx, taskID, afterSeq)
+}
+
 // ---- do ------------------------------------------------------------------
 
 // Do is a Command: §4's "synchronous, at-most-once, no queue, no lease". It is
