@@ -21,6 +21,9 @@ type Event struct {
 	Epoch   uint64
 	Type    string
 	Payload string
+	// DedupeKey is the row's idempotency key (agentd's per-run keys ride it);
+	// "" when the row was written without one.
+	DedupeKey string
 }
 
 // appendEvent writes the next journal row for a task. seq is assigned in SQL
@@ -44,7 +47,7 @@ func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payloa
 
 // Events returns a task's journal rows after seq.
 func (s *Store) Events(id string, afterSeq uint64) ([]Event, error) {
-	rows, err := s.r.Query(`SELECT task_id, seq, ts, epoch, type, COALESCE(payload_json,'')
+	rows, err := s.r.Query(`SELECT task_id, seq, ts, epoch, type, COALESCE(payload_json,''), COALESCE(dedupe_key,'')
 		FROM task_events WHERE task_id=? AND seq>? ORDER BY seq`, id, afterSeq)
 	if err != nil {
 		return nil, err
@@ -54,7 +57,7 @@ func (s *Store) Events(id string, afterSeq uint64) ([]Event, error) {
 	for rows.Next() {
 		var e Event
 		var ts int64
-		if err := rows.Scan(&e.TaskID, &e.Seq, &ts, &e.Epoch, &e.Type, &e.Payload); err != nil {
+		if err := rows.Scan(&e.TaskID, &e.Seq, &ts, &e.Epoch, &e.Type, &e.Payload, &e.DedupeKey); err != nil {
 			return nil, err
 		}
 		e.At = time.UnixMilli(ts)

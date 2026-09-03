@@ -1552,3 +1552,26 @@ Pinned by `TestAHandlerReadsItsRunJournalBackOverTheBus`: inside one attempt,
 a handler journals four events (one deduped) and reads its own journal back
 over the bus — the rows are there, the dedupe held (one LLM_CALL_COMPLETED on
 the wire), and the task's coordination state comes back with them.
+
+### 2026-09-02 — phase 5 commit 6 (`C4` resume: an interrupted run resumes from the ledger)
+
+The milestone's core semantic, in-process and over the real path: attempt 1
+starts a run and is interrupted mid-tool (its lease is reaped — what a node
+death does); the task is re-placed; attempt 2's handler reads a journal that
+started but never ended and RESUMES through agentd's RecoveryService over the
+ledger-backed store, instead of starting the run over. Read rows now carry
+their dedupe keys (store.Event gained DedupeKey; the wire and the decode
+follow), which is what makes agentd's no-recall lookup find the journaled LLM
+turn — without it every resume re-asked the model.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §17 row 5 handler | always ran the run fresh | `isResumable` decision + `resumeRun` (RecoveryService over the ledger with the tool registry wired) | A re-placed task whose journal started but never ended must resume, never restart — restarting re-calls the model and re-runs tools. |
+| §17 row 5 interruption | a lost lease returned an ordinary error | `context.Canceled` maps to a retryable WORKER_LOST-style error | An interruption is not a failure: the attempt was re-placed; a FAIL that lands before the re-lease must send the task back through admission, not finalize it. |
+| §10 / store reads | dedupe keys invisible on read | store.Event carries DedupeKey; the RunRead wire and decode thread it through | agentd's no-recall/no-rerun is a dedupe-key lookup (GetEventByDedupeKey); a row whose key never came back reads as "never journaled" and the model is re-called. |
+| §17 row 5 recovery tools | recovery built with an empty registry | `resumeRun` seeds RecoveryConfig.Tools from the adapter's tools | agentd classifies interrupted tools by idempotency from the recovery's own registry; an empty registry reads as "everything non-idempotent" and every interruption parks in needs_review. |
+
+Pinned by `TestAnInterruptedRunResumesFromTheLedgerOnTheNextAttempt`: attempt 1
+is interrupted mid-tool (pool Reap at LeaseTTL), attempt 2 resumes from the
+ledger — LLM calls == 2 (step 1 replayed, never re-called), tool effects == 1
+(the interrupted idempotent tool re-run exactly once), run completes.

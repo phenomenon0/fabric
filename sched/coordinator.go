@@ -495,7 +495,8 @@ func (c *Coordinator) onRunRead(m bus.Msg) {
 		rows := make([]map[string]any, 0, len(evs))
 		for _, e := range evs {
 			rows = append(rows, map[string]any{
-				"seq": e.Seq, "ts_ms": e.At.UnixMilli(), "type": e.Type, "payload": e.Payload,
+				"seq": e.Seq, "ts_ms": e.At.UnixMilli(), "type": e.Type,
+				"payload": e.Payload, "key": e.DedupeKey,
 			})
 		}
 		b, err := json.Marshal(rows)

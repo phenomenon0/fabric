@@ -52,6 +52,7 @@ type journalRow struct {
 	TSMs    int64  `json:"ts_ms"`
 	Type    string `json:"type"`
 	Payload string `json:"payload"`
+	Key     string `json:"key"`
 }
 
 // decodeRunEventRows parses the coordinator's JSON rows and decodes the
@@ -70,7 +71,7 @@ func decodeRunEventRows(eventsJSON string) ([]*facade.RunEvent, error) {
 		if fabricLifecycle[r.Type] {
 			continue
 		}
-		ev, err := decodeRunEvent(r.Type, r.Payload, r.Seq, time.UnixMilli(r.TSMs))
+		ev, err := decodeRunEvent(r.Type, r.Payload, r.Key, r.Seq, time.UnixMilli(r.TSMs))
 		if err != nil {
 			return nil, fmt.Errorf("decode %s at seq %d: %w", r.Type, r.Seq, err)
 		}
@@ -90,7 +91,7 @@ func readRunEventsFromPool(s *store.Store, taskID string, afterSeq uint64) ([]*f
 		if fabricLifecycle[e.Type] {
 			continue
 		}
-		ev, err := decodeRunEvent(e.Type, e.Payload, e.Seq, e.At)
+		ev, err := decodeRunEvent(e.Type, e.Payload, e.DedupeKey, e.Seq, e.At)
 		if err != nil {
 			return nil, fmt.Errorf("decode %s at seq %d: %w", e.Type, e.Seq, err)
 		}
@@ -101,13 +102,14 @@ func readRunEventsFromPool(s *store.Store, taskID string, afterSeq uint64) ([]*f
 
 // decodeRunEvent rebuilds a run event from a ledger row: the envelope carries
 // correlation/conversation/agent/metadata, the payload is agentd's typed JSON.
-func decodeRunEvent(typ, payload string, seq uint64, at time.Time) (*facade.RunEvent, error) {
+func decodeRunEvent(typ, payload, dedupeKey string, seq uint64, at time.Time) (*facade.RunEvent, error) {
 	var env runEventEnvelope
 	if err := json.Unmarshal([]byte(payload), &env); err != nil {
 		return nil, fmt.Errorf("envelope: %w", err)
 	}
 	ev := &facade.RunEvent{
 		SeqNum:       seq,
+		DedupeKey:    dedupeKey,
 		Type:         facade.RunEventType(typ),
 		Timestamp:    at,
 		Correlation:  facade.MsgID(env.Correlation),
