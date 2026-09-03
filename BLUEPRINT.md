@@ -996,6 +996,186 @@ Estimated size: core (fabric, bus/nats, store, sched, worker, object, cell) ≈ 
 
 ---
 
+## A. Bus authentication (§9.4 in detail)
+
+§9.4 states the policy in six sentences. This appendix is the shape the implementation took, written down because `enroll/`, `bus/nats/`, `sched/` and `cmd/fabric` cite it by section and because the implementation **changed §9.4's subject table** — a change that decides whether the whole tier works.
+
+### A.1 The trust anchor
+
+Unchanged from §9.4's own sentence: **whoever can ssh to the coordinator host and read the ledger is the operator.** `fabric enroll` is not a bus operation — it takes no `-url`, joins nothing, and writes files next to the ledger. Everything below is offline: a credential minted a second ago works against a server that has been running for a week, with no reload.
+
+That anchor is the reason there is no bootstrap problem to solve. It is also the reason A.5 exists: it makes rotation and revocation somebody's ssh session rather than a protocol.
+
+### A.2 The mint
+
+#### A.2.1 The authority: one operator, two accounts
+
+An `enroll.Authority` is an operator nkey plus **two** account nkeys, and all three JWTs signed by the operator.
+
+Two accounts, not one, because `nats-server` in trusted-operator mode refuses to run JetStream on the operator's system account and refuses an unsigned internal `$SYS`. So the operator's claims name a dedicated **system account** for the server's own internal subscriptions, and a separate **business account** — the one every user JWT belongs to — carries the JetStream limits the bus's KV, stream and object APIs need. `jwt.NewAccountClaims` starts with JetStream *disabled* (zero limits), which would refuse every one of those APIs; the business account is minted with `MemoryStorage`/`DiskStorage`/`Streams`/`Consumer` all `jwt.NoLimit`, matching the server's own dynamic JetStream config.
+
+State lives in `<db-dir>/auth/`, every file `0600`: `operator.seed`, `system.seed`, `account.seed` and the three matching `.jwt` files. The seeds are what mint future users; the JWTs are what a server trusts and a resolver serves. `SaveState`/`LoadState`/`FromSeeds` are that directory's whole API. A second `fabric enroll` on the same host **reuses** the authority rather than minting a rival one the running server does not trust — that reuse is the only reason enrolling a second node works.
+
+#### A.2.2 Minting a user
+
+`Authority.MintUser(name, Permissions)` creates a user nkey, signs `UserClaims{Subject: userPub, Name: name}` with the **account** key, and attaches the permission allow lists. `Creds.File()` is `jwt.FormatUserConfig` — the canonical fenced-JWT-then-fenced-seed `.creds` bytes NATS clients read.
+
+`fabric enroll <node>` (`enroll.CLI`) is that plus the directory: load or mint the authority, sign a user named `<node>/<boot>` — the same id `cmd/fabric-worker` derives by default, so the minted permissions name the id the worker will actually announce — and write `auth/<node>.creds`. The file is then shipped to the node over ssh/Tailscale and passed as `-creds`.
+
+#### A.2.3 The permission tables
+
+Least privilege is expressed by what the `Allow` lists omit; `Deny` stays empty. **Every string is built from the §9.2 subject helpers, never hand-written** — that is the trap §21's phase-2 row named: permissions written against the subject *table* rather than the *helpers* name keys that do not exist, and every worker silently loses its advert.
+
+`WorkerPermissions(cell, node, worker)` — worker `W` on node `N` of cell `C`:
+
+| | Subjects |
+|---|---|
+| Subscribe | `SubjAssign(C,W)`, `SubjCancel(C,W)`, `SubjTaskOp(C,"*",W)`, `SubjCmd(C,">")`, `SubjCmdAt(C,N,">")`, `_INBOX.>` |
+| Publish | `_INBOX.>`, `$JS.API.>`, `$KV.FABRIC_WORKERS.<KeyWorker(C,W)>`, `$O.FABRIC_OBJECTS.>`, and `SubjTaskOp(C, op, W)` for each of the seven ops |
+
+Both command subjects, explicitly, per §9.4: a worker granted only `SubjCmd` serves `Do` and answers `NO_WORKER` to a `Do` with `Prefer`, which reads as a dead node rather than a missing grant.
+
+`CoordinatorPermissions(cell)` is the coordinator's own user (and any `fabricd -nats` standby): `fabric.<cell>.>` both ways plus `$JS.API.>`, `$KV.>`, `$O.>` and `_INBOX.>`. It is deliberately broad — the coordinator is the process that creates the buckets and streams.
+
+`WorkerPermissionsAnyLane` is the **negative control**, not a deployment option: `WorkerPermissions` with the seven publish lanes widened to `SubjTaskOp(C, op, ">")`. That is the pre-§9.4 shape, and A.6.2 mints one on purpose to prove the gate test goes red without the per-worker permission.
+
+#### A.2.4 Who the CLI is
+
+`fabric approve|reject -db <path>` reads the ledger file directly. By A.1's rule that makes it the operator, so it passes `store.PrincipalCoordinator` as §B.3.3's decision principal. When Tier 1 (A.3.5) gives a caller a real authenticated identity, the constant is replaced by it; the CLI is the one caller for which the constant is not a placeholder but the truth.
+
+#### A.2.5 Offline minting and the resolver
+
+The embedded server starts with `TrustedOperators = [operator claims]` and a `MemAccResolver` seeded with both account JWTs — the in-process pattern `nats-server`'s own tests use. A user JWT minted afterwards is accepted **with no server reload**, because the account that signed it is already in the resolver. The programmatic path does not default `Options.SystemAccount` from the operator claims the way the config-file path does, so `ServerAuth.apply` sets it explicitly; without that, JetStream's internal subscriptions have no signed account to run on and the server refuses to start.
+
+### A.3 Subjects: the change §9.4 did not anticipate
+
+#### A.3.1 Why the shared lane cannot work
+
+§9.4's permission sentence grants a worker publish on `fabric.<cell>.task.{renew,progress,complete,fail}` — one shared subject per op. That cannot carry an identity check, and the reason is structural: **the coordinator is a NATS client.** It never learns the authenticated identity of another client's connection. On a shared subject the only thing a handler can read is the `worker_id` in the message body, which is the very field an intruder controls. `task_id` and `epoch` are both visible on `fabric.<cell>.task.assign.<worker>`, so any principal already on the bus can assemble another worker's `Complete`.
+
+The one thing the *server* can enforce is a publish permission, and the only thing a publish permission can name is a **subject**. So the subject has to be the identity.
+
+#### A.3.2 The seven per-worker task-op lanes
+
+Every worker-originated task op is `fabric.<cell>.task.<op>.<worker>`, built by `bus.SubjTaskOp(cell, op, worker)`. The ops are `start`, `renew`, `progress`, `complete`, `runappend`, `runread`, `block` — one table in `enroll` (`taskOps`) so the permission strings and the coordinator's subscriptions cannot drift.
+
+This supersedes §9.4's list in two ways: the subjects are per-worker, and there is no `fail` op — a failure is a `Complete` carrying an `Error` (§10).
+
+#### A.3.3 What stays shared
+
+`assign` and `cancel` are coordinator-originated and already per-worker for §9.4's original reason (a worker subscribes only to its own assignments). The command lanes, the stream lanes and the KV buckets are unchanged. The per-worker wildcard never covers `assign`/`cancel`, so the coordinator's own `Request`s cannot loop back to it.
+
+#### A.3.4 What the coordinator subscribes
+
+Each op is subscribed once as `SubjTaskOp(cell, op, ">")` in the queue group `coordinator`, and the worker is parsed back out of the **delivery subject** by `bus.TaskOpWorker`. The concatenation is invertible even when a worker id contains dots, because the subject was built by appending the id to a known prefix. A subject that does not match the prefix yields `ok=false`, which the handler treats as an unparseable identity rather than trusting it.
+
+#### A.3.5 Tier 1: the body-vs-subject check
+
+`Coordinator.checkWorker(op, msg, bodyWorker, epoch, taskID)` guards five of the seven ops — `onStart`, `onProgress`, `onComplete`, `onRunAppend`, `onBlock`. It passes only when the subject parses **and** the body's `worker_id` is non-empty **and** the two are equal.
+
+`onRenew` makes the same comparison inline rather than through the helper, because `Renew` carries no task-level epoch of its own — its epochs are per lease — so a denial journals one `UNAUTHORIZED` row per lease the message names, under that lease's task and epoch. `RenewAck` has no error field; a denied renew answers nothing, which the worker's transport-failure branch reads as "nothing was extended", the correct semantics for a statement that must not be honoured.
+
+`onRunRead` checks **nothing** (A.5): any enrolled worker can read any task's journal. Anything else is `UNAUTHORIZED`, logged, and journaled as an `UNAUTHORIZED` `task_events` row via `store.AppendUnauthorized` — §9.4's "a mismatch is either a bug or an intruder and both deserve a journal entry". The denial stands even if the journal write fails; the row is the record of the probe, not the gate on it.
+
+On an auth-enabled server this check is belt to the server's braces: the publish is refused before the coordinator sees it. It is the *only* gate on `bus/inproc` (no auth by construction) and against a client that reaches the right subject with the wrong body.
+
+`lease_owner = :worker` is a **fence, not an authentication** — it proves a statement is in-order, not that it came from who it says.
+
+### A.4 The embedded server
+
+`natsbus.Config.ServerAuth` is nil by default and the server then runs exactly as before, with no auth — every existing test is untouched. Set it, and `embed()` starts operator-trusted. A caller that sets `ServerAuth` must also set `Creds`, or `Open` fails at connect: an auth-enabled server nobody can get into is better reported as an error than as a hang.
+
+### A.5 What is not built
+
+- **`fabricd` never turns it on.** It has `-creds` but no `-auth`, no boot self-mint, and never constructs a `ServerAuth`. Only tests do. So the mechanism is complete and tested end to end while a real `fabricd` deployment still embeds a **no-auth** server — which is why §9.3's `-host` still defaults to `127.0.0.1`.
+- **No `auth.json`.** §9.4 promises one principal table (nkey → worker_id → allowed capabilities). What exists is the authority directory plus one `.creds` per node; the capability half has no representation at all.
+- **No `fabric enroll --rotate`.** Rotation today is deleting a `.creds` and enrolling again, which does not revoke the old user — the old JWT stays valid until the account key changes, and changing it invalidates every worker at once.
+- **`onRunRead` is unauthenticated.** It is the one op with no identity check on either side: the server lets a worker publish on its own `runread` lane, and the handler then serves whatever `task_id` the body names. Every other op's subject/body comparison is missing here, so an enrolled worker can read the full event ledger of any task in the cell. It is a read, so nothing moves — but §14 block reasons, tool arguments and run journals all live in that ledger. The fix is one `checkWorker` call plus a decision about *which* tasks a worker may read, which is why it is a gap and not an oversight to patch blind.
+- **No client principal.** §9.4's "a client may publish `task.submit`" has no subject to grant: §9.2's submit lane still has no subscriber (§21, phase 1). `Submission.SubmitterPrincipal` (§B.3.2) is the field waiting for it.
+
+### A.6 The gate
+
+Three things must be true, and each has a test that goes red when the corresponding piece is removed.
+
+#### A.6.1 The server refuses anonymous and enforces the lanes
+
+An auth-enabled embedded server refuses an anonymous connection and accepts a minted credential (`TestEmbedAuthRefusesAnonymousAndServesCreds`), and enforces the per-worker lanes at the server (`TestEmbedAuthEnforcesPerWorkerLanes`).
+
+#### A.6.2 A foreign enrolled worker cannot forge a Complete
+
+On a live coordinator, worker `B` holding `B`'s own credential **cannot** forge `A`'s `Complete` — `A`'s task at `A`'s real epoch, body claiming `A`. The server refuses the publish on `A`'s lane, the store never moves, and `A`'s own completion is the only `COMPLETED`. The negative control mints `B` with `WorkerPermissionsAnyLane` and sends the *same* forged message: it lands and commits. The fence alone does not stop it — the body says `A` — which is the proof that the per-worker permission, not the fence, is what closes this.
+
+#### A.6.3 The mismatch is journaled
+
+The coordinator's own check, reachable in `bus/inproc`'s no-auth theatre or from a buggy client, denies the statement and leaves an `UNAUTHORIZED` row in the task's journal.
+
+### A.7 Unit-level checks
+
+`TestMintWorkerClaimsDeterministic` asserts the minted claims' allow lists equal the helper-derived lists element for element — a hand-written subject in `enroll` fails here rather than in production. `TestCredsFileRoundTrips` asserts `FormatUserConfig`'s output parses back to the same JWT and seed.
+
+---
+
+## B. Run workload identity
+
+Appendix A is about *connections* — who is speaking on the bus. This appendix is about *runs* — what a unit of work is, who asked for it, and who may decide about it. The two are independent: a run has an identity even on `bus/inproc`, where there are no credentials at all.
+
+### B.1 Not a JWT
+
+A run token here is an **audit and authorization label, not a bearer credential.** There is no signature, no expiry, no key. Its integrity comes from the ledger row it lives in (B.3.4): a token is trustworthy exactly insofar as the SQLite file is, and by A.1's trust rule anyone who can rewrite that file is the operator anyway. Adding crypto would buy nothing and would put key management on the critical path of `Submit`.
+
+### B.2 Two tiers
+
+- **Tier 1** is Appendix A: the authenticated identity of a connection. Where it exists it is the ground truth every principal field below should be filled from.
+- **Tier 2** is this appendix: identity derived from the ledger. It exists today and works without Tier 1, with `store.PrincipalCoordinator` (`"coordinator"`) standing in wherever Tier 1 would supply a real name.
+
+`PrincipalCoordinator` is a **v0 default that configuration replaces**, not a code constant to hard-code against. The operator set is configuration.
+
+### B.3 The claim
+
+#### B.3.1 `RunClaim` and the run token
+
+`store.RunClaim` is the canonical JSON object
+
+```json
+{"run_id", "capability", "scope", "queue", "submitter_principal", "idempotent", "minted_by", "minted_at_ms"}
+```
+
+and `RunClaim.RunToken()` is `identity.ValueHash` over its canonical bytes — the Appendix-A-independent, glyph-canon digest of §18's `internal/identity`. Canonical JSON is the point: two marshallings of the same logical claim, differing in key order, whitespace or number spelling, hash identically, so **the same value yields the same token across nodes and binaries**.
+
+`minted_by` is §13.1's `coord_epoch` — the coordinator epoch the run was minted under. A standby that takes over mints new runs under a higher epoch, so a token records not just *what* was asked for but *which leadership* accepted it.
+
+The claim is built by `Submission.claimOf` and mirrors the row exactly: `run_id` is the minted task id, `minted_at_ms` is `created_at`. The token is minted **before** the `INSERT` and written into `tasks.run_token` in the same statement, so there is no window in which a task exists without one.
+
+#### B.3.2 The submitter principal
+
+`Submission.SubmitterPrincipal` is who asked for the run — the authenticated connection identity of the submitting client once §9.2's submit lane exists (A.5). Empty means `PrincipalCoordinator`. It is written once to `tasks.principal` at `Submit` and is **immutable**, which is what makes B.3.3's check race-free: there is nothing to re-read.
+
+#### B.3.3 The decision-time principal
+
+§14's approval edges — `Resume` and `Reject` — take an optional trailing `caller`. `store.authorizeDecision` reads `tasks.principal` off the read pool and allows the decision when `caller == principal || caller == PrincipalCoordinator`. Anything else is `ErrUnauthorized`, with the denial journaled as an `UNAUTHORIZED` row carrying `{op, caller_principal, run_principal}` — an intruder's probe must leave a row even though nothing moved, and if *that* write fails the error surfaces louder than the refusal it accompanies, because the C1 journal has just lost the evidence.
+
+The check never touches state and is not fenced on the lease — the lease that produced the `blocked` state is gone by definition. The `state='blocked'` predicate inside `unblock` remains the fence for the move itself: two approvals of the same task move it once, and the second gets `ErrNotFound`.
+
+No `caller` means `PrincipalCoordinator`, so the principal-less form of both verbs behaves exactly as it did before this tier existed.
+
+#### B.3.4 Where the integrity comes from
+
+The token is not checked against anything on the way in, because there is nothing to check it against. What it gives is:
+
+- **Stability** — the same logical run has the same token on any node, in any binary, so a token can be joined across a fleet's ledgers.
+- **Attribution** — `principal` and `minted_by` answer "who asked, under which coordinator" for a row that has since been retried, re-placed and finalized.
+- **Tamper evidence, at ledger granularity** — a row whose fields no longer hash to its `run_token` was edited outside `Submit`.
+
+It does **not** give unforgeability. Anything that needs that needs Tier 1.
+
+### B.4 What is not built
+
+- Nothing verifies `run_token` against the row it sits in. B.3.4's tamper evidence is a property the data has, not a check anything runs.
+- `SubmitterPrincipal` has no producer other than a caller stating it, because the remote submit lane does not exist.
+- The operator set is a single constant, not configuration.
+
+---
+
 ## 21. Amendments (dated)
 
 Phase 0's deliverable is a freeze, so every edit this document received after `91bb745` (the pre-implementation blueprint) is recorded here with what it replaced. A reviewer checking conformance can therefore tell a decision the freeze forced from a spec quietly moved to match the code. Nothing below changes the model in §0–§20.
@@ -1102,7 +1282,7 @@ Same stage, third pass. Everything here was forced by a review finding against t
 | §9.2 `FABRIC_WORKERS` TTL 15 s | — | it is the *bucket* TTL, and `Announce`'s per-key `ttl` argument is accepted and ignored | Same call already carries §9.2's one TTL for the whole bucket. A second, per-key number could disagree with the 15 s the coordinator filters `last_heartbeat_at` on, and then "dead" would mean two different things depending on which side you asked. |
 | §9.2 `FABRIC_CELLS` | listed beside `FABRIC_WORKERS` | created with **no** TTL | The lease's expiry is the `until` inside the value; the `epoch` beside it is the monotonic counter Invariant XV rests on. Expiring the key would reset that counter, and the next holder would start again at 1 while a partitioned worker still remembered 7 — the exact split-brain the fence exists to catch. |
 | §9.1 `ErrNoReply` | a distinct outcome | unreachable over NATS; it surfaces as a timeout | A responder that runs and answers nothing is indistinguishable on the wire from one that is slow. Closing the gap means an explicit empty ack, which collides with §9.2's fenced writes where zero bytes already means "it landed". Marked as a ceiling; `inproc` still returns it. |
-| §9.4 | v0 trusts Tailscale membership; `fabric enroll` mints per-principal creds | `bus/nats` takes a credentials file path; the embedded server started by `fabricd` runs with **no auth at all** | Not built, and said so in a `TODO(§9.4)` in `bus/nats/nats.go`. Dialing a creds-protected server works today; minting the creds does not. The identity check §9.4 also asks for — the advert's `worker_id` must match its KV key — is phase 1's and still enforced. |
+| §9.4 | v0 trusts Tailscale membership; `fabric enroll` mints per-principal creds | `bus/nats` takes a credentials file path; the embedded server started by `fabricd` runs with **no auth at all** | **Superseded 2026-09-03 (Appendix A): the mint is built; `fabricd` still does not turn it on (§A.5).** Was: not built, and said so in a `TODO(§9.4)` in `bus/nats/nats.go` — dialing a creds-protected server worked, minting the creds did not. The advert identity check §9.4 also asks for — the advert's `worker_id` must match its KV key — is phase 1's and still enforced. |
 | §13 rule 3 | the Cell snapshots state to CAS every N messages and the next holder restores | no snapshots | State lives in the handler's closure and a takeover starts fresh. A snapshot needs a place (the object store is there) and a cadence, and nothing in phase 2 — including the coordinator lease, whose state is the SQLite file — has state a restart must not drop. Ceiling marked on `cell.Spawn`. |
 | §13 lease value | `{owner, epoch, until}`, encoding unstated | JSON | A proto message for it would move `frozen.binpb` (§10) for a value only `cell` reads, and `nats kv get FABRIC_CELLS coord.home` printing something legible is worth more than the bytes. |
 | §13 `Ask` reply | "carries the responding epoch", shape unstated | reuses `Complete{task_id, epoch, result-or-error}`; the request reuses `Envelope` | Those two messages already are "id + epoch + outcome" and "id + kind + capability + payload". Adding a Cell-specific pair would have moved the frozen wire in a phase whose deliverable is a transport, to say nothing new. |
@@ -1115,7 +1295,7 @@ Same stage, third pass. Everything here was forced by a review finding against t
 | §4 `Config` / `fabric.Open` | — | unchanged: the single-process path does **not** claim a coordinator lease | `Open` is one process with one coordinator by construction, so there is nothing for the epoch to fence against, and `cell` imports the root package for §4.2's sentinels — wiring it the other way would be an import cycle. Noted so phase 8, which needs `Open` to be a leader too, moves the sentinels rather than discovering the cycle. |
 | §17 row 2 scope | "embedded NATS on omen, `fabric-worker` on depths-mac over Tailscale, `llamaswap` + `mlx` adapters" | one machine, one built-in `echo` adapter; every test dials `127.0.0.1` against an embedded server | **Row 2 is not closed.** The two-host clause and both model adapters are deferred to a row 2 stage 2, which is the first thing after this one. Recorded because the criteria that *were* met were met without them, and a reader checking the row would otherwise read "two nodes" as done. What the one-machine run does prove is the part the second host cannot add: two processes on two connections, which is where the duplicate delivery and the dead link live. |
 | §17 row 2 criterion, `per-node tok/s in trace` | §10's composite TraceContext+Baggage propagator into `Envelope.trace` | not built: `go.mod` has no `go.opentelemetry.io/otel`, §18's `internal/telemetry/` does not exist, and nothing outside the generated code sets `Envelope.Trace` | Deferred to row 2 stage 2 with the adapters, because the number has no producer until one of them exists — `echo` has no tokens to count, so a propagator wired now would carry an empty span across a hop nobody measures. The other two clauses of row 2 are tested (`TestNATSPlacementIsExclusiveAndTyped` for zero double-commits, `TestNATSResidencyLandsTheWork` for ≥ 90 % residency). |
-| §9.4 identity | "the `worker_id` a message claims must equal the identity of the connection that sent it… the coordinator checks the identity claim before every fenced statement" | not checked: `onStart`, `onRenew`, `onProgress` and `onComplete` take `worker_id` from the message body | Deferred with the rest of §9.4 to phase 8, and named here because the phase-2 row above discloses only the *advert* identity check (advert's `worker_id` = its KV key), which reads as though the requirement were covered. It is not: `lease_owner=:worker` is a fence, not an authentication, and `task_id` and `epoch` are both visible on `fabric.<cell>.task.assign.<worker>`, so any principal already on the bus can commit or fail another worker's task. There is nothing to derive a true identity *from* until the creds exist — which is why it lands with them and not before. |
+| §9.4 identity | "the `worker_id` a message claims must equal the identity of the connection that sent it… the coordinator checks the identity claim before every fenced statement" | **Superseded 2026-09-03: checked by `checkWorker` before all seven ops (§A.3.5).** Was: not checked — `onStart`, `onRenew`, `onProgress` and `onComplete` took `worker_id` from the message body | Deferred with the rest of §9.4 to phase 8, and named here because the phase-2 row above discloses only the *advert* identity check (advert's `worker_id` = its KV key), which reads as though the requirement were covered. It is not: `lease_owner=:worker` is a fence, not an authentication, and `task_id` and `epoch` are both visible on `fabric.<cell>.task.assign.<worker>`, so any principal already on the bus can commit or fail another worker's task. There is nothing to derive a true identity *from* until the creds exist — which is why it lands with them and not before. |
 | §9.2 KV keys | `FABRIC_WORKERS` key `<worker_id>`, `FABRIC_CELLS` key `<name>` | prefixed: `fabric.<cell>.worker.<worker_id>` and `fabric.<cell>.cell.<name>` (`bus.KeyWorker`, `bus.KeyCell`) | The prefix is what routes a key to its bucket and what lets one bucket serve more than one cell, and `Watch` takes it as a filter. Recorded because §9.4's per-principal permission strings ("write only key `W` in `FABRIC_WORKERS`") are written against the bare table: when `fabric enroll` mints them they must be derived from the helpers, not from the table above, or every worker's permission will name a key that does not exist. |
 
 Not a spec change, recorded because it is visible in `go.mod`: `nats.go` is pinned to v1.47.0 and `nats-server/v2` to v2.11.10. The current releases declare `go 1.26.0`, which rewrites this module's own `go` directive and breaks the toolchain §0 builds on.
@@ -1132,7 +1312,7 @@ Nothing new was built: this round is the review of the row above. The only §17 
 | §9.2 bucket creation | "Open makes sure the two KV buckets exist" | only the process that embeds the server creates them; a dialing worker binds what is there and fails to open if it is not | `CreateOrUpdateKeyValue` takes whatever config the *first* caller passes, so a worker that came up before its coordinator against a wiped store would silently define `FABRIC_WORKERS`' TTL — the one number §6's liveness rule is written against. §9.4's per-principal permissions will say the same thing in the credential; this is the half that can be enforced before the creds exist. |
 | §9.2 durable lane | `AckExplicit`, Nak on handler failure | plus `MaxDeliver: 5` and a 1→8 s `BackOff`, and `NakWithDelay` | A bare `Nak` is redelivered immediately: one poisoned message pins a core and drowns the log, forever. Nothing in the fabric declares a durable subject yet, which is exactly why it is fixed now rather than after something does. |
 | §9.1 sentinels | `ErrKeyNotFound`, `ErrConflict` | plus `ErrKeyDeleted` | A deleted `FABRIC_CELLS` key is not an unwritten one: `Claim` may create epoch 1 on a key nothing ever wrote, but a tombstoned key had an epoch that is now unreadable, and starting over at 1 hands a fenced worker a number it has already refused (Invariant XV). `inproc` deletes nothing and never returns it. `nats.go` is no help by itself — both `kv.Get` and `kv.GetRevision` map `ErrKeyDeleted` onto `ErrKeyNotFound` — so the tombstone is read out of the key history, once, on the miss that was about to `Create` anyway. |
-| §9.3 `fabricd` listen address | `-host` defaulted to `0.0.0.0` | defaults to `127.0.0.1`; a routable address is asked for by name | Until `fabric enroll` exists the embedded server has no auth at all (§9.4), so the default bound a full-admin JetStream — write `coord.<cell>`, forge a higher `coord_epoch`, publish on any worker's assign subject — to every interface on the host. §9.3's topology is still one server everyone dials; it is now `-host 100.108.6.13` rather than everything at once. |
+| §9.3 `fabricd` listen address | `-host` defaulted to `0.0.0.0` | defaults to `127.0.0.1`; a routable address is asked for by name | Still correct as of 2026-09-03, for a narrower reason: `fabric enroll` now exists but `fabricd` never constructs a `ServerAuth` (§A.5), so its embedded server has no auth at all (§9.4), so the default bound a full-admin JetStream — write `coord.<cell>`, forge a higher `coord_epoch`, publish on any worker's assign subject — to every interface on the host. §9.3's topology is still one server everyone dials; it is now `-host 100.108.6.13` rather than everything at once. |
 | §13 lease API | `Claim`, `Renew`, `Epoch`, `Until` | plus `Lease.Release`, called by `fabricd` on clean shutdown and by `Spawn` when it claimed the lease but could not subscribe | `FABRIC_CELLS` has no TTL by design (row above), so a holder that simply exits leaves a live `until` that refuses every challenger — including its own restart, which is a different owner — for a full 30 s. Every redeploy of the coordinator was a 30 s outage in which each supervised restart exited 1. The epoch is written back unchanged, so the next `Claim` still writes prev+1. |
 | §13 `Cell` | `Spawn`, `Close`, `Epoch`, `Renew` | plus `Done()` and `Err()`; `Spawn` refuses a name starting with `coord.` | A holder that loses its lease stops serving, and its host had no way to learn that — the only symptom was every caller timing out against a cell that is nobody's. `coord.` is §13.1's reserved leadership key: a Cell spawned on that name would take the coordinator's own lease and every worker would then refuse `fabricd` with `STALE_COORDINATOR`. |
 | §8 placement | "one task at a time" until the queues are exhausted | one pass is bounded by a wall-clock budget (2.5 s) and each `Assign` round trip is capped by what is left of it; the cycle goroutine serves queued worker calls before starting another pass | The coordinator is one goroutine and every fenced statement is funnelled onto it. A pass that walks several queues into a node that is subscribed but silent costs the 2 s assign timeout apiece, and past the worker's own 5 s `CallTimeout` every live worker's `RENEW` times out and the reaper takes leases from tasks that are running perfectly well. What is not placed is placed next cycle; the pass reads the queue fresh, so deferring it costs one tick. |
@@ -1664,6 +1844,46 @@ already has sha256-over-canonical-bytes — but nothing in this fabric verifies 
 payload hash today, and a hash column nobody checks is a claim rather than a
 guarantee. It is the kind that rots silently. Add the column with its verifier
 or not at all.
+
+### 2026-09-03 — §9.4 bus auth: the subject is the identity (Appendix A, Appendix B)
+
+Landed in `24758c3` together with the C4 row below, because the approval lane's
+`Block` subject is built on the shape this row changed. Two appendices are new,
+and they are new because the code had been citing them for a while: 49
+references to §A.2.1–§A.7 and §B.3.1–§B.3.4 across `enroll/`, `bus/nats/`,
+`sched/`, `store/` and `cmd/fabric` resolved to nothing. Appendix A is bus
+authentication in the detail §9.4's six sentences do not carry; Appendix B is
+run workload identity, which is a different question (what a run is and who may
+decide about it) that happens to share the word "identity".
+
+The load-bearing discovery is that **§9.4's permission sentence could not have
+worked as written.** It grants a worker publish on the shared
+`fabric.<cell>.task.{renew,progress,complete,fail}`. The coordinator is a NATS
+client and never learns another client's authenticated identity, so on a shared
+subject the only identity a handler can read is the `worker_id` in the body —
+the one field an intruder controls — and `task_id` and `epoch` are both visible
+on the assign subject. The one thing the *server* can enforce is a publish
+permission, and the only thing a publish permission can name is a subject. So
+the subject had to become the identity.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §9.4 permissions | worker publishes `fabric.<cell>.task.{renew,progress,complete,fail}` — one shared subject per op | per-worker `fabric.<cell>.task.<op>.<worker>` for all seven ops (`bus.SubjTaskOp`), and no `fail` op at all — a failure is a `Complete` carrying an `Error` | Above: a shared subject cannot carry an identity a server can enforce. Recorded as a spec change and not a detail, because the negative control (§A.6.2) shows the fence alone does not stop a forged `Complete` — the per-worker *permission* is what does. |
+| §9.4 identity check | "the coordinator checks the identity claim" | `checkWorker` parses the worker out of the delivery subject (`bus.TaskOpWorker`) and compares it to the body before five of the seven ops, with `onRenew` doing it inline (per-lease epochs, so one row per lease); a mismatch is `UNAUTHORIZED`, logged, and journaled as an `UNAUTHORIZED` `task_events` row. **`onRunRead` is not checked at all (§A.5).** | §9.4 asks for the journal row by name. On an auth-enabled server this is belt to the server's braces; on `bus/inproc` (no auth by construction) it is the only gate. `lease_owner=:worker` is a fence, not an authentication. |
+| §9.4 principal table | one file, `fabricd`'s `auth.json` (nkey → worker_id → allowed capabilities) | an authority directory `<db-dir>/auth/` (operator + system + business seeds and JWTs, 0600) plus one `<node>.creds` per node; **the capability half is not represented at all** | Two accounts because `nats-server` refuses JetStream on the operator's system account and refuses an unsigned `$SYS`. The capability half has no consumer yet: nothing reads a per-principal capability list, and a table nothing reads is a file to keep in sync. Named in §A.5 rather than built. |
+| §9.4 rotation | `fabric enroll --rotate <node>` | not built | Re-enrolling mints a new user but revokes nothing: the old JWT stays valid until the account key changes, and changing it invalidates every worker at once. Rotation needs either a revocation list in the resolver or per-worker accounts, and both are a decision this row does not make. §A.5. |
+| §9.4 enablement | — | `natsbus.Config.ServerAuth` (nil = today's no-auth server), set only by tests; **`fabricd` has no flag and no boot self-mint** | The honest disclosure: the mechanism is complete and tested end to end on a live coordinator, and a real `fabricd` deployment still embeds a server with no auth. This is why §9.3's `-host` still defaults to `127.0.0.1`. §A.5. |
+| §14 approval edges | `Resume`/`Reject` took no principal | optional trailing `caller`; `authorizeDecision` allows the task's own `principal` or the operator, refuses anything else `ErrUnauthorized` and journals it | §B.3.3. Immutable `tasks.principal` written once at Submit is what makes the check race-free; the `state='blocked'` predicate stays the fence for the move. The principal-less form is unchanged. |
+| §5.2 `tasks` | — | `principal` and `run_token` columns; `store.RunClaim` minted before the INSERT | §B.3.1/§B.3.2. The token is `identity.ValueHash` over the claim's canonical JSON — an audit label, not a credential: same value ⇒ same token across nodes and binaries, with integrity borrowed from the ledger row it sits in. Nothing verifies it yet (§B.4). |
+
+Pinned by `sched/auth_test.go` (§A.6): worker B with B's own creds cannot forge
+A's `Complete` — the server refuses the publish, the store never moves; the
+same forged bytes from a `WorkerPermissionsAnyLane` mint **do** land and commit,
+which is the negative control that makes the per-worker permission the thing
+under test; and the coordinator's own check journals the mismatch.
+`bus/nats/auth_test.go` (§A.4/§A.6.1) covers the embed, `enroll/enroll_test.go`
+(§A.7) asserts the minted allow lists equal the helper-derived ones element for
+element — a hand-written subject fails there rather than in production.
 
 ### 2026-09-03 — phase 5 commit 7 (`C4` approval: a dangerous interruption parks the task, it does not fail)
 
