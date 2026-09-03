@@ -52,6 +52,10 @@ type LedgerStore struct {
 	read func(afterSeq uint64) ([]*facade.RunEvent, error)
 	// readInfo reads the run's projection for resume.
 	readInfo func() (*facade.RunInfo, error)
+	// progress reports that the run advanced (fabric.ReportProgress bound to
+	// this attempt's ctx). Nil outside a fabric attempt, where there is no
+	// lease for a progress report to be fenced on.
+	progress func(fraction float32, note string)
 }
 
 // NewLedgerStore binds a ledger-backed run store to the attempt ctx carries.
@@ -64,6 +68,9 @@ func NewLedgerStore(ctx context.Context, taskID string) *LedgerStore {
 		taskID: taskID,
 		append: func(typ, payload, key string) error {
 			return fabric.JournalRunEvent(ctx, typ, payload, key)
+		},
+		progress: func(fraction float32, note string) {
+			fabric.ReportProgress(ctx, fraction, note)
 		},
 	}
 	// Reads go over the bus to the coordinator (the read lane, live now): a
@@ -248,8 +255,39 @@ func (s *LedgerStore) GetRunInfo(ctx context.Context, runID facade.RunID) (*faca
 	return s.readInfo()
 }
 
+// UpdateRunProgress is agentd's per-step tick, and it is this adapter's answer
+// to a question fabric could not previously ask: is this run advancing, or is
+// the worker merely alive? The agent loop calls it once per step, before the
+// step runs — so silence here for longer than a step's worth of time is the
+// definition of a wedged run, and it is what a worker's StallTimeout reads.
+//
+// Nothing durable is written here on purpose. The step counter is derivable by
+// replay from the journal rows Append already writes (the single-truth
+// decision, BLUEPRINT §21), so persisting it would be the second durable truth
+// the house rule forbids. What this adds is the *liveness* statement, which
+// replay cannot reconstruct because it is about now.
+//
+// It returns nil rather than an error: agentd ignores this call's result at its
+// one call site, and a run must not fail because its commentary did not land.
 func (s *LedgerStore) UpdateRunProgress(ctx context.Context, runID facade.RunID, step int, status *facade.RunStatus, waitingReason, lastError *string) error {
-	return s.unreadable("UpdateRunProgress")
+	if s.progress == nil {
+		return nil // Not running under a fabric attempt: no lease, nothing to report against.
+	}
+	// No fraction: an agent loop does not know how many steps it will take, and
+	// inventing a denominator would put a number in the journal that means
+	// nothing. The note carries what is actually known.
+	note := fmt.Sprintf("step %d", step)
+	if status != nil {
+		note += " " + string(*status)
+	}
+	if waitingReason != nil && *waitingReason != "" {
+		note += " waiting:" + *waitingReason
+	}
+	if lastError != nil && *lastError != "" {
+		note += " err:" + *lastError
+	}
+	s.progress(0, note)
+	return nil
 }
 
 // SetRunStatus journals the run's own status as a RUN_STATUS event. In fabric

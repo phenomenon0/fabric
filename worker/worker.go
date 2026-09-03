@@ -214,6 +214,20 @@ type Config struct {
 	// coordinator answered with. It is the test's join point and the adapter's
 	// place to log.
 	OnDone func(task string, err error)
+	// StallTimeout bounds how long an attempt may hold its lease without
+	// advancing. Renewal is a ticker: it proves the worker process is
+	// scheduled, never that the handler is moving, so a handler wedged on a
+	// dead socket renews forever, holds its reservation forever, and no part of
+	// the fleet disagrees. Past this much silence the worker stops renewing
+	// that attempt and cancels it — the coordinator's reaper then requeues the
+	// row exactly as it does for a worker that died, which is the path the live
+	// suite already exercises.
+	//
+	// Evidence of advance is ReportProgress, so this only bounds handlers that
+	// report. 0 disables it, which is the honest default: a handler that says
+	// nothing is indistinguishable from one that is wedged, and killing it on a
+	// clock the operator did not choose trades a hang for a data loss.
+	StallTimeout time.Duration
 }
 
 type Worker struct {
@@ -251,6 +265,11 @@ type attempt struct {
 	// ttl is the lease length inferred from that first grant, so a renew can
 	// extend the deadline without a second field on the wire.
 	ttl time.Duration
+	// advanced is the last time this attempt gave evidence of doing work: the
+	// moment the handler was dispatched, pushed forward by every ReportProgress.
+	// It is not the last renew — renew is a timer, and a timer says the process
+	// is scheduled, not that the work is moving. Config.StallTimeout reads this.
+	advanced time.Time
 }
 
 func New(cfg Config) *Worker {
@@ -641,6 +660,56 @@ func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) 
 	})
 }
 
+// ReportProgress is the producer half of §5.3's PROGRESS op. The wire message,
+// the subject, the coordinator handler and the fenced store write have all
+// existed since phase 1; until this function there was nothing in the tree that
+// sent one, so the lane was a pipe with no source and the journal never carried
+// a line between ASSIGNED and COMPLETED.
+//
+// Two things read it, and the second is why it is not just telemetry. It writes
+// a PROGRESS row to the task's journal under the same {task_id, epoch,
+// worker_id} fence as Complete — a stale worker cannot narrate into a live
+// task's history. And it stamps the attempt's own advance clock, which is the
+// only evidence Config.StallTimeout has: a renew ticker proves the process is
+// scheduled, a progress report proves the work is moving, and those are
+// different claims that a wedged handler answers differently.
+//
+// fraction is 0..1 where the handler knows its share of the whole and 0 where it
+// does not; note is free text for a human reading the journal. Neither is
+// interpreted by the coordinator.
+//
+// Best-effort by design: a failed report is logged and swallowed, never
+// returned as the task's error. Progress is a statement about work, not the
+// work, and a handler that has done its job must not fail because the fabric
+// missed the commentary. The one thing it does not swallow is the local stamp,
+// which is taken before the call — otherwise a fleet whose progress lane is
+// slow would look stalled to every worker on it.
+func ReportProgress(ctx context.Context, fraction float32, note string) {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	id := CallID(ctx)
+	if w == nil || id == "" {
+		return // Command lane or a plain ctx: no attempt, no lease, nothing to fence on.
+	}
+	epoch := CallEpoch(ctx)
+	w.advanced(id, epoch)
+	if err := w.call(ctx, bus.SubjProgress(w.cfg.Cell, w.ID()), &fabricv0.Progress{
+		TaskId: id, Epoch: epoch, WorkerId: w.ID(), Fraction: fraction, Note: note,
+	}); err != nil {
+		w.log.Warn("fabric/worker: progress", "task", id, "epoch", epoch, "err", err)
+	}
+}
+
+// advanced stamps this attempt as having moved. Epoch-checked like every other
+// per-attempt write here: a report arriving from a handler the reaper already
+// took the task away from must not keep a *newer* attempt's stall clock warm.
+func (w *Worker) advanced(id string, epoch uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if a := w.held[id]; a != nil && a.epoch == epoch {
+		a.advanced = w.now()
+	}
+}
+
 // ErrParked is what RequireApproval returns once the task is blocked. It is an
 // error because the handler cannot continue — the attempt is over, the lease is
 // released and the row is waiting on a human — so `return nil, err` is the only
@@ -846,10 +915,25 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 	}
 	w.mu.Lock()
 	leases := make([]*fabricv0.LeaseRef, 0, len(w.held))
+	type stall struct {
+		ref
+		silent time.Duration
+	}
 	var expired []ref
+	var stalled []stall
 	for id, a := range w.held {
 		if !a.expires.IsZero() && !now.Before(a.expires) {
 			expired = append(expired, ref{id, a.epoch})
+			continue
+		}
+		// The second reason not to renew, and the one nothing else can see. An
+		// expired lease is the coordinator having already moved on; a stalled
+		// attempt is this worker being the only party in the fleet in a
+		// position to notice, because holding the lease is exactly what makes
+		// the task look healthy from outside. Renewing it is the worker
+		// asserting liveness on behalf of a handler it has no evidence about.
+		if w.cfg.StallTimeout > 0 && !a.advanced.IsZero() && now.Sub(a.advanced) >= w.cfg.StallTimeout {
+			stalled = append(stalled, stall{ref{id, a.epoch}, now.Sub(a.advanced)})
 			continue
 		}
 		leases = append(leases, &fabricv0.LeaseRef{TaskId: id, Epoch: a.epoch})
@@ -857,6 +941,18 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 	w.mu.Unlock()
 	for _, e := range expired {
 		w.log.Warn("fabric/worker: lease expired", "task", e.id, "epoch", e.epoch)
+		w.abort(e.id, e.epoch)
+	}
+	// Dropped from the renew list *and* cancelled: the lease then lapses on the
+	// coordinator's own clock and the reaper requeues the row on the path a
+	// dead worker already takes — the one the live suite measures. Cancelling
+	// is the half that matters locally, because until the handler returns this
+	// attempt still holds its reservation and the ledger still refuses work on
+	// capacity nothing is using.
+	for _, e := range stalled {
+		w.log.Warn("fabric/worker: attempt stalled, giving up the lease",
+			"task", e.id, "epoch", e.epoch, "silent_for", e.silent.String(),
+			"stall_timeout", w.cfg.StallTimeout.String())
 		w.abort(e.id, e.epoch)
 	}
 	if len(leases) == 0 {
@@ -1145,7 +1241,12 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	// Unconditional: assign refuses an Assign without a lease_ms above, so
 	// there is no path here that leaves the deadline unset.
 	at.ttl = time.Duration(a.GetLeaseMs()) * time.Millisecond
-	at.expires = w.now().Add(at.ttl)
+	started := w.now()
+	at.expires = started.Add(at.ttl)
+	// Dispatch counts as advance: StallTimeout is measured from the handler
+	// starting, not from the first thing it says, or every handler with any
+	// setup to do would be stalled before it began.
+	at.advanced = started
 	w.mu.Lock()
 	w.held[a.GetTaskId()] = at
 	w.mu.Unlock()

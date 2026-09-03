@@ -38,6 +38,12 @@ type Config struct {
 	Resources      Resources
 	MaxConcurrency int
 
+	// StallTimeout gives up an attempt whose handler has gone quiet for this
+	// long. Zero — the default — disables it, because it can only judge a
+	// handler that reports: see worker.Config.StallTimeout for why it is opt-in
+	// and what it trades away.
+	StallTimeout time.Duration
+
 	// Objects is this node's CAS directory (§4: every node). Empty means
 	// DefaultObjectDir.
 	Objects string
@@ -171,7 +177,7 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	f.w = worker.New(worker.Config{
 		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node + "." + boot, Node: cfg.Node,
 		BootID: boot, Total: cfg.Resources, Objects: obj,
-		MaxConcurrency: uint32(cfg.MaxConcurrency),
+		MaxConcurrency: uint32(cfg.MaxConcurrency), StallTimeout: cfg.StallTimeout,
 		// HeartbeatEvery, not RenewEvery: Interval drives both, and §6's advert
 		// bucket has a 15 s TTL — announcing every 10 s survives no lost
 		// heartbeat at all, so one reconnect backoff takes a live worker out of
@@ -410,6 +416,26 @@ func Placed(ctx context.Context) map[string]string { return worker.Placed(ctx) }
 // nothing leaves the estimate standing, which is why the field has explicit
 // presence.
 func ReportCost(ctx context.Context, micro int64) { worker.ReportCost(ctx, micro) }
+
+// ReportProgress is the PROGRESS op from inside a handler: one fenced line in
+// the task's journal saying the work has moved, and — the part that is not
+// bookkeeping — the evidence a worker's StallTimeout is measured against.
+//
+// A lease renewal is a ticker. It says the worker process is scheduled; it
+// cannot say the handler is advancing, so a handler wedged on a socket that
+// will never answer keeps its lease alive indefinitely and the fleet reads it
+// as healthy. Calling this is how a long-running handler distinguishes itself
+// from that, and a handler that never calls it is one no StallTimeout can
+// judge.
+//
+// Call it at whatever the handler's own unit of progress is — a step, a chunk,
+// a file — not on a timer of its own. fraction is 0 when the share of the whole
+// is unknown, which is the common case. Best-effort: a report that does not
+// reach the coordinator is logged, never returned, because failing finished
+// work over missing commentary is the worse trade.
+func ReportProgress(ctx context.Context, fraction float32, note string) {
+	worker.ReportProgress(ctx, fraction, note)
+}
 
 // capProto is the advert form of a Capability. Provide and ProvideStream both
 // build it, and a second copy would be a second place for the fingerprints to

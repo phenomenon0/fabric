@@ -1,0 +1,52 @@
+# fabricd is written for a supervisor, and this is it.
+#
+# cmd/fabricd/main.go exits *non-zero* when it loses the coordinator lease, and
+# says why: "a coordinator that keeps running with a dead lease is the split
+# brain the epoch exists to prevent, and reporting success on the way out would
+# let a supervisor treat it as a clean shutdown and not restart it." Until this
+# file existed there was no supervisor to read that distinction, so a deposed
+# leader exited and stayed gone — safe, and one fewer standby every time.
+#
+# Install:
+#   install -m0755 fabricd /usr/local/bin/fabricd
+#   install -m0644 fabricd.service /etc/systemd/system/fabricd.service
+#   printf 'FABRICD_ARGS=--cell home --db /var/lib/fabric/fabric.db\n' > /etc/default/fabricd
+#   systemctl daemon-reload && systemctl enable --now fabricd
+
+[Unit]
+Description=fabric coordinator (fabricd)
+# The ledger is on local disk but the NATS listener is not usable before the
+# network is configured, and a standby joining an existing cell (-nats) cannot
+# dial at all. network-online is what makes both cases wait.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Flags live here, not in this unit: an operator who edits the unit to change a
+# port has a local modification to carry through every upgrade.
+EnvironmentFile=/etc/default/fabricd
+ExecStart=/usr/local/bin/fabricd $FABRICD_ARGS
+
+# on-failure, not always. This is the whole point of the file: a lost lease is
+# a failure exit and must come back (as a standby, via claimRetry), while the
+# clean SIGTERM path — which waits for the renew goroutine and hands the lease
+# back so the next start does not wait out a full TTL — returns 0 and means
+# stop. `always` would restart a deliberate stop too and erase that difference.
+Restart=on-failure
+# 5s, against systemd's default limit of 5 starts per 10s. A shorter delay lets
+# a genuine crash loop burn the burst in one second and leave the node with no
+# coordinator and no further attempts; at 5s the limit is unreachable, so the
+# restart is effectively unbounded without being a hot loop. It also gives the
+# deposed leader's replacement time to be visibly the owner before this process
+# starts asking for the lease again.
+RestartSec=5
+
+# /var/lib/fabric, created and owned by systemd. The ledger is the durable
+# control plane (BLUEPRINT §21, "the runlog is the ledger"), so it must not
+# live in a tmpfiles-cleaned directory or a deploy tree that an upgrade wipes.
+StateDirectory=fabric
+WorkingDirectory=/var/lib/fabric
+
+[Install]
+WantedBy=multi-user.target

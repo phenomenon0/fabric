@@ -202,13 +202,17 @@ func main() {
 func run() error {
 	host, _ := os.Hostname()
 	var (
-		url      = flag.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
-		node     = flag.String("node", host, "node name; the worker id is <node>.<boot>")
-		cellN    = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
-		creds    = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names    = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai)")
-		maxc     = flag.Uint("max-concurrency", 4, "most tasks to run at once")
-		resFlag  = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
+		url     = flag.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
+		node    = flag.String("node", host, "node name; the worker id is <node>.<boot>")
+		cellN   = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
+		creds   = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
+		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai)")
+		maxc    = flag.Uint("max-concurrency", 4, "most tasks to run at once")
+		resFlag = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
+		// Off by default, and it has to be: only a handler that calls
+		// fabric.ReportProgress can be judged silent, so a fleet-wide default
+		// would abort every attempt whose adapter simply never reports.
+		stall    = flag.Duration("stall-timeout", 0, "give up an attempt whose handler has reported no progress for this long; 0 disables")
 		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
 		swapConf = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
 		oaiURL   = flag.String("openai.base", "", "OpenAI-compatible server base URL, e.g. http://127.0.0.1:8090")
@@ -266,7 +270,7 @@ func run() error {
 	// against, and the worker its CAS for §11's spill.
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: *node, Cell: *cellN, Bus: b, Resources: total,
-		MaxConcurrency: int(*maxc), Log: log,
+		MaxConcurrency: int(*maxc), StallTimeout: *stall, Log: log,
 	})
 	if err != nil {
 		return err

@@ -2349,3 +2349,83 @@ coordinator died keeps running, holds its node's advert, and fails the next
 run's preflight. `MustIdle` names it and an operator clears it by hand. With a
 unit that is `Restart=on-failure` plus a coordinator it cannot reach, the worker
 would still be wrong — but it would be wrong loudly, on a timer, in a journal.
+
+### 2026-09-03 — the supervisor now exists, and building it found the exit code it reads
+
+`deploy/systemd/` — `fabricd.service`, `fabric-worker.service`, and a README
+naming what is still absent. The two rows above are closed.
+
+`fabricd` gets `Restart=on-failure`, not `always`, and that is the whole file:
+the binary already distinguishes a lost lease (non-zero, must come back as a
+standby) from a signalled stop (zero, must stay down), and `on-failure` is the
+only `Restart=` that preserves the distinction. `RestartSec=5` is chosen against
+systemd's default limit of five starts per ten seconds — at five seconds the
+limit is unreachable, so restarts are effectively unbounded without being a hot
+loop. A shorter delay would let a genuine crash loop burn the burst in one
+second and leave the node with no coordinator and no further attempts.
+`fabric-worker` gets `Restart=always`, because a worker has no exit that means
+stay down, and a restart mints a fresh boot ULID (§5.2) so the coordinator sees
+a new worker rather than a second claimant on the old one's leases.
+
+**Installing it found a bug the code could not show on its own.** Under a real
+unit, `systemctl stop` on a *standby* fabricd left the unit `failed`: a process
+still inside `claimLeadership`'s retry loop returned `ctx.Err()`, so a
+deliberate stop exited 1. The lost-lease exit is deliberately non-zero so a
+supervisor restarts a deposed leader — and that signal is worth nothing if every
+routine stop of a standby raises the same flag. Fixed at the call site; the
+clean exit is now pinned by `TestStoppingAStandbyIsACleanExit`, the mirror of
+`TestLosingLeadershipExitsTheProcess`. The pair is one contract read in both
+directions, and neither half is safe without the other.
+
+Nothing here is `sd_notify` or `WatchdogSec`. A watchdog can only see a process
+that stopped scheduling, which `Restart=` already catches. The case it would
+actually add — a live process that has stopped making progress — is the row
+below, answered at the attempt rather than at the process, because dropping one
+wedged attempt is cheaper than killing a worker running three healthy ones.
+
+### 2026-09-03 — PROGRESS has a producer, and a lease finally has evidence under it
+
+Renewal is a ticker. It says the worker process is scheduled, not that the work
+is moving, and every liveness check fabric had was downstream of it: `RenewAll`'s
+expiry, the coordinator's reaper, §13.1's takeover. A handler wedged inside a
+call that never returns renews forever, so the lease reads healthy, the reaper
+never fires, and the reservation is held until a human notices. The row above
+named this and did not build it.
+
+Two halves, and neither is worth anything alone.
+
+**The producer.** `fabric.ReportProgress(ctx, fraction, note)`, shaped like
+`JournalRunEvent`: it reads the attempt off the ctx and is fenced on the same
+`{task, epoch, worker}` triple as `Complete`. `adapters/agentd`'s
+`UpdateRunProgress` — which returned `unreadable` while agentd ignored the
+error, so the one hook that knew whether a run was advancing said nothing and
+nobody noticed — now calls it, once per agent-loop step. Nothing durable is
+written there on purpose: the step counter is derivable by replay from the rows
+`Append` already writes, and persisting it would be the second durable truth the
+runlog-is-the-ledger decision forbids. What it adds is the liveness statement,
+which replay cannot reconstruct, because it is about *now*.
+
+**The consumer.** `attempt.advanced` — stamped at dispatch, pushed forward by
+every report — and `Config.StallTimeout`, read in `RenewAll` beside the existing
+expiry branch: an attempt silent for longer than the timeout drops out of the
+renew list and is aborted locally, so the coordinator's reaper can do its
+ordinary job on a row nobody is running. `fabric-worker -stall-timeout` exposes
+it, **default zero, meaning off**, and it has to default off: the check can only
+judge a handler that reports, so any fleet-wide default would abort every
+attempt whose adapter simply never calls it — today, all of them but agentd.
+
+The second direction is what makes the first safe to ship. Giving up a lease
+drops running work, so a check that cannot tell a slow handler from a wedged one
+destroys work instead of recovering it.
+`TestASilentHandlerLosesItsLeaseAndAReportingOneKeepsIt` asserts both on two
+otherwise identical attempts, distinguished only by one having reported;
+mutation-checked in both directions — disabling the stall branch leaves the
+quiet handler running, and dropping the report's stamp aborts the chatty one.
+`TestWithNoStallTimeoutASilentHandlerIsLeftAlone` pins the default. The end-to-end
+`TestAnAgentRunReportsProgressPerStep` runs a real two-step agent through Submit,
+placement, lease and the fence, and reads the `PROGRESS` rows back out of
+`task_events`.
+
+Still open, unchanged: the op-lane epoch fence (spec debt by decision), the
+unbounded replay length that is the other half of the RTO, and `task_events`
+retention.

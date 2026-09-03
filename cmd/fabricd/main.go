@@ -164,6 +164,19 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	owner := hostname + "/" + ulid.MustNewDefault(time.Now()).String()
 	lease, err := claimLeadership(ctx, b, bus.KeyCoord(cfg.cell), owner, cell.LeaseTTL, time.Now, log)
 	if err != nil {
+		// Being told to stop while still waiting for leadership is a clean
+		// shutdown, and the exit code has to say so. The lost-lease path below
+		// exits non-zero on purpose, so that a supervisor restarts a deposed
+		// coordinator; the same distinction run backwards means a standby —
+		// which is what every fabricd is for its first seconds, and what one
+		// joining a healthy cell stays as — must not report failure when an
+		// operator stops it. Without this, `systemctl stop` on a standby left
+		// the unit in `failed`, and every "is anything broken" check on the
+		// fleet answered yes for a shutdown that went exactly to plan.
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			log.Info("fabricd: stopping before taking leadership")
+			return nil
+		}
 		return fmt.Errorf("coordinator lease: %w", err)
 	}
 

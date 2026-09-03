@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,7 +48,26 @@ type harness struct {
 
 	done      chan string
 	completes chan *fabricv0.Complete
+
+	// clock is unix nanos, and 0 — the default — means the real one. Most
+	// tests here pass RenewAll an instant of their own and never care what the
+	// worker's own Now says, because the only thing compared against it was
+	// set by RenewAll on the previous call. The stall check is the exception:
+	// it compares an instant the WORKER stamped (at dispatch, or at a progress
+	// report) against the instant RenewAll is called with, so those two have
+	// to be the same clock or the test is measuring the gap between wall time
+	// and its own arithmetic.
+	clock atomic.Int64
 }
+
+func (h *harness) now() time.Time {
+	if n := h.clock.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return time.Now()
+}
+
+func (h *harness) setClock(tm time.Time) { h.clock.Store(tm.UnixNano()) }
 
 func newHarness(t *testing.T, total map[string]int64) *harness {
 	t.Helper()
@@ -68,6 +88,7 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 	h.w = New(Config{
 		Bus: h.b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
 		Total: total, MaxConcurrency: 4, Log: quiet, Objects: objects,
+		Now:    h.now,
 		OnDone: func(task string, err error) { h.done <- task },
 	})
 	if err := h.w.Register(&fabricv0.Capability{
@@ -832,4 +853,223 @@ func TestHoldsAnswersForTheAttemptAndNotTheTask(t *testing.T) {
 	}
 	h.release("fenced")
 	h.waitDone()
+}
+
+// renewLog replaces the harness's coordinator-side Renew subscriber with one
+// that records which leases each Renew asked to keep. The stall check's whole
+// effect is on that list — a worker that reports a wedged attempt as still held
+// is telling the coordinator not to reap the one row it should — so the list is
+// the assertion, not a side effect of it.
+func (h *harness) renewLog() func() [][]string {
+	h.t.Helper()
+	h.renewSub.Unsubscribe()
+	var mu sync.Mutex
+	var seen [][]string
+	sub, err := h.b.Subscribe(bus.SubjRenew("home", h.w.ID()), "coordinator", func(m bus.Msg) {
+		var r fabricv0.Renew
+		if err := proto.Unmarshal(m.Data, &r); err != nil {
+			h.t.Errorf("renew: %v", err)
+			return
+		}
+		ids := []string{}
+		for _, l := range r.GetLeases() {
+			ids = append(ids, l.GetTaskId())
+		}
+		mu.Lock()
+		seen = append(seen, ids)
+		mu.Unlock()
+		b, err := proto.Marshal(&fabricv0.RenewAck{})
+		if err != nil {
+			h.t.Errorf("marshal ack: %v", err)
+			return
+		}
+		m.Reply(b)
+	})
+	if err != nil {
+		h.t.Fatalf("subscribe renew: %v", err)
+	}
+	h.renewSub = sub
+	return func() [][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][]string(nil), seen...)
+	}
+}
+
+// progressLog records what reaches the coordinator's PROGRESS subject.
+func (h *harness) progressLog() func() []*fabricv0.Progress {
+	h.t.Helper()
+	var mu sync.Mutex
+	var seen []*fabricv0.Progress
+	if _, err := h.b.Subscribe(bus.SubjProgress("home", h.w.ID()), "coordinator", func(m bus.Msg) {
+		var p fabricv0.Progress
+		if err := proto.Unmarshal(m.Data, &p); err != nil {
+			h.t.Errorf("progress: %v", err)
+			return
+		}
+		mu.Lock()
+		seen = append(seen, &p)
+		mu.Unlock()
+		m.Reply(nil)
+	}); err != nil {
+		h.t.Fatalf("subscribe progress: %v", err)
+	}
+	return func() []*fabricv0.Progress {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*fabricv0.Progress(nil), seen...)
+	}
+}
+
+// The gap this closes is the one thing a lease cannot express. Renewal is a
+// ticker: it says the worker process is scheduled, not that the work is moving.
+// A handler wedged inside a call that never returns — an HTTP read with no
+// deadline, a model server that accepted the request and went quiet — renews
+// forever, so the coordinator sees a healthy lease, never reaps, and the task
+// occupies its reservation until a human notices. Every other liveness check in
+// this file (RenewAll's expiry, the coordinator's reaper) is downstream of the
+// lease, so none of them can see it.
+//
+// Both directions are asserted, and the second is the one that makes the first
+// safe to ship: giving up a lease drops a running attempt, so a check that
+// cannot tell a slow handler from a wedged one costs work rather than saving
+// it. A handler that reports is a handler that must keep its lease no matter
+// how long it runs.
+func TestASilentHandlerLosesItsLeaseAndAReportingOneKeepsIt(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 4000})
+	h.w.cfg.StallTimeout = 20 * time.Second
+	renews := h.renewLog()
+	h.progressLog()
+
+	base := time.Now()
+	h.setClock(base)
+	h.expect("quiet", false)
+	h.expect("chatty", false)
+	for task, payload := range map[string]string{"Q": "quiet", "C": "chatty"} {
+		if ack := h.assignLeased(task, payload, 1, 0, time.Hour, 0); !ack.GetAccepted() {
+			t.Fatalf("assign %s refused: %v", task, ack.GetReason())
+		}
+	}
+	h.waitEntered("quiet")
+	h.waitEntered("chatty")
+
+	// Inside the timeout: dispatch itself counts as advance, or a handler with
+	// any setup to do would be given up on before it ran.
+	h.setClock(base.Add(10 * time.Second))
+	h.w.RenewAll(context.Background(), base.Add(10*time.Second))
+	if err := h.taskCtx("quiet").Err(); err != nil {
+		t.Fatalf("a handler 10s into a 20s stall timeout was aborted: %v", err)
+	}
+
+	// The chatty one says it is working. This is the only evidence that
+	// distinguishes it from the quiet one — they are otherwise identical
+	// attempts on identical leases.
+	h.setClock(base.Add(15 * time.Second))
+	ReportProgress(h.taskCtx("chatty"), 0.5, "halfway")
+
+	// Past the timeout for the quiet one, and 10s into it for the chatty one.
+	h.setClock(base.Add(25 * time.Second))
+	h.w.RenewAll(context.Background(), base.Add(25*time.Second))
+
+	h.waitDone()
+	if err := h.taskCtx("quiet").Err(); err == nil {
+		t.Error("a handler silent for 25s under a 20s stall timeout is still running: it holds a " +
+			"reservation and a lease the coordinator will keep believing, so the task cannot be " +
+			"reaped and cannot be placed anywhere else")
+	}
+	if err := h.taskCtx("chatty").Err(); err != nil {
+		t.Errorf("a handler that reported progress 10s ago was aborted under a 20s stall timeout: %v; "+
+			"a check that cannot tell a working handler from a wedged one destroys work instead of "+
+			"recovering it", err)
+	}
+
+	// The lease list is the half the coordinator acts on. Dropping the wedged
+	// attempt from the abort path but still renewing it would leave the row
+	// held by a worker that is no longer running it — worse than not checking
+	// at all, because now nothing is executing and nothing will reap.
+	got := renews()
+	if len(got) == 0 {
+		t.Fatal("no Renew reached the coordinator")
+	}
+	last := got[len(got)-1]
+	if len(last) != 1 || last[0] != "C" {
+		t.Errorf("the Renew after the stall asked to keep %v, want [C]: the stalled attempt must "+
+			"leave the renew list, or the coordinator holds the row for a worker that gave it up",
+			last)
+	}
+}
+
+// A stall timeout of zero is off, and it has to be the default: the check can
+// only judge a handler that reports, so any non-zero fleet-wide default would
+// abort every attempt whose adapter simply never calls ReportProgress — which
+// today is all of them but agentd. Off means a handler that never says a word
+// runs as long as its lease allows, exactly as before.
+func TestWithNoStallTimeoutASilentHandlerIsLeftAlone(t *testing.T) {
+	h := newHarness(t, oneCPU) // StallTimeout unset: the default
+	renews := h.renewLog()
+
+	base := time.Now()
+	h.setClock(base)
+	h.expect("silent", false)
+	if ack := h.assignLeased("T", "silent", 1, 0, time.Hour, 0); !ack.GetAccepted() {
+		t.Fatalf("assign refused: %v", ack.GetReason())
+	}
+	h.waitEntered("silent")
+
+	// Just short of lease_until. The lease is still the bound — RenewAll's
+	// expiry check is untouched by any of this — so the assertion is that
+	// silence alone did not shorten it.
+	h.setClock(base.Add(59 * time.Minute))
+	h.w.RenewAll(context.Background(), base.Add(59*time.Minute))
+
+	if err := h.taskCtx("silent").Err(); err != nil {
+		t.Errorf("a silent handler was aborted 59m into its 1h lease with no stall timeout set: %v; "+
+			"every adapter that does not report progress would lose its long tasks on upgrade", err)
+	}
+	got := renews()
+	if len(got) == 0 || len(got[len(got)-1]) != 1 {
+		t.Errorf("the last Renew asked to keep %v, want the one held lease", got)
+	}
+}
+
+// ReportProgress is the producer PROGRESS never had: the wire message, the
+// subject, the coordinator handler and the fenced store write have all been
+// built since R2, with nothing in production code calling them. It carries the
+// attempt's epoch because it is a worker-to-coordinator write like any other
+// and must be fenced on the same {task, epoch, worker} triple — a report from a
+// handler the reaper already took the task away from is a report about a dead
+// attempt and must not be recorded against the live one.
+func TestProgressIsReportedAgainstTheAttemptThatSentIt(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	progress := h.progressLog()
+	h.expect("work", false)
+	if ack := h.assignLeased("T", "work", 7, 0, time.Hour, 0); !ack.GetAccepted() {
+		t.Fatalf("assign refused: %v", ack.GetReason())
+	}
+	h.waitEntered("work")
+
+	ReportProgress(h.taskCtx("work"), 0.25, "quarter")
+
+	got := progress()
+	if len(got) != 1 {
+		t.Fatalf("the coordinator got %d progress reports, want 1", len(got))
+	}
+	p := got[0]
+	if p.GetTaskId() != "T" || p.GetEpoch() != 7 || p.GetWorkerId() != h.w.ID() {
+		t.Errorf("progress reported {task %q, epoch %d, worker %q}, want {T, 7, %s}: the coordinator "+
+			"fences this write on all three, so a wrong one is silently dropped",
+			p.GetTaskId(), p.GetEpoch(), p.GetWorkerId(), h.w.ID())
+	}
+	if p.GetFraction() != 0.25 || p.GetNote() != "quarter" {
+		t.Errorf("progress carried {%v, %q}, want {0.25, \"quarter\"}", p.GetFraction(), p.GetNote())
+	}
+
+	// A ctx with no attempt on it — a Command handler, or any plain context —
+	// has no lease for a report to be fenced on. It must be a no-op rather than
+	// a panic: this is exported, and an adapter shared between the task lane
+	// and the command lane would otherwise crash the worker on the second one.
+	ReportProgress(context.Background(), 1, "nowhere")
+	if len(progress()) != 1 {
+		t.Error("a progress report from a ctx with no attempt reached the coordinator")
+	}
 }

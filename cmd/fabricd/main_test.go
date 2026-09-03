@@ -344,3 +344,81 @@ func waitFile(t *testing.T, path string, exit <-chan error) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestStoppingAStandbyIsACleanExit is the mirror of
+// TestLosingLeadershipExitsTheProcess, and the two are one contract read in
+// both directions. That test pins the non-zero exit: a deposed coordinator
+// must look like a failure so `Restart=on-failure` brings it back
+// (deploy/systemd/fabricd.service). This one pins the zero: a fabricd that has
+// not yet taken leadership — every process for its first seconds, and a joiner
+// standing by on a healthy cell for as long as it stands by — must exit clean
+// when an operator stops it.
+//
+// It matters because the supervisor reads only the exit code. Reporting
+// failure for a deliberate stop puts the unit in `failed` after every ordinary
+// `systemctl stop`, so "is anything wrong on this node" answers yes for a
+// shutdown that went to plan — and the signal that a *real* deposed leader
+// gives is then indistinguishable from routine noise. This was live: the unit
+// file's own first run left fabricd-test in `failed` after a clean stop.
+func TestStoppingAStandbyIsACleanExit(t *testing.T) {
+	dir := t.TempDir()
+	port := freePort(t)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+
+	// The server the standby will join, and the holder of coord.home. The
+	// record outlives this test, so serve() below can never win the lease and
+	// stays in claimLeadership's retry loop — which is the standby state we
+	// are stopping it out of.
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: port,
+		StoreDir: filepath.Join(dir, "jetstream"),
+	})
+	if err != nil {
+		t.Fatalf("embedded bus: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	key := bus.KeyCoord("home")
+	held, _ := json.Marshal(bus.CellRecord{
+		Owner: "another-fabricd", Epoch: 3, Until: time.Now().Add(10 * time.Minute),
+	})
+	if _, err := b.Create(ctx, key, held); err != nil {
+		t.Fatalf("seeding the live owner's record: %v", err)
+	}
+
+	exit := make(chan error, 1)
+	go func() {
+		// A joiner (-nats), so it uses the server above rather than embedding
+		// a second one on the same port.
+		exit <- serve(ctx, stop, config{
+			db: filepath.Join(dir, "fabric.db"), natsURL: "nats://127.0.0.1:" + strconv.Itoa(port),
+			cell: "home", renew: 200 * time.Millisecond,
+		}, quiet())
+	}()
+
+	// Give it long enough to be standing by. Everything serve() does before
+	// claimLeadership — open the ledger, dial the bus — is milliseconds, and
+	// claimRetry is 500 ms, so a second in it is well past the first ErrHeld.
+	// An early exit here is its own failure: a standby that gives up is the
+	// bug TestClaimLeadershipWaitsOutADeadOwnersLease guards.
+	select {
+	case err := <-exit:
+		t.Fatalf("serve returned %v while coord.home was still held by a live owner; "+
+			"a standby is supposed to wait for the lease, not give up", err)
+	case <-time.After(time.Second):
+	}
+
+	stop() // the SIGTERM `systemctl stop` sends
+	select {
+	case err := <-exit:
+		if err != nil {
+			t.Fatalf("serve returned %v for a signalled standby, want nil: a supervisor reads only the "+
+				"exit code, and a non-zero one leaves the unit in `failed` after every deliberate stop, "+
+				"which is exactly the state a genuinely deposed coordinator has to be distinguishable from",
+				err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("a signalled standby never exited; `systemctl stop` would block until TimeoutStopSec ran out and SIGKILLed it")
+	}
+}
