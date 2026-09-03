@@ -203,7 +203,7 @@ func run() error {
 	host, _ := os.Hostname()
 	var (
 		url      = flag.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
-		node     = flag.String("node", host, "node name; the worker id is <node>/<boot>")
+		node     = flag.String("node", host, "node name; the worker id is <node>.<boot>")
 		cellN    = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds    = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
 		names    = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai)")

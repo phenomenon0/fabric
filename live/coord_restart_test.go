@@ -461,13 +461,34 @@ func (rc *restartFleet) awaitAdvertAfter(t *testing.T, node string, after time.T
 // these tasks. A historical read, not a poll: called after the batch has
 // already drained, to ask whether this node's backlog was ever handed to it
 // under the new coord_epoch.
+//
+// "On this node" is decided in Go by workerNode, not by a SQL LIKE. The pattern
+// this carried, `<node>/%`, outlived §5.2's separator change and then matched
+// nothing for any node, so the count came back 0 whatever the fleet had done and
+// every caller read that as a failure to place. `<node>.%` would be wrong the
+// other way: it also matches pi.local's workers. One definition of "on this
+// node", in workerNode, which has a test that runs without hardware.
 func (rc *restartFleet) assignedSince(t *testing.T, ids []fabric.TaskID, node string, after time.Time) int {
 	t.Helper()
 	in, args := inClause(ids)
-	args = append(args, after.UnixMilli(), node+"/%")
-	var n int
-	if err := rc.db.QueryRow(`SELECT count(*) FROM task_events WHERE task_id IN `+in+
-		` AND type='ASSIGNED' AND ts >= ? AND json_extract(payload_json,'$.worker') LIKE ?`, args...).Scan(&n); err != nil {
+	args = append(args, after.UnixMilli())
+	rows, err := rc.db.Query(`SELECT coalesce(json_extract(payload_json,'$.worker'),'') FROM task_events `+
+		`WHERE task_id IN `+in+` AND type='ASSIGNED' AND ts >= ?`, args...)
+	if err != nil {
+		t.Fatalf("counting post-restart assigns on %s: %v", node, err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var worker string
+		if err := rows.Scan(&worker); err != nil {
+			t.Fatalf("counting post-restart assigns on %s: %v", node, err)
+		}
+		if workerNode(worker) == node {
+			n++
+		}
+	}
+	if err := rows.Err(); err != nil {
 		t.Fatalf("counting post-restart assigns on %s: %v", node, err)
 	}
 	return n

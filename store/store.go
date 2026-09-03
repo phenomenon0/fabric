@@ -278,7 +278,7 @@ func (s *Store) DeleteWorker(id string) error {
 // that does not depend on the transport: a NATS bucket TTL expiry arrives as
 // nothing at all (no delete marker), so without this the table would keep one
 // permanent row per process start — every restart mints a new worker_id
-// (<node>/<boot_id>) — and every placement cycle would load, unmarshal and
+// (<node>.<boot_id>) — and every placement cycle would load, unmarshal and
 // filter all of them forever. §5.2 makes workers durability class C: rebuilt
 // from heartbeats, so nothing is lost by forgetting one.
 func (s *Store) PruneWorkers(before time.Time) (int64, error) {

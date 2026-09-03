@@ -253,7 +253,7 @@ func (x *Capability) GetCost() *Cost {
 
 type Advert struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	WorkerId       string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"` // "<node>/<boot_id>"
+	WorkerId       string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"` // "<node>.<boot_id>"
 	Node           string                 `protobuf:"bytes,2,opt,name=node" json:"node,omitempty"`
 	BootId         string                 `protobuf:"bytes,3,opt,name=boot_id,json=bootId" json:"boot_id,omitempty"` // new per process start; invalidates every reservation
 	Build          string                 `protobuf:"bytes,4,opt,name=build" json:"build,omitempty"`                 // git describe of the worker binary

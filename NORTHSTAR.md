@@ -53,10 +53,12 @@ Each assertion must fail when its guarantee is deleted (house rule, §21).
 
 ## Decisions phase 5 must make (first two dominate the first commits)
 
-1. **Single source of durable truth for a run** — runlog *is* the ledger, or a
-   snapshot Object shipped behind it. Decided from a failure-mode dossier, not
-   taste. House rule: two durable truths about one run is a bug waiting to
-   happen.
+1. **Single source of durable truth for a run** — ~~runlog *is* the ledger, or a
+   snapshot Object shipped behind it~~. **Decided: the runlog is the ledger; a
+   snapshot is an advisory acceleration and may be lost.** House rule held: two
+   durable truths about one run is a bug waiting to happen. Ratified in
+   BLUEPRINT §21, 2026-09-03, against code that already implemented it — with
+   the consequence that replay length is the RTO.
 2. **Resume teeth** — "pass unchanged" means resume on another node; the gate
    above is the test of it.
 3. **Streaming's home** — Command-with-stream vs `Stream` vs task-events. In

@@ -895,7 +895,7 @@ func (q *quad) probeOutcome(t *testing.T, id fabric.TaskID) probeOut {
 // still carries probe.echo — so after (c)'s restart this would otherwise return
 // from the corpse's row before the new process had even dialed NATS, and the
 // pinned Do in (d) would fail with NO_WORKER for what is only a startup race.
-// worker_id is "<node>/<boot_id>", so a new process is always a new id.
+// worker_id is "<node>.<boot_id>", so a new process is always a new id.
 func (q *quad) awaitProbe(t *testing.T, node, notWorker string, budget time.Duration, logs func() string) int64 {
 	t.Helper()
 	deadline := until(t, budget)

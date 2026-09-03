@@ -413,7 +413,7 @@ func (fl *fleet) crash(t *testing.T) {
 	fl.awaitRunning(t, ids, "", 3, 90*time.Second)
 
 	pid := fl.mac.Pid(t)
-	// The worker_id, not the node name: §5.2 makes it "<node>/<boot_id>" so a
+	// The worker_id, not the node name: §5.2 makes it "<node>.<boot_id>" so a
 	// restarted process is a different worker. Read before the kill, because
 	// after it the only trace of which process held these attempts is the
 	// ASSIGNED events it is named in.
@@ -1048,29 +1048,34 @@ func (fl *fleet) awaitRunning(t *testing.T, ids []fabric.TaskID, node string, n 
 // lease belongs to — so the per-node form joins. One reader rather than two:
 // "which of these is running right now" answered in two places is two
 // definitions of running, free to disagree the day one of them is changed.
+//
+// The join finds the worker; workerNode decides whether it is this node's. Not a
+// SQL LIKE: the `<node>/%` pattern here outlived §5.2's separator change and
+// matched nothing, which the two callers that pass a node read as "nothing was in
+// flight" — they went on asserting over an empty set instead of failing.
 func (fl *fleet) runningIDs(t *testing.T, ids []fabric.TaskID, node string) []fabric.TaskID {
 	t.Helper()
 	in, args := inClause(ids)
-	like := "%"
-	if node != "" {
-		like = node + "/%"
-	}
-	args = append(args, like)
-	rows, err := fl.db.Query(`SELECT t.task_id FROM tasks t JOIN task_events e
+	rows, err := fl.db.Query(`SELECT t.task_id, coalesce(json_extract(e.payload_json,'$.worker'),'') FROM tasks t JOIN task_events e
 		  ON e.task_id=t.task_id AND e.epoch=t.lease_epoch AND e.type='ASSIGNED'
-		WHERE t.task_id IN `+in+` AND t.state='running'
-		  AND json_extract(e.payload_json,'$.worker') LIKE ?`, args...)
+		WHERE t.task_id IN `+in+` AND t.state='running'`, args...)
 	if err != nil {
 		t.Fatalf("listing running tasks: %v", err)
 	}
 	defer rows.Close()
 	var out []fabric.TaskID
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, worker string
+		if err := rows.Scan(&id, &worker); err != nil {
 			t.Fatalf("listing running tasks: %v", err)
 		}
+		if node != "" && workerNode(worker) != node {
+			continue
+		}
 		out = append(out, fabric.TaskID(id))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("listing running tasks: %v", err)
 	}
 	return out
 }

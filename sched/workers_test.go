@@ -46,7 +46,7 @@ func (b *watchBus) gone(key string) {
 // arrives as an event, a TTL expiry arrives as nothing at all — and only the
 // second half is what actually happens in production, where a worker is killed
 // and its FABRIC_WORKERS key quietly ages out. Without the timed prune every
-// process start (each mints a new <node>/<boot> id) leaves a row behind that
+// process start (each mints a new <node>.<boot> id) leaves a row behind that
 // every placement cycle then loads and filters, for the life of the ledger.
 func TestWorkerRowsAreForgotten(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))

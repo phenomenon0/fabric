@@ -2215,3 +2215,137 @@ worker dark at startup, and that failure looks like nothing from the client.
 Mutation-verified three ways — drop the deny list and the admin test finds no
 violation; drop `$JS.ACK.>` and the ack raises one; restore `objectStore`'s
 unconditional create and the worker path fails on the spill.
+
+### 2026-09-03 — two more separator sites, in SQL, and the gate is green
+
+The row above fixed three `HasPrefix(w, node+"/")` sites and closed with "the
+live gate itself is still unrun since the separator landed." It has now been
+run, and it found two the sweep could not see: the separator was inside a SQL
+`LIKE` pattern, not a Go prefix test.
+
+| Site | Was | Consequence |
+|---|---|---|
+| `coord_restart_test.go` `assignedSince` | `node+"/%"` | count 0 for every node; `failover_test.go:134` and `coord_restart_test.go:106` fatal on it |
+| `two_node_test.go` `runningIDs` | `like = node + "/%"` | empty for every node; `four_node_test.go`'s Pi unplug and freeze sub-tests assert over an empty in-flight set and pass |
+
+The two failure modes are the point. `assignedSince` fails **loud** — the
+standby had taken over and resumed placement, `awaitEvent` proved it on the line
+above, and the count still came back 0, so `TestFailover` died at 41.8s reading
+a working fence as a broken one. `runningIDs` fails **vacuous**: "which of these
+was running on the node I am about to kill" answered with nothing, so the reap
+assertions had nothing to judge and reported success. Same bug, opposite
+symptoms, and the vacuous one is the more expensive.
+
+Neither is now expressed in SQL. Both select the worker and ask
+`workerNode(w) == node` in Go — the one definition, the one with an untagged
+test. A `LIKE '<node>.%'` repair was available and is wrong for the reason the
+old prefix test was wrong: it also matches `pi.local`.
+
+**Gate, warmed, all four hosts up** (`go test -race -tags live -count=1
+-timeout 25m ./live/...`, 766.3s, PASS):
+
+| | | |
+|---|---|---|
+| `TestCoordRestart` | 151.5s | recovery 25.1s, 8/60 re-run against 8 in flight at kill |
+| `TestFailover` | 138.2s | was 141.4s at `a680a65`, 41.8s fatal before this fix |
+| `TestFourNodes` | 229.5s | unplug: **4 in flight on pi**, 4 reaped at 31.7s, 4/4 finished elsewhere, one COMPLETED each; freeze: 2 in flight, 2 reaped |
+| `TestTwoNodes` | 246.2s | crash: 20/20 survived, 4 reaped of the 4 in flight; stall: 4 and 4 |
+| `TestWorkerNodeNamesTheMachineAndOnlyIt` | 0.00s | the untagged guard |
+
+Every "N in flight" above was 0 before this commit. Those are the two chaos
+cases that matter most — kill a worker mid-job, sever a node mid-job — and the
+suite has been reporting them green while measuring nothing since `e43cf5c`.
+
+One environment note, because it cost the previous run three of four tests: an
+orphaned `fabric-worker` from a run 13h47m earlier was still alive on
+`fedora-1`, pointing at a coordinator long dead. `MustIdle` catches it and says
+so; nothing reaps it, because nothing supervises a worker — which is its own
+row, below.
+
+### 2026-09-03 — NORTHSTAR decision #1, ratified: the runlog is the ledger
+
+The decision has been made in code for three commits and never written down.
+`adapters/agentd/store.go` — `SaveSnapshot` returns nil having stored nothing,
+`LoadLatestSnapshot` says "none", both with the reason in the doc comment:
+*replay from the ledger covers [afterSeq+1..], so a dropped snapshot loses
+nothing*. Both `CheckpointStepInterval: 1` call sites carry
+`// advisory; LedgerStore drops snapshots`. This row ratifies that as the answer
+to NORTHSTAR's first open decision: **runlog *is* the ledger.** A snapshot may
+exist as an acceleration (C7's ObjectRef fast path) and may be lost without
+consequence; the journal is the only durable truth about a run, which is the
+house rule — two durable truths about one run is a bug waiting to happen.
+
+The decision was tested against an external field list (a survival-core design
+note for fleets of this size: what an agent must persist to continue on another
+machine after an abrupt stop). Seven of its eight items fabric already holds,
+and holds *by replay* rather than by snapshot:
+
+| Must survive | Where it lives |
+|---|---|
+| last applied sequence | `task_events.seq`, per task and gapless (`store/events.go`) |
+| completed tool-call receipts | `task_events` rows + `dedupe_key` |
+| idempotency keys | `llm:<step>`, `tool:<step>:<id>`, `approval:<requestID>` — keyed per *run*, not per attempt, so they survive an epoch change |
+| unverified effects | `Reap` routes a non-idempotent interrupted task to `blocked{INTERRUPTED_NON_IDEMPOTENT}` rather than re-placing it |
+| reserved resources | `tasks.reserved_json` |
+| pending plans | the journal |
+| compiled context / references | workspace `MANIFEST` rows into CAS |
+| durable state snapshot | deliberately absent — this row |
+
+**The consequence, which is the part worth recording.** If replay is the resume
+path then **replay length is the RTO**. Recovery time for a run is O(journal
+length), and `store/events.go` already admits the other half: `task_events` has
+no retention and nothing prunes it. Today that is a few rows per task on one
+box. It is a run that resumes slower every hour it has been alive, and there is
+no point at which it stops getting worse on its own.
+
+Two bounds, neither built here. **(1)** C7's fast path — compact a run's journal
+into a snapshot Object and read it as a starting point. Safe under this decision
+precisely because the snapshot stays advisory: the ledger remains authoritative,
+so losing it costs time and never correctness. **(2)** A retention policy on
+`task_events`, one DELETE against `finalized_at` on the reaper's cycle. (2) is
+smaller and bounds the table; (1) is what bounds a *single long-lived run*,
+which is the case that actually breaks. Do (1) when a run's replay is measurably
+slow, not before — the measurement does not exist yet, and that is the first
+thing to build.
+
+**And the term the RTO formula exposes that is not about replay at all:
+detection.** A resume path only helps once something decides the current attempt
+is dead. Fabric decides that from the lease, and the lease is renewed
+unconditionally on a timer (`worker/worker.go`) by a `Renew{worker_id, leases}`
+that carries no evidence of progress. The task lane's handler context is
+`context.WithCancel` (`worker.go:1131`) where the Command lane's is
+`context.WithTimeout` (`:475`). So a handler that is running but not advancing
+renews forever, holds its reservation forever, and no part of the system
+disagrees — the detection term is unbounded, and the fenced replay behind it
+never gets to run. `PROGRESS` is the shape of the answer and it is already
+built end to end — wire message, subject, coordinator handler, fenced store
+write — with **no producer anywhere in production code**; `UpdateRunProgress`
+is `unreadable`. The cheapest bound is a deadline on the task-lane handler
+context, mirroring the Command lane. Debt, named, not built.
+
+### 2026-09-03 — fabricd is written for a supervisor that does not exist
+
+`cmd/fabricd/main.go` exits **non-zero** when it loses the coordinator lease,
+and the comment says exactly why: *reporting success on the way out would let a
+supervisor treat it as a clean shutdown and not restart it.* There is no
+supervisor. No `*.service`, no `Restart=`, no `WatchdogSec`, no `sd_notify`
+anywhere in this repo. Workers start as `nohup ./fabric-worker &` over ssh from
+the live harness, and the only thing that has ever restarted a fabric process
+is a `t.Cleanup`.
+
+That is not a deployment nicety filed under §20. §21's failover row records that
+**the only thing which closes the op lane today is the leader exiting** — the op
+lane has no `coord_epoch`, so a deposed leader's in-flight ops are bounded by
+its own death and nothing else. The safety of that exit is therefore paid for by
+something bringing the process back, and nothing does. Half a mechanism fabric
+already ships is missing, and it is the half that lives outside the binary.
+
+Not built here — it is a unit file per host, not a code change, and it belongs
+with whatever installs the binaries. Recorded so the next person does not read
+that non-zero exit as defensive and leave it alone.
+
+The same absence explains the orphan in the row above: a worker whose
+coordinator died keeps running, holds its node's advert, and fails the next
+run's preflight. `MustIdle` names it and an operator clears it by hand. With a
+unit that is `Restart=on-failure` plus a coordinator it cannot reach, the worker
+would still be wrong — but it would be wrong loudly, on a timer, in a journal.

@@ -62,7 +62,7 @@ type Cost struct {
 // Estimate is what admission compares against MaxCost and the queue budget.
 func (c Cost) Estimate(units int64) int64 { return c.PerCall + c.PerUnit*units }
 
-// WorkerID is "<node>/<boot_id>": a changed boot_id is a different worker and
+// WorkerID is "<node>.<boot_id>": a changed boot_id is a different worker and
 // invalidates every reservation it held.
 type WorkerID string
 
