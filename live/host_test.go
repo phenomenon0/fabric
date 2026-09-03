@@ -383,6 +383,22 @@ func (h Host) MustIdle(t *testing.T) {
 	}
 }
 
+// workerSep is the separator in §5.2's worker id, and it is a const because
+// this suite reads that id in four places and only one of them can call a
+// helper: workerNode cuts on it, two SQL LIKEs must spell it because a query
+// cannot call a Go func, and assignedWorkers prefix-matches it in Go.
+//
+// The const exists because of how it drifted. e43cf5c changed the separator
+// from "/" to "." and fixed exactly the readers that were spelled
+// strings.SplitN(worker, "/", 2) -- by introducing workerNode -- and missed the
+// other three, which are string concatenations and so matched no grep for the
+// old split. The result was silent for hours: a node filter that matches
+// nothing does not fail, it reports "0 running" forever, so TestFourNodes'
+// unplug and freeze and every per-node assertion in this suite were asserting
+// over the empty set. Spelling the separator once is what makes the next change
+// to it a one-line change instead of a four-line one somebody finds three of.
+const workerSep = "."
+
 // workerNode is the node half of §5.2's worker id, "<node>.<boot_id>". It cuts
 // at the LAST dot, not the first: a node name may itself hold dots — the
 // default is os.Hostname, and this fleet's Mac answers "Depths-Mac-Studio.local"
@@ -390,7 +406,7 @@ func (h Host) MustIdle(t *testing.T) {
 // would report that node as "Depths-Mac-Studio" and quietly make every
 // per-node assertion in these tests about a machine that does not exist.
 func workerNode(worker string) string {
-	if i := strings.LastIndex(worker, "."); i >= 0 {
+	if i := strings.LastIndex(worker, workerSep); i >= 0 {
 		return worker[:i]
 	}
 	return worker

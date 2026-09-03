@@ -464,7 +464,7 @@ func (rc *restartFleet) awaitAdvertAfter(t *testing.T, node string, after time.T
 func (rc *restartFleet) assignedSince(t *testing.T, ids []fabric.TaskID, node string, after time.Time) int {
 	t.Helper()
 	in, args := inClause(ids)
-	args = append(args, after.UnixMilli(), node+"/%")
+	args = append(args, after.UnixMilli(), node+workerSep+"%")
 	var n int
 	if err := rc.db.QueryRow(`SELECT count(*) FROM task_events WHERE task_id IN `+in+
 		` AND type='ASSIGNED' AND ts >= ? AND json_extract(payload_json,'$.worker') LIKE ?`, args...).Scan(&n); err != nil {

@@ -413,7 +413,7 @@ func (fl *fleet) crash(t *testing.T) {
 	fl.awaitRunning(t, ids, "", 3, 90*time.Second)
 
 	pid := fl.mac.Pid(t)
-	// The worker_id, not the node name: §5.2 makes it "<node>/<boot_id>" so a
+	// The worker_id, not the node name: §5.2 makes it "<node>.<boot_id>" so a
 	// restarted process is a different worker. Read before the kill, because
 	// after it the only trace of which process held these attempts is the
 	// ASSIGNED events it is named in.
@@ -1053,7 +1053,7 @@ func (fl *fleet) runningIDs(t *testing.T, ids []fabric.TaskID, node string) []fa
 	in, args := inClause(ids)
 	like := "%"
 	if node != "" {
-		like = node + "/%"
+		like = node + workerSep + "%"
 	}
 	args = append(args, like)
 	rows, err := fl.db.Query(`SELECT t.task_id FROM tasks t JOIN task_events e
@@ -1094,7 +1094,7 @@ func (fl *fleet) assignedWorkers(t *testing.T, ids []fabric.TaskID, node string)
 		if err := rows.Scan(&w); err != nil {
 			t.Fatalf("listing assigned workers: %v", err)
 		}
-		if w.Valid && strings.HasPrefix(w.String, node+"/") {
+		if w.Valid && strings.HasPrefix(w.String, node+workerSep) {
 			out = append(out, w.String)
 		}
 	}
@@ -1238,11 +1238,11 @@ func (a *assignLog) since(t0 time.Time, workers []string) []assignRec {
 
 // sinceOn is the same question asked by node rather than by worker id, for a
 // caller that never saw the process and so cannot name its boot id: a worker id
-// is "<node>/<boot>".
+// is "<node>.<boot>".
 func (a *assignLog) sinceOn(t0 time.Time, nodes ...string) []assignRec {
 	return a.filter(t0, func(w string) bool {
 		for _, n := range nodes {
-			if strings.HasPrefix(w, n+"/") {
+			if strings.HasPrefix(w, n+workerSep) {
 				return true
 			}
 		}
