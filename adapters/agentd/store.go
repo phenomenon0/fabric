@@ -224,7 +224,12 @@ func (s *LedgerStore) GetRunStatus(runID facade.RunID) (string, error) {
 	return string(info.Status), nil
 }
 
-func (s *LedgerStore) ListRuns(status string, limit int) ([]facade.RunID, error) {
+// ListRuns returns whole run rows, not ids: agentd's own store reads them off
+// its `runs` table, which in fabric mode does not exist — the run's truth is
+// the task's event ledger and there is no cross-task index over it. Every
+// caller of this is a read lane (§17 row 5's C5), so it stays unreadable here
+// rather than being faked from a single attempt's journal.
+func (s *LedgerStore) ListRuns(status string, limit int) ([]*facade.RunInfo, error) {
 	return nil, s.unreadable("ListRuns")
 }
 
