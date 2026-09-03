@@ -610,6 +610,36 @@ func (w *Worker) setResult(ctx context.Context, c *fabricv0.Complete, out []byte
 	return nil
 }
 
+// JournalRunEvent appends one of an agentd run's semantic events to the task's
+// ledger (BLUEPRINT §17 row 5, NORTHSTAR.md single truth). It is the handler
+// half of the RunAppend op: the task id and lease epoch come from the
+// handler's own ctx (WithCallID/WithCallEpoch, §10), the worker id from the
+// worker that owns the attempt — never from the handler's guess — and the
+// coordinator fences the write on exactly that triple. Outside a task attempt
+// (a Command lane, a plain ctx) there is no task row to journal to, and the
+// call fails rather than pretending.
+//
+// The event type is the open task_events type column; payload is opaque JSON;
+// dedupeKey carries agentd's per-run key (llm:<step>, tool:<step>:<id>,
+// approval:<requestID>) so a re-delivery after a node change dedupes instead
+// of doubling the journal.
+func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) error {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	if w == nil {
+		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "worker.JournalRunEvent: ctx has no worker (not a task attempt?)"}}
+	}
+	id := CallID(ctx)
+	if id == "" {
+		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "worker.JournalRunEvent: ctx has no task id (Command lane has no task row)"}}
+	}
+	return w.call(ctx, bus.SubjRunAppend(w.cfg.Cell), &fabricv0.RunAppend{
+		TaskId: id, Epoch: CallEpoch(ctx), WorkerId: w.ID(),
+		Type: eventType, Payload: payload, DedupeKey: dedupeKey,
+	})
+}
+
 // Serve subscribes and heartbeats once, then returns; it does not block. The
 // first heartbeat is synchronous so a coordinator cycle that runs immediately
 // after Serve already sees this worker.

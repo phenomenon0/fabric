@@ -303,6 +303,7 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 		{bus.SubjStart(c.cell), c.onStart},
 		{bus.SubjComplete(c.cell), c.onComplete},
 		{bus.SubjProgress(c.cell), c.onProgress},
+		{bus.SubjRunAppend(c.cell), c.onRunAppend},
 	} {
 		h := b.h
 		s, err := c.bus.Subscribe(b.subject, "coordinator", func(m bus.Msg) {
@@ -426,6 +427,20 @@ func (c *Coordinator) wireError(err error) *fabricv0.Error {
 	// worker's side "the coordinator did not answer usefully" is exactly that,
 	// and it is retryable: the next renew or complete may well land.
 	return &fabricv0.Error{Code: "TIMEOUT", Retryable: true, Message: "coordinator: " + err.Error()}
+}
+
+// onRunAppend is §17 row 5's journal write: the worker's fenced RunAppend op
+// lands in the task's task_events ledger through store.AppendRunEvent, under
+// the same {task_id, lease_epoch, worker_id} fence as Start/Complete. The
+// agentd event vocabulary and per-run dedupe keys ride the open type column
+// and opaque payload_json (NORTHSTAR.md single truth).
+func (c *Coordinator) onRunAppend(data []byte) error {
+	var m fabricv0.RunAppend
+	if err := proto.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	return c.st.AppendRunEvent(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(),
+		m.GetType(), m.GetPayload(), m.GetDedupeKey())
 }
 
 func (c *Coordinator) onStart(data []byte) error {

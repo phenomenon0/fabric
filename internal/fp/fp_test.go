@@ -56,7 +56,12 @@ var frozen = []struct {
 	// subtracting the coordinator's clock from its own, which on a fleet whose
 	// smallest node is days out of sync is either no deadline at all or an
 	// instant one.
-	{&fabricv0.Assign{}, "fa741e353d33d13307ccc5e4e428242a4e3f0cbcbb31c89b25efd8caff501d3d"},
+	// Rotated by phase 5 C3: task.proto gained RunAppend, §17 row 5's fenced
+	// run-journal write (agentd's semantic events into the task's ledger).
+	// Additive — buf breaking passes against the old image — but the file's
+	// bytes moved, so every message whose closure contains task.proto moves
+	// with it.
+	{&fabricv0.Assign{}, "9b1aa45ae8292696ddcef58927588d17156d1e7afdd9bc9a7155649625c4017f"},
 	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
 }
 

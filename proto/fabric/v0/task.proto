@@ -130,3 +130,20 @@ message Progress {
   string note = 4;
   string worker_id = 5;  // fenced on {task_id, epoch, worker_id} like Complete
 }
+
+// RunAppend is §17 row 5's journal write (NORTHSTAR.md, single truth): the
+// fenced worker→coordinator statement an agentd runtime on the fabric uses to
+// append one of its run's semantic events to the task's ledger. It is fenced
+// on {task_id, lease_epoch, worker_id} like Start/Progress/Complete. The event
+// rides task_events.payload_json verbatim (type is the open TEXT column; the
+// payload is opaque JSON) and dedupe_key carries agentd's per-run key
+// (llm:<step>, tool:<step>:<id>, approval:<requestID>) so a resume at a new
+// epoch — a new attempt — replays and dedupes the rows the predecessor wrote.
+message RunAppend {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+  string type = 4;
+  string payload = 5;    // JSON, as agentd journals it; opaque to the ledger
+  string dedupe_key = 6; // "" = no dedupe; otherwise one row per (task, key)
+}

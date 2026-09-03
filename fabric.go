@@ -944,6 +944,16 @@ func Reject(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 	return f.translate(f.st.Reject(f.cfg.Now(), string(id), reason))
 }
 
+// JournalRunEvent is worker.JournalRunEvent re-exported for capability
+// handlers (BLUEPRINT §17 row 5, NORTHSTAR.md): append one of an agentd run's
+// semantic events to the running task's ledger. The task id and lease epoch
+// are read from the handler's ctx, the worker id from the worker that owns the
+// attempt — the coordinator fences the write on exactly that triple — so a
+// handler only ever journals to its own task, under its own lease.
+func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) error {
+	return worker.JournalRunEvent(ctx, eventType, payload, dedupeKey)
+}
+
 // ---- do ------------------------------------------------------------------
 
 // Do is a Command: §4's "synchronous, at-most-once, no queue, no lease". It is

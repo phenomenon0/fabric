@@ -1444,3 +1444,35 @@ Keyed by the dossier `.phase5-recon/03-gate-and-single-truth.md`; commits C2-C7
 (agentd importable + store interface, ledger-backed adapter with agentd's four
 resume/approval tests unchanged, fence/reap/approval semantics, `/runs` on the
 ledger, the two-node live gate, snapshot fast path) follow from here.
+
+### 2026-09-02 — owner: two steals from Cua Fleet (trycua/cua, Cyclops backend)
+
+Owner decision after reviewing [trycua/cua](https://github.com/trycua/cua) (the
+`@trycua` TTL-cleanup announcement, 2026-09-02): two of its ideas earn a row
+here; the rest of Cua is a different product (Kubernetes sandbox provisioning
+for computer-use agents — pools of VMs + Keycloak/OPA, Terraform provider) and
+is NOT a model change. These two land as additive rows on existing sections;
+nothing in §0–§20's frozen core is replaced.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §14 / §17 row 8 (auth, later) | bus auth = per-principal nkeys + least-privilege subjects (§9.4), identity checked against the connection | plus a **policy-decision layer in front of approvals/risk**, taken from Cyclops's authz shape: tenant/scope check (Rego-style rules over principal + capability + scope, not hand-rolled `if`s in handlers), and **every denial journaled as its own event row** (Cua: OPA evaluates access by user identity + namespace ownership, exports metrics; fabric: `authz` decisions keyed by principal + capability, denials → `task_events`) | Cua's fleet runs thousands of sandboxes with per-tenant isolation and its authz is a *declarative policy artifact* (`.rego`), not code — the same discipline fabric's frozen-wire philosophy wants for the moment a router/rented box/third-party node joins (§9.4's own trigger: "wrong the moment … a rented box … joins"). Steal the shape now while §9.4 is still deferred to phase 8: identity (nkey) stays the wire check, policy (who may Do/Submit what capability in what scope) becomes data an operator edits without recompiling. |
+| §5.3 REAP / §17 row 8 (later) | reap fires on **lease expiry and worker death** (crash → re-eligible ≤35 s); nothing reaps a task for being **too old** | add a **creation-age TTL** on Task/Queue: `Submit(..., TaskTTL(d))` or a queue-level default — the coordinator marks `EXPIRED_AGE` and reaps (fails or cancels) any task whose `created_at` passes the deadline regardless of state (pending/admitted/queued; leased tasks get a coordinated cancel via the existing §14 path) | Cua's exact announcement: "Set a creation-age TTL on a pool or claim, and Fleet deletes it automatically when the deadline arrives. Useful for CI, eval runs, and temporary agent workloads." Fabric's use case is identical: eval runs, model-download staging, one-shot crawls — work that must not linger in a queue for hours if the fleet was down when it was submitted. Reap-on-crash is a liveness fence; TTL is a **freshness fence**, and they compose (a stale queued eval must not be admitted at 3 AM onto a VRAM card the operator reserved for something else). |
+
+### 2026-09-02 — phase 5 commit 2 (`C3` write half: the run journals through the fence)
+
+§17 row 5's journal write is now a real worker→coordinator op, not a seam
+waiting to be used. `task.proto` gained `RunAppend` (task id, epoch, worker,
+type, payload, dedupe key) and `frozen.binpb` was re-recorded; the closure
+fingerprint rotated with the file's bytes and `internal/fp/fp_test.go` was
+updated in the same commit (Invariant IX). Additive — `buf breaking` passes
+against the old image.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §9.2 subject table | `…task.{start,renew,complete,progress}` | plus `…task.runappend` | A worker's run-journal write needs the same serialized, fenced statement path as every other op; a new subject is one binding, not a branch inside an existing one. |
+| §10 message list | `Cancel Start Renew RenewAck Complete Progress` | plus `RunAppend` | The single-truth decision needs a producer of agentd-vocabulary rows that the fence can vouch for: the coordinator executes `store.AppendRunEvent` (C1's seam) under {task_id, lease_epoch, worker_id}, exactly like Start/Progress/Complete. |
+| §17 row 5 handler lane | handlers had no way to journal their run's events | `worker.JournalRunEvent(ctx, type, payload, dedupeKey)` + `fabric.JournalRunEvent` re-export; the task id and epoch come from the handler's ctx (WithCallID/WithCallEpoch), the worker id from the worker that owns the attempt — never the handler's guess | A handler can only journal to its own task under its own lease; outside an attempt the call fails loudly. Pinned by `TestARunJournalsThroughTheFenceToItsTasksLedger`, which sends the same fact twice and asserts the dedupe index held over the real worker→coordinator path. |
+
+The read half (the loop's replay/dedupe lookups over the same lane) and the
+`adapters/agentd` embedding are C3's second half, to follow.
