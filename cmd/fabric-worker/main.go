@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
@@ -212,7 +213,12 @@ func run() error {
 		// Off by default, and it has to be: only a handler that calls
 		// fabric.ReportProgress can be judged silent, so a fleet-wide default
 		// would abort every attempt whose adapter simply never reports.
-		stall    = flag.Duration("stall-timeout", 0, "give up an attempt whose handler has reported no progress for this long; 0 disables")
+		stall = flag.Duration("stall-timeout", 0, "give up an attempt whose handler has reported no progress for this long; 0 disables")
+		// SIGTERM means stop taking work, not abandon what is running: see
+		// worker.Drain. Kept comfortably under systemd's 90 s default
+		// TimeoutStopSec, since a drain the supervisor SIGKILLs through is a
+		// drain that bought nothing.
+		drain    = flag.Duration("drain-timeout", 30*time.Second, "on SIGTERM, wait this long for in-flight attempts before shutting down; 0 shuts down immediately")
 		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
 		swapConf = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
 		oaiURL   = flag.String("openai.base", "", "OpenAI-compatible server base URL, e.g. http://127.0.0.1:8090")
@@ -268,7 +274,11 @@ func run() error {
 	// in a cell and it is fabricd's). Going through Open rather than
 	// worker.New is what gives the adapters a *fabric.Fabric to register
 	// against, and the worker its CAS for §11's spill.
-	f, err := fabric.Open(ctx, fabric.Config{
+	// Deliberately not ctx: cancelling the fabric ctx cancels every handler
+	// ctx with it, so passing the signal context here would make SIGTERM abort
+	// in-flight attempts before Drain ever ran. The shutdown path below is what
+	// stops this worker, in order — drain, then Close.
+	f, err := fabric.Open(context.WithoutCancel(ctx), fabric.Config{
 		Node: *node, Cell: *cellN, Bus: b, Resources: total,
 		MaxConcurrency: int(*maxc), StallTimeout: *stall, Log: log,
 	})
@@ -288,6 +298,16 @@ func run() error {
 	log.Info("fabric-worker: serving", "node", *node, "url", *url,
 		"adapters", strings.Join(chosen, ","), "resources", total)
 	<-ctx.Done()
+	if *drain > 0 {
+		log.Info("fabric-worker: draining", "timeout", drain.String())
+		// Not the signal ctx: it is already cancelled, and the drain has to
+		// outlive the signal that asked for it.
+		dctx, cancel := context.WithTimeout(context.Background(), *drain)
+		if err := f.Drain(dctx); err != nil {
+			log.Warn("fabric-worker: drain did not finish; in-flight attempts will be reaped", "err", err)
+		}
+		cancel()
+	}
 	log.Info("fabric-worker: stopping")
 	return nil
 }

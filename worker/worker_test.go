@@ -9,6 +9,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -1071,5 +1072,109 @@ func TestProgressIsReportedAgainstTheAttemptThatSentIt(t *testing.T) {
 	ReportProgress(context.Background(), 1, "nowhere")
 	if len(progress()) != 1 {
 		t.Error("a progress report from a ctx with no attempt reached the coordinator")
+	}
+}
+
+// TestADrainingWorkerFinishesWhatItHasAndRefusesWhatItDoesNot is the reason
+// drain exists at all.
+//
+// Close is the abrupt shutdown: it cancels every handler ctx, the attempt
+// fails, and Reap routes a non-idempotent one to `blocked` with
+// INTERRUPTED_NON_IDEMPOTENT rather than re-placing it, because nothing can
+// know how far its side effects got. That is right for a node that died and
+// wrong for `systemctl restart`, which would otherwise park one human-gated
+// task per in-flight attempt every time a node is upgraded — and this repo now
+// ships a unit file whose Restart= makes that a routine event.
+//
+// So drain has to do three separate things, and each of them is a way this can
+// be got wrong:
+//
+//   - It must not cancel what is running. A "drain" that cancels is Close with
+//     a longer name and buys nothing.
+//   - It must refuse new work locally. The advert is what §8 places against,
+//     but the advert is a heartbeat stale at best, so an Assign decided a moment
+//     before the drain is still in flight and only the refusal can catch it.
+//   - It must actually wait. A drain that returns immediately lets the caller
+//     reach Close while the handler is still going, which is the abrupt path
+//     again.
+func TestADrainingWorkerFinishesWhatItHasAndRefusesWhatItDoesNot(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 4000}) // room for more than one
+	h.expect("running", false)
+	h.expect("newcomer", false)
+
+	if ack := h.assign("t1", "running", 1, 1); !ack.GetAccepted() {
+		t.Fatalf("first assign refused: %s", ack.GetReason())
+	}
+	h.waitEntered("running")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	drained := make(chan error, 1)
+	go func() { drained <- h.w.Drain(ctx) }()
+
+	// It waits. If Drain returns here the caller goes straight to Close and the
+	// running handler is cancelled after all.
+	select {
+	case err := <-drained:
+		t.Fatalf("Drain returned while an attempt was still running (err=%v); the caller's next call is Close, "+
+			"which cancels it", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if !h.w.Advert().GetDraining() {
+		t.Error("advert does not say draining: the coordinator goes on scoring this worker as a placement " +
+			"target for as long as it takes to shut down")
+	}
+
+	// And it refuses. Retryably: nothing is wrong with the task, this node is
+	// leaving — a non-retryable refusal would fail the submitter's task over a
+	// planned restart.
+	ack := h.assign("t2", "newcomer", 1, 1)
+	if ack.GetAccepted() {
+		t.Error("a draining worker accepted new work; it will still be running when the process exits, " +
+			"and the attempt lands in blocked")
+	}
+	if !ack.GetError().GetRetryable() {
+		t.Errorf("refusal is not retryable (code=%q): a planned restart would fail the task instead of "+
+			"moving it to another node", ack.GetError().GetCode())
+	}
+
+	// The running handler is untouched. This is the assertion that separates a
+	// drain from a Close.
+	if err := h.taskCtx("running").Err(); err != nil {
+		t.Errorf("drain cancelled the running handler's ctx (%v); that is Close, and it is what leaves a "+
+			"non-idempotent attempt blocked", err)
+	}
+
+	h.release("running")
+	h.waitDone()
+	select {
+	case err := <-drained:
+		if err != nil {
+			t.Errorf("Drain: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Drain never returned after the last attempt finished; the process would hang until its " +
+			"supervisor SIGKILLed it, which is the abrupt shutdown again")
+	}
+}
+
+// TestDrainGivesUpRatherThanHangingForever pins the deadline. A worker that
+// waits forever for a handler that never returns is a node that never restarts
+// — so there has to be a point at which Close's abrupt path is the right answer
+// after all, and the caller has to be told it was reached.
+func TestDrainGivesUpRatherThanHangingForever(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("stuck", true) // stubborn: ignores cancellation entirely
+	if ack := h.assign("t1", "stuck", 1, 1); !ack.GetAccepted() {
+		t.Fatalf("assign refused: %s", ack.GetReason())
+	}
+	h.waitEntered("stuck")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := h.w.Drain(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Drain err = %v, want DeadlineExceeded: a drain that cannot finish has to hand back to "+
+			"Close, or the supervisor's stop timeout SIGKILLs the process instead", err)
 	}
 }

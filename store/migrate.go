@@ -40,6 +40,9 @@ var alters = []string{
 	  revoked_at   INTEGER,
 	  PRIMARY KEY (run_id, key_name)
 	) STRICT`,
+	// The retention sweep's index (PruneEvents). An index, not a column, so
+	// the CREATE is unconditional and IF NOT EXISTS does the idempotence.
+	`CREATE INDEX IF NOT EXISTS tasks_finalized ON tasks(finalized_at) WHERE finalized_at IS NOT NULL`,
 }
 
 func migrate(db *sql.DB) error {

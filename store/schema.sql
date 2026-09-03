@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS queues (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS workers (
-  worker_id         TEXT PRIMARY KEY,   -- "<node>/<boot_id>"
+  worker_id         TEXT PRIMARY KEY,   -- "<node>.<boot_id>"
   node              TEXT NOT NULL,
   boot_id           TEXT NOT NULL,
   advert            BLOB NOT NULL,      -- proto Advert (caps + resources)
@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem  ON tasks(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tasks_fetch ON tasks(state, queue_id, priority DESC, not_before, created_at);  -- River's fetch index
 CREATE INDEX IF NOT EXISTS tasks_lease ON tasks(lease_until) WHERE state IN ('leased','running');
+-- The retention sweep's index. Partial, on the same predicate PruneEvents uses:
+-- only a finalized task is prunable, and that is a small fraction of a live
+-- table, so the index stays small and the sweep never scans a running row.
+CREATE INDEX IF NOT EXISTS tasks_finalized ON tasks(finalized_at) WHERE finalized_at IS NOT NULL;
 
 -- append-only, epoch-stamped; same dedupe trick as agentd idx_events_dedupe
 CREATE TABLE IF NOT EXISTS task_events (

@@ -28,5 +28,12 @@ ExecStart=/usr/local/bin/fabric-worker $FABRIC_WORKER_ARGS
 Restart=always
 RestartSec=5
 
+# Longer than the worker's own -drain-timeout (30 s by default), because
+# systemd SIGKILLs at this deadline and a drain that gets SIGKILLed through is
+# a drain that bought nothing: the handlers die anyway and every non-idempotent
+# attempt in flight lands in `blocked` needing a human. Raise both together if
+# this fleet's tasks are longer than that.
+TimeoutStopSec=60
+
 [Install]
 WantedBy=multi-user.target

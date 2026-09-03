@@ -71,6 +71,12 @@ type Config struct {
 	Interval   time.Duration
 	CoordEpoch uint64
 	Log        *slog.Logger
+
+	// EventRetention is how long a finalized task's journal is kept. Zero —
+	// the default — keeps it forever, which is what this coordinator did
+	// before the knob existed, and is the only safe default: how long an
+	// operator must retain an audit trail is their policy, not this code's.
+	EventRetention time.Duration
 }
 
 type Coordinator struct {
@@ -80,6 +86,7 @@ type Coordinator struct {
 	now   func() time.Time
 	every time.Duration
 	epoch uint64
+	keep  time.Duration
 	log   *slog.Logger
 
 	// inbound serialises every worker-originated write onto the cycle
@@ -128,7 +135,7 @@ func New(cfg Config) *Coordinator {
 	}
 	return &Coordinator{
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
-		every: cfg.Interval, epoch: cfg.CoordEpoch, log: cfg.Log,
+		every: cfg.Interval, epoch: cfg.CoordEpoch, keep: cfg.EventRetention, log: cfg.Log,
 		inbound: make(chan func()),
 		cycles:  make(chan chan error),
 		stopped: make(chan struct{}),
@@ -280,6 +287,18 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 		fail("prune workers", err)
 	} else if n > 0 {
 		c.log.Info("fabric/sched: forgot silent workers", "n", n)
+	}
+	// Retention, on the same cycle as the reaper and for the same reason: it is
+	// a set-based DELETE in the store, so the coordinator never holds a list of
+	// rows that can disagree with the table. Zero is off, and off is the
+	// default — see Config.EventRetention.
+	if c.keep > 0 {
+		if n, err := c.st.PruneEvents(now.Add(-c.keep)); err != nil {
+			fail("prune events", err)
+		} else if n > 0 {
+			c.log.Info("fabric/sched: pruned journal rows of finalized tasks",
+				"n", n, "older_than", c.keep.String())
+		}
 	}
 	// Wake this process's watchers once a cycle whatever happened above. Watch
 	// follows the journal on an in-process notification, so a row written by a

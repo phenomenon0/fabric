@@ -302,6 +302,20 @@ func objectBus(b bus.Bus) bus.Bus {
 	return b
 }
 
+// Drain stops this process taking new work and waits for what it is already
+// running, so a planned restart does not park a human-gated `blocked` task per
+// in-flight attempt. See worker.Drain. ctx is the deadline; Close is still what
+// actually shuts down, and is safe to call after a drain that timed out.
+//
+// A no-op on a Fabric with no worker — an embedder that only submits has
+// nothing to drain.
+func (f *Fabric) Drain(ctx context.Context) error {
+	if f.w == nil {
+		return nil
+	}
+	return f.w.Drain(ctx)
+}
+
 func (f *Fabric) Close() error {
 	f.cancel()
 	if f.w != nil {

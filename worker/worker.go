@@ -244,10 +244,13 @@ type Worker struct {
 
 	mu      sync.Mutex
 	serving bool
-	caps    []*fabricv0.Capability
-	hs      map[string]Handler
-	held    map[string]*attempt
-	cmds    map[string]bus.Sub
+	// draining is §6's advertised drain, set by Drain and cleared by nothing:
+	// a worker that has decided to go away does not change its mind, it exits.
+	draining bool
+	caps     []*fabricv0.Capability
+	hs       map[string]Handler
+	held     map[string]*attempt
+	cmds     map[string]bus.Sub
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -517,6 +520,7 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 func (w *Worker) Advert() *fabricv0.Advert {
 	w.mu.Lock()
 	caps := append([]*fabricv0.Capability(nil), w.caps...)
+	draining := w.draining
 	w.mu.Unlock()
 	return &fabricv0.Advert{
 		WorkerId: w.cfg.ID, Node: w.cfg.Node, BootId: w.cfg.BootID, Build: w.cfg.Build,
@@ -524,6 +528,7 @@ func (w *Worker) Advert() *fabricv0.Advert {
 		Free:           &fabricv0.Resources{Units: w.ledger.Free()},
 		Caps:           caps,
 		MaxConcurrency: w.cfg.MaxConcurrency,
+		Draining:       draining,
 		CasBloom:       w.casBloom(),
 	}
 }
@@ -865,6 +870,54 @@ func (w *Worker) loop() {
 	}
 }
 
+// Drain is the graceful half of shutdown, and it exists because the abrupt half
+// is expensive. Close cancels every handler ctx, so an attempt in flight fails;
+// Reap then routes a non-idempotent one to `blocked` with
+// INTERRUPTED_NON_IDEMPOTENT rather than re-placing it (§5.2), because nothing
+// can know how far its side effects got. That is the correct answer to a worker
+// that died — and the wrong price for `systemctl restart`, which is a thing an
+// operator does on purpose and which would otherwise park a human-gated task
+// per in-flight attempt every time a node is upgraded.
+//
+// Two things stop new work arriving, because one of them is always stale. The
+// advert carries draining so §8 skips this worker from the next cycle on
+// (sched/place.go), and onAssign refuses locally so an Assign already decided
+// against the previous advert is refused rather than accepted. The refusal is
+// retryable: nothing is wrong with the task.
+//
+// Then it waits for what is already held. ctx is the deadline and it belongs to
+// the caller — a drain that never finishes is a node that never restarts, so
+// there has to be a point at which Close's abrupt path is the right one after
+// all. Returns ctx.Err() when it runs out, with the attempts still held.
+func (w *Worker) Drain(ctx context.Context) error {
+	w.mu.Lock()
+	w.draining = true
+	w.mu.Unlock()
+	// Announced now rather than on the next tick: the heartbeat loop is what
+	// would otherwise carry it, and the caller draining this worker is usually
+	// the same signal that is about to stop that loop.
+	if err := w.Heartbeat(ctx, w.now()); err != nil {
+		w.log.Warn("fabric/worker: announcing drain", "err", err)
+	}
+	t := time.NewTicker(100 * time.Millisecond)
+	defer t.Stop()
+	for {
+		w.mu.Lock()
+		n := len(w.held)
+		w.mu.Unlock()
+		if n == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			w.log.Warn("fabric/worker: drain deadline passed with attempts still running",
+				"held", n, "err", ctx.Err())
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
 // Close stops the worker and waits for its in-flight handlers.
 func (w *Worker) Close() error {
 	if w.cancel != nil {
@@ -1140,6 +1193,7 @@ func (w *Worker) onAssign(m bus.Msg) {
 
 	w.mu.Lock()
 	h, known := w.hs[a.GetTask().GetCapability()]
+	draining := w.draining
 	w.mu.Unlock()
 
 	if a.GetCoordEpoch() < w.coordEpoch.Load() {
@@ -1161,6 +1215,13 @@ func (w *Worker) onAssign(m bus.Msg) {
 	// is then obeyed.
 	w.observeCoord(a.GetCoordEpoch())
 	switch {
+	case draining:
+		// The advert says so too, but the advert is a heartbeat stale at best:
+		// a coordinator that placed this task decided before this worker
+		// started draining, and the refusal is the only thing that can be
+		// current. Retryable — nothing is wrong with the task, this node is
+		// just leaving.
+		refuse(ack, "ADMISSION_REJECTED", true, "worker is draining")
 	case !known:
 		// The coordinator placed against an advert this worker no longer
 		// serves: the two disagree about what is here, which is what

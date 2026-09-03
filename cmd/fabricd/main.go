@@ -76,9 +76,15 @@ func run() error {
 		// the standby has taken over. 0 keeps cell.RenewEvery, which is what
 		// every deployment wants.
 		renew = flag.Duration("renew", 0, "how often to renew leadership; 0 means the §16 default")
+		// Replay is the resume path (runlog IS the ledger), so a task's journal
+		// length is its RTO — but only a FINALIZED task's journal is safe to
+		// drop, and after that the rows are audit trail, not recovery state.
+		// How long that trail must be kept is an operator's policy, so 0 (keep
+		// forever) stays the default and the sweep does not run at all.
+		keep = flag.Duration("event-retention", 0, "prune the journal of tasks finalized longer ago than this; 0 keeps every row")
 	)
 	flag.Parse()
-	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, natsURL: *natsURL, renew: *renew}
+	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, natsURL: *natsURL, renew: *renew, keep: *keep}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -101,6 +107,9 @@ type config struct {
 	// test sets it so a takeover is observed in milliseconds instead of a
 	// third of the lease.
 	renew time.Duration
+	// keep is how long a finalized task's journal is retained; 0 keeps it
+	// forever. See the -event-retention flag.
+	keep time.Duration
 }
 
 func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
@@ -182,7 +191,7 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 
 	co := sched.New(sched.Config{
 		Store: st, Bus: b, Cell: cfg.cell, Now: time.Now,
-		Interval: sched.CycleEvery, CoordEpoch: lease.Epoch(), Log: log,
+		Interval: sched.CycleEvery, CoordEpoch: lease.Epoch(), EventRetention: cfg.keep, Log: log,
 	})
 	if err := co.Start(ctx); err != nil {
 		return err

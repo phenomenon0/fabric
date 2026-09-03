@@ -39,11 +39,35 @@ func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payloa
 	return err
 }
 
-// ponytail: no retention. task_events grows forever — §5.2 gives it no TTL and
-// nothing in phase 1 prunes it, which is fine while the journal is a few rows
-// per task on one box and is not fine once this coordinator has run for a year.
-// The prune is one DELETE against finalized_at older than a cutoff, on the same
-// cycle as the reaper; it needs a policy (§20) more than it needs code.
+// PruneEvents drops the journal of tasks finalized before `before`, and is the
+// retention §5.2 gives task_events none of. Without it the journal grows
+// forever: a few rows per task is nothing on one box for a week and is a table
+// nobody can query after a year of an agent fleet, because every task that ever
+// ran is still in it at full width.
+//
+// Only *finalized* rows go. That is what makes this safe rather than a policy
+// question about audit trails: replay is the resume path (BLUEPRINT §21, "the
+// runlog is the ledger"), so deleting the journal of a task that could still
+// resume would delete the run itself. A finalized task is one of succeeded,
+// failed or cancelled — the CHECK in §5.2 ties finalized_at to exactly those —
+// and none of them resume. `blocked`, which does resume once a human answers,
+// has finalized_at NULL and is never touched here.
+//
+// The task row stays. It holds the result a caller may still Await and the
+// state an operator may still ask about, and it is one row against a journal of
+// many; what grows without bound is the journal, and that is what this deletes.
+//
+// Off unless configured (sched.Config.EventRetention), because how long an
+// operator has to keep an audit trail is not a question this code can answer,
+// and answering it wrongly deletes evidence rather than leaking it.
+func (s *Store) PruneEvents(before time.Time) (int64, error) {
+	r, err := s.w.Exec(`DELETE FROM task_events WHERE task_id IN (
+		SELECT task_id FROM tasks WHERE finalized_at IS NOT NULL AND finalized_at < ?)`, ms(before))
+	if err != nil {
+		return 0, err
+	}
+	return r.RowsAffected()
+}
 
 // Events returns a task's journal rows after seq.
 func (s *Store) Events(id string, afterSeq uint64) ([]Event, error) {

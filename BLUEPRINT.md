@@ -2429,3 +2429,87 @@ placement, lease and the fence, and reads the `PROGRESS` rows back out of
 Still open, unchanged: the op-lane epoch fence (spec debt by decision), the
 unbounded replay length that is the other half of the RTO, and `task_events`
 retention.
+
+### 2026-09-03 — replay length is the RTO, and now it has a bound
+
+"NORTHSTAR decision #1, ratified" above named the consequence that ratification
+carries: replay is the resume path, so a task's journal length *is* its recovery
+time, and `task_events` had no retention at all. Self-documented at
+`store/events.go` and left there.
+
+`Store.PruneEvents(before)` is the whole of it — one set-based `DELETE` over the
+journal of tasks whose `finalized_at` is non-NULL and older than the cutoff,
+with a partial index (`tasks_finalized`) on exactly that predicate so the sweep
+never walks a running row. `sched.Config.EventRetention` calls it once per
+coordinator cycle beside the worker reaper, and `fabricd -event-retention`
+exposes it.
+
+**Only finalized rows go, and that is the entire design.** A finalized task is
+one of succeeded, failed or cancelled — §5.2's CHECK ties `finalized_at` to
+exactly those — and none of them resume. `blocked` is the case that proves the
+predicate is load-bearing: it looks finished, holds no lease, and can sit for
+days waiting on a human, but it resumes by replay the moment the human answers,
+so its journal is live state, not audit trail. Deleting it deletes the run, and
+the resumed attempt redoes every effect the first one already committed. The
+task row itself always stays: it holds the result a caller may still Await, and
+it is one row against a journal of many — what grows without bound is the
+journal, and that is the only thing this removes.
+
+**Zero is the default and means keep forever.** How long an operator must retain
+an audit trail is not a question this code can answer, and answering it wrongly
+deletes evidence rather than leaking it — so an unset duration does not run the
+sweep at all, and `TestTheSweepOnlyRunsWhenAnOperatorAsksForIt` pins both halves
+of that. `TestPruningKeepsTheJournalOfEveryTaskThatCanStillResume` is the one a
+critic mutates: drop `finalized_at IS NOT NULL` from the DELETE and the blocked
+task's journal goes with it, which is precisely the loss that is silent in
+production.
+
+### 2026-09-03 — `draining` had four readers and no writer, and `systemctl stop` was the cost
+
+`Advert.draining` has been in the wire since §6, persisted by `store.SeeWorker`,
+and read by `sched/place.go` to skip a candidate. Nothing ever set it. Grep
+found four layers of plumbing and zero producers, and `fabric drain` did not
+exist.
+
+That was hygiene right up until "the supervisor now exists" shipped a systemd
+unit with `Restart=always`. `Close` is the abrupt shutdown — it cancels every handler ctx,
+the attempt fails, and `Reap` routes a **non-idempotent** one to `blocked` with
+`INTERRUPTED_NON_IDEMPOTENT` rather than re-placing it, because nothing can know
+how far its side effects got (§5.2). That is the correct answer to a node that
+died. It is the wrong price for a planned restart, which now happens on purpose,
+under a supervisor, on every upgrade — one human-gated task parked per in-flight
+attempt, per node, every time.
+
+`Worker.Drain(ctx)` is the graceful half: set the flag, announce it once, refuse
+new work, wait for what is held. Both refusals exist because either one alone is
+stale — the advert stops §8 scoring this worker from the next cycle on, and the
+local `onAssign` refusal catches the Assign that was already decided against the
+previous advert. The refusal is retryable: nothing is wrong with the task, this
+node is leaving. `ctx` is the deadline and it belongs to the caller, because a
+drain that never finishes is a node that never restarts;
+`fabric-worker -drain-timeout` defaults to 30 s and the unit file's
+`TimeoutStopSec=60` is set above it, since a drain systemd SIGKILLs through is a
+drain that bought nothing.
+
+Verified on real processes rather than only in the harness — fabricd, a worker,
+a 20 s `probe.echo` in flight, one real SIGTERM:
+
+| worker | SIGTERM mid-task | task outcome |
+|---|---|---|
+| `-drain-timeout 30s` | logged `draining`, stayed up 20 s more | **succeeded** |
+| `-drain-timeout 0` | logged `stopping` at once, `complete … err="context canceled"` | **failed**, `WORKER_LOST` |
+
+Three separate things can go wrong and each has its own assertion, all three
+mutation-checked: `TestADrainingWorkerFinishesWhatItHasAndRefusesWhatItDoesNot`
+(it must not cancel what is running — a drain that cancels is `Close` with a
+longer name; it must refuse retryably; it must actually wait, or the caller
+reaches `Close` while the handler is still going),
+`TestDrainGivesUpRatherThanHangingForever` (the deadline), and
+`TestADrainingWorkerReachesTheCoordinatorAsDraining` (the flag survives the
+heartbeat and the store round trip into the coordinator's view, which is the hop
+where losing it costs nothing visible).
+
+Still open, unchanged: the op-lane epoch fence (spec debt by decision), and the
+unbounded replay length itself — retention bounds the journal of tasks that are
+*over*, not the journal of one long-running agent, which is the compaction
+question the ratification row left ranked and deferred.
