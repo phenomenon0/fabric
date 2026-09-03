@@ -954,6 +954,15 @@ func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) 
 	return worker.JournalRunEvent(ctx, eventType, payload, dedupeKey)
 }
 
+// CallID re-exports worker.CallID: the task id of the attempt ctx belongs to,
+// or "" on a lane with no task row (a Command). A long-lived handler binds its
+// run's identity to it.
+func CallID(ctx context.Context) string { return worker.CallID(ctx) }
+
+// CallEpoch re-exports worker.CallEpoch: the lease epoch of the attempt ctx
+// belongs to, or 0 on a lane with no lease.
+func CallEpoch(ctx context.Context) uint64 { return worker.CallEpoch(ctx) }
+
 // ---- do ------------------------------------------------------------------
 
 // Do is a Command: §4's "synchronous, at-most-once, no queue, no lease". It is

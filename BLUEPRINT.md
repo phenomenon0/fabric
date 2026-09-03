@@ -1476,3 +1476,35 @@ against the old image.
 
 The read half (the loop's replay/dedupe lookups over the same lane) and the
 `adapters/agentd` embedding are C3's second half, to follow.
+
+### 2026-09-02 — phase 5 commit 3 (`C3` embed: an agentd runtime runs inside a fabric worker)
+
+The milestone's "agentd runtime runs inside a fabric worker" is now literally
+true in one process. `adapters/agentd` (new package, §18's row finally
+existing) hosts `agent.run`; `LedgerStore` implements the facade `RunStore`
+against the task's ledger — appends through the C3-write fence, the loop's
+lease calls answering "yes, we hold the task lease" because the task lease IS
+the run lease, snapshots advisory no-ops (C7 restores the fast path). The
+fabric module now `require`s `github.com/phenomenon0/agentd` with a local
+`replace` (the C2 import direction, made real).
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §15 adapter table | `agent.run` row without a package | `adapters/agentd` exists | §18's layout named it; the row needs code before the milestone row can be judged. |
+| §17 row 5 run identity | a run's id unspecified on the wire | the run IS the task: `RunID = task_id`, read from the handler ctx (fabric.CallID) | One durable identity — the task row and its journal are the run. CallID/CallEpoch re-exported on `fabric` so a handler can bind its run. |
+| §17 row 5 loop lease | (agentd's own lease machinery) | `LedgerStore.TryAcquireLease` returns true; Extend/Release no-op; FindRecoverableRuns empty | The run's lease IS the task's lease, which the fabric worker holds and renews on its own clock; agentd must not self-recover in fabric mode — the coordinator's reaper is the only re-placer. |
+| §17 row 5 journal writes | (C3 write half) | `LedgerStore.Append` marshals the event payload as agentd does and journals through `fabric.JournalRunEvent` with the event's per-run dedupe key | Single truth: the run's rows land in the task's task_events; re-delivered appends dedupe. |
+| §18 dependencies | fabric had no agentd dependency | `require github.com/phenomenon0/agentd` + `replace => ../agentd` | The C2 decision, executed: fabric hosts agentd through its public facade. |
+
+Pinned by `adapters/agentd/embed_test.go`: a real loop (fake LLM driving one
+tool step) runs inside an `agent.run` task, completes, and its journal —
+RUN_STARTED, two LLM_CALL_COMPLETED under llm:1/llm:2, one
+TOOL_CALL_COMPLETED, RUN_COMPLETED — is read back from the task's own
+task_events ledger through a second store pool. LLM calls = 2, tool effects =
+1.
+
+ponytail, disclosed: the RunStore read half (replay/dedupe/status lookups) is
+not wired — LedgerStore's reads fail loudly until C4 adds the read lane; a run
+here runs to completion in one attempt, and the four resume/approval milestone
+tests land with C4. Redaction of journal payloads (agentd's M3 redaction sits
+in its SQLite Append) is pending on this write path.
