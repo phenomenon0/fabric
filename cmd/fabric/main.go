@@ -60,9 +60,6 @@ func run() error {
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
 	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
-	// boot is the worker-id suffix enroll appends to the node name
-	// (cmd/fabric-worker: "the worker id is <node>/<boot>").
-	boot := fs.String("boot", "boot", "worker-id suffix enroll mints for (worker id <node>/<boot>)")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		fs.PrintDefaults()
@@ -83,7 +80,7 @@ func run() error {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: fabric enroll <node>")
 		}
-		p, err := enroll.CLI(args[1], *cellN, *boot, *db)
+		p, err := enroll.CLI(args[1], *cellN, *db)
 		if err != nil {
 			return err
 		}

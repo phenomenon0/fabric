@@ -945,7 +945,7 @@ func (fl *fleet) history(t *testing.T, id fabric.TaskID) (outcome, []byte) {
 	if !ok {
 		t.Fatalf("task %s completed at epoch %d with no ASSIGNED at that epoch", id, o.epoch)
 	}
-	o.node, o.assignedAt = strings.SplitN(a.worker, "/", 2)[0], a.ts
+	o.node, o.assignedAt = workerNode(a.worker), a.ts
 	if s, ok := started[o.epoch]; ok {
 		o.runMS = o.completedAt - s
 	}

@@ -195,10 +195,13 @@ func openBusOnly(t *testing.T, ctx context.Context, b bus.Bus, node string) *fab
 	return f
 }
 
-// §5.2: worker_id is "<node>/<boot_id>", not the node name. A restarted process
+// §5.2: worker_id is "<node>.<boot_id>", not the node name. A restarted process
 // is a different worker, so every lease and reservation the dead one held fails
 // the owner predicate instead of being inherited by whatever came up on the
-// same hostname.
+// same hostname. The separator is a dot because the id is the trailing part of
+// every subject this worker owns and §9.4 enrolls a node, not a boot: only a
+// dot puts the boot in a subject token of its own, so "<node>.*" is a
+// permission every boot of the node satisfies.
 func TestWorkerIDIsPerBootNotPerNode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -221,8 +224,8 @@ func TestWorkerIDIsPerBootNotPerNode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("status: %v", err)
 		}
-		if !strings.HasPrefix(string(st.Worker), "omen/") || len(st.Worker) <= len("omen/") {
-			t.Fatalf("worker = %q, want omen/<boot_id>", st.Worker)
+		if !strings.HasPrefix(string(st.Worker), "omen.") || len(st.Worker) <= len("omen.") {
+			t.Fatalf("worker = %q, want omen.<boot_id>", st.Worker)
 		}
 		ids[i] = st.Worker
 	}

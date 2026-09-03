@@ -12,21 +12,25 @@ import (
 // coordinator host, and the file is shipped to the node over ssh/Tailscale,
 // exactly §9.4's v0 trust rule.
 //
-// The worker id is <node>/<boot>, matching cmd/fabric-worker's default
-// derivation ("the worker id is <node>/<boot>"), so the minted permissions
-// name the id the worker will actually announce.
-func CLI(node, cell, boot, db string) (path string, err error) {
+// The minted worker id is "<node>.*", not one worker id: §5.2's id is
+// "<node>.<boot_id>" and the boot half is a ULID the worker process mints at
+// startup, so the id a worker will announce does not exist yet when an
+// operator enrolls its node — and it changes on every restart. The wildcard is
+// what makes the enrollment durable, and it is exactly as tight as the trust
+// boundary §9.4 actually has: the unit an operator enrolls is a machine, the
+// .creds file is shipped to that machine, and whatever holds it is that
+// machine. It still names one node's lanes and no other's — a `*` matches one
+// subject token, so node "pi" cannot reach "pi.local"'s lanes, let alone
+// another node's.
+func CLI(node, cell, db string) (path string, err error) {
 	if node == "" {
 		return "", errors.New("enroll: node name is required")
-	}
-	if boot == "" {
-		boot = "boot"
 	}
 	a, authDir, err := Host(db)
 	if err != nil {
 		return "", err
 	}
-	worker := node + "/" + boot
+	worker := node + ".*"
 	c, err := a.MintUser(worker, WorkerPermissions(cell, node, worker))
 	if err != nil {
 		return "", err

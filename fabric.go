@@ -152,13 +152,24 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 		}
 	}
 
-	// §5.2's worker_id is "<node>/<boot_id>", not the node name: a restarted
+	// §5.2's worker_id is "<node>.<boot_id>", not the node name: a restarted
 	// process is a different worker, and every reservation and lease the old
 	// one held has to fail the owner predicate rather than be inherited by
 	// whatever came up with the same hostname.
+	//
+	// The separator is a dot, and that is a §9.4 requirement rather than a
+	// spelling: the id is the trailing part of every subject and KV key this
+	// worker owns, an enrollment is per *node* — one .creds file shipped to one
+	// machine — and the boot half is a fresh ULID this process mints at startup,
+	// which no operator can name in advance. A NATS wildcard matches a whole
+	// token, so only a dot puts the boot in a token of its own and makes
+	// "<node>.*" a permission that every boot of this node satisfies. With a
+	// slash the boot sat inside the trailing token, no minted permission could
+	// ever match a live worker's lane, and `fabricd -auth` came up with a fleet
+	// that could not subscribe to its own assignments.
 	boot := store.NewID(cfg.Now())
 	f.w = worker.New(worker.Config{
-		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node + "/" + boot, Node: cfg.Node,
+		Bus: f.bus, Cell: cfg.Cell, ID: cfg.Node + "." + boot, Node: cfg.Node,
 		BootID: boot, Total: cfg.Resources, Objects: obj,
 		MaxConcurrency: uint32(cfg.MaxConcurrency),
 		// HeartbeatEvery, not RenewEvery: Interval drives both, and §6's advert

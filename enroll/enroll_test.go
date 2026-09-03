@@ -245,3 +245,60 @@ func eq(a, b []string) bool {
 	}
 	return true
 }
+
+// TestCLIMintsOneNodesEveryBoot pins the shape `fabric enroll` mints, which is
+// the one thing about §9.4 a unit test can check and a live fleet cannot tell
+// you until it is too late.
+//
+// The node token must be literal and the boot token must be a single-token
+// wildcard. Both halves are load-bearing and they fail in opposite directions.
+// A literal boot (what this used to mint, from a `-boot` flag defaulting to
+// "boot") matches no worker that ever runs: §5.2's id is "<node>.<boot_id>"
+// and the boot half is a ULID minted at process start, so the enrolled node
+// came up unable to subscribe to its own assignments — auth on, fleet dark.
+// A wildcard that swallowed the node instead, or a `>` in place of the `*`,
+// would mint a credential for lanes belonging to machines this operator never
+// enrolled, which is the least-privilege table §A.2.3 exists to be.
+func TestCLIMintsOneNodesEveryBoot(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "fabric.db")
+	path, err := CLI("pi", "home", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The shipped file, not a re-mint of the builder: what an operator hands a
+	// node is the only artifact that has to be right, and reading it back is
+	// what makes this fail if CLI stops asking for the wildcard.
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := jwt.ParseDecoratedJWT(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc, err := jwt.DecodeUserClaims(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Permissions{Subscribe: uc.Permissions.Sub.Allow, Publish: uc.Permissions.Pub.Allow}
+	for _, want := range []string{
+		"fabric.home.task.assign.pi.*",
+		"fabric.home.task.complete.pi.*",
+		"$KV.FABRIC_WORKERS.fabric.home.worker.pi.*",
+	} {
+		if !contains(p.Subscribe, want) && !contains(p.Publish, want) {
+			t.Errorf("enrolled node pi got no permission for %q; a worker on pi cannot use its own lane", want)
+		}
+	}
+	// The `*` is one token, so a node whose name has a dot of its own is a
+	// different machine and not a longer boot id. os.Hostname on this fleet's
+	// Mac answers "Depths-Mac-Studio.local", so this is a name that exists.
+	for _, leak := range []string{
+		"fabric.home.task.assign.pi.local.BOOT",
+		"fabric.home.task.complete.other.BOOT",
+	} {
+		if contains(p.Subscribe, leak) || contains(p.Publish, leak) {
+			t.Errorf("pi's enrollment names %q: it reaches a machine the operator never enrolled", leak)
+		}
+	}
+}

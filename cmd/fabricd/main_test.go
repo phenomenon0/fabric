@@ -247,7 +247,7 @@ func TestAuthTurnsTheEmbeddedServerOn(t *testing.T) {
 	}
 
 	// A worker enrolled against the same ledger dir, as an operator would.
-	creds, err := enroll.CLI("nodeA", "home", "boot", db)
+	creds, err := enroll.CLI("nodeA", "home", db)
 	if err != nil {
 		t.Fatalf("enroll: %v", err)
 	}
@@ -265,6 +265,42 @@ func TestAuthTurnsTheEmbeddedServerOn(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	defer wb.Close()
+
+	// Three: the enrolled worker can actually *serve*. Connecting is not
+	// serving, and for one release it was the whole of what this test checked —
+	// which is how the fleet shipped unable to work under the flag that was
+	// supposed to secure it. `fabric enroll` mints permissions for a worker id,
+	// §5.2's id is "<node>.<boot_id>", and the boot half is a ULID the worker
+	// process mints at startup: an operator enrolling a node cannot name it, so
+	// the enrollment covers every boot of the node ("nodeA.*") or it covers no
+	// live worker at all. The connection succeeds either way — the account is
+	// the same — and the refusals arrive asynchronously on the worker's error
+	// handler, so nothing short of watching for the advert catches it.
+	//
+	// The advert is the one assertion that covers all three subjects a worker
+	// needs: the KV key it announces on, and the assign and cancel lanes it
+	// subscribes before announcing.
+	f, err := fabric.Open(ctx, fabric.Config{Node: "nodeA", Cell: "home", Bus: wb, MaxConcurrency: 1, Log: quiet()})
+	if err != nil {
+		t.Fatalf("opening an enrolled worker: %v", err)
+	}
+	defer f.Close()
+
+	seen := make(chan string, 8)
+	sub, err := wb.Watch(bus.KeyWorkers("home"), func(key string, _ []byte, gone bool) {
+		if !gone {
+			seen <- key
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	select {
+	case <-seen:
+	case <-time.After(15 * time.Second):
+		t.Fatal("an enrolled worker never announced: its minted permissions do not cover the id it runs under")
+	}
 
 	// The server is demonstrably up and serving that account, so an anonymous
 	// connection failing now is a refusal, not a race with startup.

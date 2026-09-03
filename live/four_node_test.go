@@ -1001,7 +1001,7 @@ func (q *quad) occupancy(t *testing.T, ids []fabric.TaskID) (low, high map[strin
 				Worker string `json:"worker"`
 			}
 			if err := json.Unmarshal([]byte(payload.String), &p); err == nil {
-				open[k] = held{strings.SplitN(p.Worker, "/", 2)[0], ts}
+				open[k] = held{workerNode(p.Worker), ts}
 			}
 		case "COMPLETED", "FAILED", "LEASE_EXPIRED", "CANCELLED":
 			// No STARTED check: an attempt the worker ACKed and then never got

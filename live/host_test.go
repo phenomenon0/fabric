@@ -382,3 +382,16 @@ func (h Host) MustIdle(t *testing.T) {
 		t.Logf("%s: no other run's workers present", h.Addr)
 	}
 }
+
+// workerNode is the node half of §5.2's worker id, "<node>.<boot_id>". It cuts
+// at the LAST dot, not the first: a node name may itself hold dots — the
+// default is os.Hostname, and this fleet's Mac answers "Depths-Mac-Studio.local"
+// — while a boot id is a ULID, which never does. Splitting at the first dot
+// would report that node as "Depths-Mac-Studio" and quietly make every
+// per-node assertion in these tests about a machine that does not exist.
+func workerNode(worker string) string {
+	if i := strings.LastIndex(worker, "."); i >= 0 {
+		return worker[:i]
+	}
+	return worker
+}

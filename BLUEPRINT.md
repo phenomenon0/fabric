@@ -305,7 +305,7 @@ CREATE TABLE IF NOT EXISTS queues (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS workers (
-  worker_id         TEXT PRIMARY KEY,   -- "<node>/<boot_id>"
+  worker_id         TEXT PRIMARY KEY,   -- "<node>.<boot_id>" (dot: §A.2.3)
   node              TEXT NOT NULL,
   boot_id           TEXT NOT NULL,
   advert            BLOB NOT NULL,      -- proto Advert (caps + resources)
@@ -453,7 +453,7 @@ Postgres is the phase-8 driver swap; the statements above survive it unchanged e
 ```go
 // proto/fabric/v0/worker.proto
 message Advert {
-  string worker_id = 1;          // "<node>/<boot_id>"
+  string worker_id = 1;          // "<node>.<boot_id>" (dot: §A.2.3)
   string node = 2;
   string boot_id = 3;            // new per process start; a changed boot_id invalidates every reservation (ipad-lab rule)
   string build = 4;              // git describe of the worker binary
@@ -1020,7 +1020,11 @@ State lives in `<db-dir>/auth/`, every file `0600`: `operator.seed`, `system.see
 
 `Authority.MintUser(name, Permissions)` creates a user nkey, signs `UserClaims{Subject: userPub, Name: name}` with the **account** key, and attaches the permission allow lists. `Creds.File()` is `jwt.FormatUserConfig` — the canonical fenced-JWT-then-fenced-seed `.creds` bytes NATS clients read.
 
-`fabric enroll <node>` (`enroll.CLI`) is that plus the directory: load or mint the authority, sign a user named `<node>/<boot>` — the same id `cmd/fabric-worker` derives by default, so the minted permissions name the id the worker will actually announce — and write `auth/<node>.creds`. The file is then shipped to the node over ssh/Tailscale and passed as `-creds`.
+`fabric enroll <node>` (`enroll.CLI`) is that plus the directory: load or mint the authority, sign a user named `<node>.*` and write `auth/<node>.creds`. The file is then shipped to the node over ssh/Tailscale and passed as `-creds`.
+
+The minted id is a wildcard, and it has to be. §5.2's worker id is `<node>.<boot_id>` and the boot half is a ULID the worker process mints at startup, so the id a worker announces does not exist when its node is enrolled and changes on every restart — an enrollment either covers every boot of the node or covers no live worker at all. Hence the dot separator: a NATS wildcard matches one whole subject token, so only a dot puts the boot in a token of its own and makes `<node>.*` a permission every boot satisfies.
+
+That is not a widening of the trust boundary, it is a statement of it. §9.4 v0 enrolls a *machine*: one `.creds` file, shipped to one host over ssh, and whatever holds it is that host. The `*` is still one token, so node `pi` cannot reach `pi.local`'s lanes, let alone another node's. What the per-worker subject buys is unchanged — one node cannot forge another node's Complete (§A.3.2) — and the per-boot fence that the id's boot half exists for is not a bus permission at all: it is `lease_owner`/`lease_epoch` in the fenced statements, which a stale boot fails whether or not the server let the publish through.
 
 #### A.2.3 The permission tables
 
@@ -2069,3 +2073,58 @@ is a refusal and not a race with startup. Mutation-verified red both ways: drop
 mint a fresh authority instead of the host's and the enrolled worker gets
 `Authorization Violation` from its own coordinator. `TestAuthOnAJoinerIsRefused`
 pins the third.
+
+### 2026-09-03 — the worker id's separator is a dot, and an enrollment covers a node's every boot
+
+`fabricd -auth` landed the same day and was verified only in-process, where the
+tests mint credentials for a worker id they already hold. The first time a real
+fleet came up under it, the worker connected and then served nothing:
+
+```
+Permissions Violation for Subscription to "fabric.home.task.assign.omen/01M1MCVG49W803HYVPRRQQP7Y4"
+Permissions Violation for Subscription to "fabric.home.task.cancel.omen/01M1MCVG49W803HYVPRRQQP7Y4"
+Permissions Violation for Publish to "$KV.FABRIC_WORKERS.fabric.home.worker.omen/01M1MCVG49W803HYVPRRQQP7Y4"
+```
+
+`fabric enroll omen` had minted for `omen/boot`, from a `-boot` flag defaulting
+to the literal string. No worker is ever called that. §5.2's id is
+`<node>/<boot_id>` and the boot half is a ULID the process mints at startup, so
+the id is unknown when the node is enrolled and different after every restart —
+and the operator has no way to name it. The `-boot` flag was a placeholder for
+a value that cannot be supplied.
+
+The fix an enrollment needs is a wildcard over the boot, and NATS matches
+wildcards a whole token at a time. With a slash the boot sat *inside* the
+trailing token, so no minted permission could match a live worker: §9.4 was not
+merely untested end to end, it was unusable end to end. Hence the separator.
+
+| Was | Is | Why |
+|---|---|---|
+| worker id `<node>/<boot_id>` | `<node>.<boot_id>` | The id is the trailing part of every subject and KV key the worker owns. Only a dot puts the boot in a token of its own, which is what makes a per-node permission expressible. |
+| `enroll.CLI(node, cell, boot, db)` mints `<node>/<boot>` | `enroll.CLI(node, cell, db)` mints `<node>.*` | The unit an operator enrolls is a machine — one `.creds` file, shipped to one host. The boot is not something they can know. |
+| `fabric enroll -boot` | removed | It named a value no caller can supply; its default silently produced a credential no worker could use. |
+| `live/*_test.go` node extraction split the id at the first `/` | `workerNode` cuts at the last `.` | A node name may hold dots (`Depths-Mac-Studio.local`); a ULID never does, so the boot is always the last token. |
+
+**The trust boundary did not move.** `*` is one token: `pi` cannot reach
+`pi.local`'s lanes, let alone another node's, so §A.3.2's "one node cannot forge
+another's Complete" is untouched. And the per-boot fence the id's boot half
+exists for was never a bus permission — it is `lease_owner`/`lease_epoch` in the
+fenced statements, which a stale boot fails whether or not the server passed the
+publish.
+
+**Pinned by** `TestCLIMintsOneNodesEveryBoot` (reads the shipped `.creds` file,
+not a re-mint of the builder: asserts `<node>.*` is present for assign,
+complete and the advert key, and that `pi.local.<boot>` and `other.<boot>` are
+not) and by `TestAuthTurnsTheEmbeddedServerOn`, extended from "an enrolled
+worker connects" to "an enrolled worker announces". Connecting was never the
+guarantee — the account was always fine and the refusals arrive asynchronously
+on the worker's error handler, which is exactly why a connect-only assertion
+shipped a fleet that could not work. Mutation-verified: restore the literal
+boot and the enroll test names all three missing lanes while the fabricd test
+reproduces the original three violations verbatim.
+
+**Verified live**, which is what found it: `fabricd -auth` on a real ledger,
+`fabric enroll omen`, `fabric-worker -creds`, one `probe.echo` through the full
+lane — `SUBMITTED → ADMITTED → ASSIGNED (omen.01M1MD87CGVVWNZQ68KY9Z2AWA, coord
+epoch 1) → STARTED → COMPLETED`, no permission violation in either log, and an
+anonymous `fabric workers` refused with `Authorization Violation`.
