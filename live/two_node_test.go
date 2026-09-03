@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,11 +45,6 @@ const (
 	macAddr  = "depths-mac"
 	mlxURL   = "http://127.0.0.1:8090" // on the Mac only; it does not listen on the LAN
 	swapURL  = "http://127.0.0.1:8080" // llama-swap, on omen
-
-	// cellName is not "home": these tests start an embedded NATS server and a
-	// coordinator lease, and running them in the cell a real fabricd uses
-	// would have them fight over coord.home.
-	liveCell = "live"
 
 	// liveQueue is `agents` for its max_running of 8 (§7's table), which is two
 	// nodes' worth of the workers' default concurrency. `batch` caps at 2 and
@@ -125,21 +121,30 @@ func setup(t *testing.T) *fleet {
 	// Preflight. Each of these is a t.Fatal rather than a skip: the suite has
 	// exactly one job, and a green run that quietly checked nothing is worse
 	// than a red one.
-	if ln, err := net.Listen("tcp", "0.0.0.0:4222"); err != nil {
+	if ln, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(coordPort)); err != nil {
 		out, _ := exec.Command("ss", "-ltnp").CombinedOutput()
-		t.Fatalf("port 4222 is not free on omen, so this test's coordinator cannot listen: %v\nss -ltnp:\n%s", err, out)
+		t.Fatalf("port %d is not free on omen, so this test's coordinator cannot listen: %v\nss -ltnp:\n%s", coordPort, err, out)
 	} else {
 		ln.Close()
 	}
 	// depths-mac gets MustIdle; omen needs the same precondition and cannot get
 	// it from the port check above. A worker left behind by a previous run
-	// keeps its NATS connection to a coordinator that is gone, so 4222 is free,
-	// but it is still subscribed for node "omen" against the same cell and
-	// still holds a llama-swap slot — the next run then has two omen workers
-	// and the placement split it measures is meaningless.
-	if out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("omen already runs a fabric-worker this suite did not start, and it will answer for "+
-			"node omen in this run:\n%s\nstop it first: pkill -f fabric-worker-linux-amd64", out)
+	// keeps its NATS connection to a coordinator that is gone, so the port is
+	// free, but it is still subscribed for node "omen" against the same cell
+	// and still holds a llama-swap slot — the next run then has two omen
+	// workers and the placement split it measures is meaningless.
+	//
+	// The pattern is this run's own binary name, so a worker belonging to a
+	// suite running beside this one does not trip it. That one is in its own
+	// cell and cannot answer for this run's node omen. It does share the GPU
+	// behind llama-swap, which is contention rather than incorrectness, and
+	// MustIdle logs the neighbours so the numbers below can be read for what
+	// they are.
+	omenPat := bracket(localBin("linux", "amd64"))
+	if out, _ := exec.Command("pgrep", "-fl", omenPat).CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("omen already runs a %s this suite did not start, and it will answer for "+
+			"node omen in this run:\n%s\nstop it first: pkill -f %s",
+			localBin("linux", "amd64"), out, localBin("linux", "amd64"))
 	}
 	out, err := exec.Command("curl", "-sf", "--max-time", "5", swapURL+"/running").CombinedOutput()
 	if err != nil {
@@ -166,15 +171,15 @@ func setup(t *testing.T) *fleet {
 	// One binary per node, built here. CGO_ENABLED=0 is not a preference: the
 	// Mac has no Go toolchain, so the only way a darwin/arm64 worker exists is
 	// cross-compilation, and cgo would make that need a cross linker.
-	macBin := build(t, "darwin", "arm64", filepath.Join(dir, "fabric-worker-darwin-arm64"))
-	omenBin := build(t, "linux", "amd64", filepath.Join(dir, "fabric-worker-linux-amd64"))
+	macBin := build(t, "darwin", "arm64", filepath.Join(dir, localBin("darwin", "arm64")))
+	omenBin := build(t, "linux", "amd64", filepath.Join(dir, localBin("linux", "amd64")))
 
 	b, err := natsbus.Open(ctx, natsbus.Config{
-		Cell: liveCell, Host: "0.0.0.0", Port: 4222,
+		Cell: liveCell, Host: "0.0.0.0", Port: coordPort,
 		StoreDir: filepath.Join(dir, "jetstream"),
 	})
 	if err != nil {
-		t.Fatalf("embedded NATS on 0.0.0.0:4222: %v", err)
+		t.Fatalf("embedded NATS on 0.0.0.0:%d: %v", coordPort, err)
 	}
 	dbPath := filepath.Join(dir, "fabric.db")
 	assigns := &assignLog{Handler: slog.Default().Handler(), rec: &assignRecs{}}
@@ -204,10 +209,10 @@ func setup(t *testing.T) *fleet {
 	// The same cleanliness assertion depths-mac gets, for omen. Registered
 	// before startLocal so it runs after startLocal's own SIGTERM: a worker
 	// that ignored the signal would hold a llama-swap slot and answer for node
-	// omen in the next run, where the port-4222 preflight still passes because
-	// the coordinator is the process that went away.
+	// omen in the next run, where the port preflight still passes because the
+	// coordinator is the process that went away.
 	t.Cleanup(func() {
-		out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput()
+		out, _ := exec.Command("pgrep", "-fl", omenPat).CombinedOutput()
 		if strings.TrimSpace(string(out)) != "" {
 			t.Errorf("omen still runs a worker this suite started:\n%s", out)
 		}
@@ -217,16 +222,16 @@ func setup(t *testing.T) *fleet {
 	// the adapter is allowed to book against it (§8.3 — capacity a node does
 	// not declare is capacity placement refuses to use).
 	startLocal(t, omenBin, fl.omenLog,
-		"-nats", "nats://"+omenAddr+":4222", "-cell", liveCell, "-node", "omen",
+		"-nats", coordURL(omenAddr), "-cell", liveCell, "-node", "omen",
 		"-adapters", "llamaswap", "-resources", "vram_bytes=24GiB")
 
 	fl.macArgs = []string{
-		"-nats", "nats://" + omenAddr + ":4222", "-cell", liveCell, "-node", "depths-mac",
+		"-nats", coordURL(omenAddr), "-cell", liveCell, "-node", "depths-mac",
 		"-adapters", "openai", "-openai.base", mlxURL, "-openai.server", "mlx",
 	}
 	mac.Send(t, macBin)
 	// Registered before Start so it also runs if Start itself fails halfway.
-	t.Cleanup(func() { mac.Stop(t); mac.Idle(t) })
+	t.Cleanup(func() { mac.Stop(t); mac.Idle(t); mac.Purge(t) })
 	mac.Start(t, fl.macArgs...)
 
 	// 15 s of real time each. Nothing below can be interpreted without them:

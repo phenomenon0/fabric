@@ -27,9 +27,18 @@ import (
 // remoteDir is the only directory these tests write to on a remote host, and
 // worker.log / worker.pid the only files in it besides the binary. Nothing
 // here ever touches a path outside it or a process it did not start.
-const (
-	remoteDir = "fabric"
-	remoteBin = "fabric-worker"
+//
+// Both carry runTag, which is what lets two suites share this fleet. They were
+// constants, and constants meant one run at a time: a second Send truncated the
+// first run's log and overwrote its binary, and a second Start overwrote
+// worker.pid — the only handle a run has on its own worker — so the first run's
+// cleanup killed the second run's worker. The tag is in the binary name and not
+// only in the path because the process name is what pgrep sees, and "is a
+// worker of *mine* still running" is a different question from "is any worker
+// running" the moment two stages run at once.
+var (
+	remoteDir = "fabric/run-" + runTag
+	remoteBin = "fabric-worker-" + runTag
 )
 
 // sshTimeout bounds a control command (start, signal, read the log). Generous
@@ -72,7 +81,8 @@ func (h Host) Run(t *testing.T, script string) string {
 	return out
 }
 
-// Send copies a locally built binary into ~/fabric and makes it executable.
+// Send copies a locally built binary into this run's remote dir and makes it
+// executable.
 func (h Host) Send(t *testing.T, local string) {
 	t.Helper()
 	// The log is truncated here and appended by every Start after it, so each
@@ -120,7 +130,7 @@ func (h Host) Start(t *testing.T, args ...string) int {
 	return pid
 }
 
-// Pid reads ~/fabric/worker.pid.
+// Pid reads this run's worker.pid.
 func (h Host) Pid(t *testing.T) int {
 	t.Helper()
 	n, err := strconv.Atoi(strings.TrimSpace(h.Run(t, "cat ~/"+remoteDir+"/worker.pid")))
@@ -245,7 +255,12 @@ func (h Host) Stop(t *testing.T) {
 	h.Try("rm -f ~/" + remoteDir + "/worker.pid")
 }
 
-// workers lists the fabric-workers running on the host.
+// workers lists the fabric-workers *this run* is responsible for on the host.
+//
+// The pattern is remoteBin, which carries runTag, so a worker belonging to a
+// suite running beside this one is deliberately not reported: this is the
+// answer to "did I leave a mess", and another run's live worker is not mine to
+// kill or to fail on.
 //
 // The bracket in the pattern keeps pgrep from matching the shell that carries
 // it: pgrep -f reads whole command lines, and the login shell's own argv
@@ -254,7 +269,20 @@ func (h Host) Stop(t *testing.T) {
 // empty answer, so a non-nil error means the ssh itself failed and is never
 // reported as a dirty host.
 func (h Host) workers() (string, error) {
-	out, err := h.Try("pgrep -fl '[f]abric-worker' || true")
+	out, err := h.Try("pgrep -fl '" + bracket(remoteBin) + "' || true")
+	return strings.TrimSpace(out), err
+}
+
+// otherWorkers lists fabric-workers on the host that belong to somebody else —
+// another run happening right now, or one that died without cleaning up.
+//
+// It exists to be logged, never to fail. When two stages share the fleet on
+// purpose the neighbours are the point, and a throughput or latency number
+// measured next to three other workers means something different from one
+// measured on an idle box. Printing who else was on the machine is what makes
+// the difference readable later instead of looking like noise.
+func (h Host) otherWorkers() (string, error) {
+	out, err := h.Try("pgrep -fl '" + bracket("fabric-worker") + "' | grep -v '" + runTag + "' || true")
 	return strings.TrimSpace(out), err
 }
 
@@ -272,16 +300,66 @@ func (h Host) Idle(t *testing.T) {
 	if out != "" {
 		t.Errorf("%s still runs a worker this suite started:\n%s", h.Addr, out)
 	}
+	// The second half of the load sample MustIdle starts. MustIdle runs during
+	// setup, before this run has started a worker anywhere — so when two suites
+	// launch together it truthfully reports "none" for a run that had a
+	// neighbour for its entire measured life, which reads as "this ran on an
+	// idle fleet" and is the opposite of the truth. One sample at each end
+	// brackets the run instead of describing an instant before it began.
+	if others, err := h.otherWorkers(); err != nil {
+		t.Errorf("%s: checking for workers of other runs: %v", h.Addr, err)
+	} else if others != "" {
+		t.Logf("%s: another run's workers were still on this host at cleanup:\n%s", h.Addr, others)
+	} else {
+		t.Logf("%s: no other run's workers at cleanup", h.Addr)
+	}
+}
+
+// Purge removes this run's directory once its workers are down.
+//
+// Under the old constant path every run reused ~/fabric and there was nothing
+// to clean up. A per-run directory holds a ~20 MB static binary, so leaving
+// them behind turns "runs are isolated" into "runs fill the Pi's card" — which
+// is interference with a slower fuse. It refuses to run while a worker of this
+// run is still alive, so a mis-ordered cleanup deletes a binary out from under
+// its own process loudly rather than silently, and it reports rather than
+// fatals for the same reason Idle does.
+func (h Host) Purge(t *testing.T) {
+	t.Helper()
+	if out, err := h.workers(); err != nil {
+		t.Errorf("%s: checking before purge: %v", h.Addr, err)
+		return
+	} else if out != "" {
+		t.Errorf("%s: refusing to remove ~/%s while this run's worker is still up:\n%s", h.Addr, remoteDir, out)
+		return
+	}
+	// Belt and braces on a path built from a tag: never let an empty or
+	// unexpected remoteDir turn this into an rm of the home directory.
+	if !strings.HasPrefix(remoteDir, "fabric/run-") {
+		t.Errorf("refusing to purge unexpected remote dir %q", remoteDir)
+		return
+	}
+	if _, err := h.Try("rm -rf ~/" + remoteDir); err != nil {
+		t.Errorf("%s: removing ~/%s: %v", h.Addr, remoteDir, err)
+	}
 }
 
 // MustIdle is Idle as a precondition, and it has to be fatal.
 //
-// A worker left behind by an earlier run is still dialing this cell and still
-// answering for this node. Start would overwrite worker.pid — the only handle
-// this suite has on the stranger — so it could neither be killed at cleanup nor
-// told apart from the one we started: two workers would answer for one node,
-// the crash sub-test would watch the survivor go on heartbeating for the node it
-// just killed, and the host would be left dirty.
+// A worker left behind by an earlier run under this run's own name is still
+// dialing this cell and still answering for this node. Start would overwrite
+// worker.pid — the only handle this suite has on the stranger — so it could
+// neither be killed at cleanup nor told apart from the one we started: two
+// workers would answer for one node, the crash sub-test would watch the
+// survivor go on heartbeating for the node it just killed, and the host would
+// be left dirty. Since runTag makes that name unique per process this should
+// now be unreachable, and it stays because "unreachable" is a claim about
+// runTag that is cheaper to assert than to trust.
+//
+// Workers belonging to *other* runs are logged and allowed. They cannot cause
+// the failure above — different binary, different pid file, different cell,
+// different embedded NATS — and refusing to start beside them is precisely the
+// behaviour that made parallel stages impossible.
 func (h Host) MustIdle(t *testing.T) {
 	t.Helper()
 	out, err := h.workers()
@@ -289,8 +367,18 @@ func (h Host) MustIdle(t *testing.T) {
 		t.Fatalf("%s: checking for leftover workers: %v", h.Addr, err)
 	}
 	if out != "" {
-		t.Fatalf("%s already runs a fabric-worker this suite did not start, and starting a second one "+
+		t.Fatalf("%s already runs a %s this suite did not start, and starting a second one "+
 			"would leave two workers answering for this node:\n%s\nkill it first: ssh %s 'kill <pid>'",
-			h.Addr, out, h.Addr)
+			h.Addr, remoteBin, out, h.Addr)
+	}
+	others, err := h.otherWorkers()
+	if err != nil {
+		t.Fatalf("%s: checking for workers of other runs: %v", h.Addr, err)
+	}
+	if others != "" {
+		t.Logf("%s: sharing this host with another run's workers, which is allowed — "+
+			"read any throughput number below as measured under this load:\n%s", h.Addr, others)
+	} else {
+		t.Logf("%s: no other run's workers present", h.Addr)
 	}
 }

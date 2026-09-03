@@ -1598,3 +1598,45 @@ re-run (the 8 that were running at kill time), the other 52 committed once.
 `TestCoordRestart` 141.60s, `TestFourNodes` 236.96s, `TestTwoNodes` 223.46s,
 all `PASS`, all three remote hosts confirmed clean of `fabric-worker`
 afterward.
+
+### 2026-09-03 — live harness: one run is no longer the only run
+
+Test harness only. No `.proto`, no package under `§18` outside `live/`, and no
+production code changed; `frozen.binpb` and every fingerprint stand.
+
+Every name this suite planted on a machine it does not own was a constant, so
+a second `go test -tags live` could not share the fleet with a first. That was
+invisible while the suite was the only thing on the fleet and became the
+blocker the moment stages were to be run in parallel — which is also the only
+way this fabric gets exercised under concurrent load at all.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| `live/` remote footprint | `remoteDir = "fabric"`, `remoteBin = "fabric-worker"`, both `const` | `fabric/run-<runTag>` and `fabric-worker-<runTag>`, where `runTag` is `<pid>-<3 random bytes>` per test process | A second run's `Send` truncated the first's `worker.log` and overwrote its binary, and its `Start` overwrote `worker.pid` — the only handle a run has on its own worker — so the *first* run's cleanup killed the *second* run's worker. The tag is in the binary name and not only the path because the process name is what `pgrep` reads. |
+| `Host.MustIdle` | fatal on any `fabric-worker` on the host | fatal on this run's own `remoteBin`; other runs' workers are logged, not refused | The stated reason for fatalling was "two workers would answer for one node". A concurrent run's worker is in its own cell on its own port and cannot answer for this run's node, so refusing to start beside it bought nothing and made parallel stages impossible. |
+| live coordinator port | `4222`, hardcoded in three files | one kernel-assigned `coordPort` per test process; `piNats`/`fedNats` became `coordURL(host)` | The port was the hardest blocker: the second run's own preflight found the first run's coordinator and fatally refused to start. Per process, not per test, keeps the dial-back addresses plain package-level values. |
+| local preflights | `pgrep -fl "[f]abric-worker-linux-amd64"`, `"[f]abricd"` | `bracket(localBin(goos, goarch))` and `bracket(coordName)`, both tagged | Same collision as `MustIdle`, on omen. |
+| `live` cell | `"live"` | `"live-<runTag>"` | Defence in depth only — each run already has its own embedded NATS and its own SQLite, so the cells never met. The tag makes that isolation readable in a log line instead of a property reconstructed from the topology. |
+| host cleanup | `Stop` + `Idle` | plus `Host.Purge`, which removes the run dir and refuses to run while that run's worker is still up | Per-run directories that are never removed leave a ~31 MB binary each on the Pi's card. Isolation that fills the disk is interference with a slower fuse. |
+| load reporting | n/a | `MustIdle` and `Idle` each log the *other* runs' workers on the host | A throughput number measured beside three other workers means something different from one measured on an idle box. Sampled at both ends, because the setup-time sample alone truthfully reports "none" for a run whose neighbour started moments later — which reads as "this ran on an idle fleet" and is the opposite of the truth. |
+
+Proven by running `TestTwoNodes` twice concurrently against the same fleet:
+both `PASS` (291.20s and 289.69s, against a 232.80s solo baseline — ~25%
+slower under 2× load), depths-mac carrying two distinct worker identities
+under two separate coordinators, and both hosts confirmed clean afterward.
+
+Two things the doubled load did *not* move, both worth recording:
+
+- **The reap margin is structural, not a load artifact.** First lease reaped
+  32.5s and 33.2s after the kill, against 32.9s solo — under §17 row 1's 35s
+  ceiling by 1.8–2.5s. It does not move because it is a timer
+  (`LeaseTTL` 30s + `CycleEvery` 5s), which is also exactly the ceiling. §17
+  row 1's criterion therefore has no engineering margin by construction, and
+  no recovery-time target is specified anywhere else in this document. Open.
+- **Assign refusals scale with contention, as §8.3 predicts.** 155 per run
+  against 115 solo. The two-sided reservation ledger re-checking `Fits` at
+  Assign is the intended behaviour under saturation, not a busy loop. Under
+  the doubled load the scheduler additionally logged three
+  `assign … err="context deadline exceeded"` retries for one task per run
+  before placing it — the retry path working against a genuinely saturated
+  Mac, and the first time it has been observed on real hardware.

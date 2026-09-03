@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,12 +35,8 @@ const (
 	// the point — one of the two round trips (d) measures is a 0.2 ms USB
 	// link and the other is Tailscale over wifi.
 	piAddr  = "jethrovic@10.55.0.1"
-	piNats  = "nats://10.55.0.4:4222"
 	piNode  = "pi"
 	fedAddr = "omen@fedora-1"
-	// fedora-1 reaches omen only on the tailnet: its LAN interface answers on a
-	// different sshd and has no route back here. Same address the Mac uses.
-	fedNats = "nats://" + omenAddr + ":4222"
 	// Its hostname is literally "fedora", so the node name is passed
 	// explicitly — a node called "fedora" in the ledger and "fedora-1" in every
 	// assertion is two names for one machine.
@@ -81,6 +78,20 @@ const (
 	// to be §8.3's reservation ledger, and if -max-concurrency were the lower
 	// of the two the test would be checking a flag instead.
 	workerConcurrency = 8
+)
+
+// piNats and fedNats are the addresses those two nodes dial back on. Vars
+// rather than consts only because the coordinator's port is now chosen per run;
+// the routes themselves are as fixed as ever. The Pi comes in over the USB
+// gadget link and not the tailnet — it has no route to omen's tailscale address
+// at all (§9.3's note about the island), and the gadget link is the point,
+// since one of the two round trips (d) measures is a 0.2 ms USB link and the
+// other is Tailscale over wifi. fedora-1 reaches omen only on the tailnet: its
+// LAN interface answers on a different sshd and has no route back here, so it
+// uses the same address the Mac does.
+var (
+	piNats  = coordURL("10.55.0.4")
+	fedNats = coordURL(omenAddr)
 )
 
 // quad is the four-node fleet. It embeds R1's two-node fleet rather than
@@ -136,15 +147,21 @@ func setup4(t *testing.T) *quad {
 
 	// Preflight, all of it fatal: a live test that quietly checked nothing is
 	// worse than a red one.
-	if ln, err := net.Listen("tcp", "0.0.0.0:4222"); err != nil {
+	if ln, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(coordPort)); err != nil {
 		out, _ := exec.Command("ss", "-ltnp").CombinedOutput()
-		t.Fatalf("port 4222 is not free on omen, so this test's coordinator cannot listen: %v\nss -ltnp:\n%s", err, out)
+		t.Fatalf("port %d is not free on omen, so this test's coordinator cannot listen: %v\nss -ltnp:\n%s", coordPort, err, out)
 	} else {
 		ln.Close()
 	}
-	if out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("omen already runs a fabric-worker this suite did not start, and it will answer for "+
-			"node omen in this run:\n%s\nstop it first: pkill -f fabric-worker-linux-amd64", out)
+	// Scoped to this run's binary name: a worker from a suite running beside
+	// this one lives in its own cell and cannot answer for this run's node
+	// omen, so refusing to start next to it would only make parallel stages
+	// impossible. MustIdle logs the neighbours on each remote host.
+	omenPat := bracket(localBin("linux", "amd64"))
+	if out, _ := exec.Command("pgrep", "-fl", omenPat).CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("omen already runs a %s this suite did not start, and it will answer for "+
+			"node omen in this run:\n%s\nstop it first: pkill -f %s",
+			localBin("linux", "amd64"), out, localBin("linux", "amd64"))
 	}
 	swap, err := exec.Command("curl", "-sf", "--max-time", "5", swapURL+"/running").CombinedOutput()
 	if err != nil {
@@ -167,9 +184,9 @@ func setup4(t *testing.T) *quad {
 	// one; the name is the one R1's preflight greps for, so a worker this suite
 	// leaks on omen is caught by the next test rather than silently answering
 	// for node omen in it.
-	omenBin := build(t, "linux", "amd64", filepath.Join(dir, "fabric-worker-linux-amd64"))
-	macBin := build(t, "darwin", "arm64", filepath.Join(dir, "fabric-worker-darwin-arm64"))
-	piBin := build(t, "linux", "arm64", filepath.Join(dir, "fabric-worker-linux-arm64"))
+	omenBin := build(t, "linux", "amd64", filepath.Join(dir, localBin("linux", "amd64")))
+	macBin := build(t, "darwin", "arm64", filepath.Join(dir, localBin("darwin", "arm64")))
+	piBin := build(t, "linux", "arm64", filepath.Join(dir, localBin("linux", "arm64")))
 
 	// The queue is widened before the coordinator opens the file, not beside
 	// it: SetQueue is §7's own API for this, and running it against the same
@@ -187,11 +204,11 @@ func setup4(t *testing.T) *quad {
 	st.Close()
 
 	b, err := natsbus.Open(ctx, natsbus.Config{
-		Cell: liveCell, Host: "0.0.0.0", Port: 4222,
+		Cell: liveCell, Host: "0.0.0.0", Port: coordPort,
 		StoreDir: filepath.Join(dir, "jetstream"),
 	})
 	if err != nil {
-		t.Fatalf("embedded NATS on 0.0.0.0:4222: %v", err)
+		t.Fatalf("embedded NATS on 0.0.0.0:%d: %v", coordPort, err)
 	}
 	// The coordinator's own placement log. The ledger cannot answer what (b) and
 	// (c) need to ask — a worker that is dead, or that does not serve the
@@ -226,18 +243,18 @@ func setup4(t *testing.T) *quad {
 	}
 
 	t.Cleanup(func() {
-		out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput()
+		out, _ := exec.Command("pgrep", "-fl", omenPat).CombinedOutput()
 		if strings.TrimSpace(string(out)) != "" {
 			t.Errorf("omen still runs a worker this suite started:\n%s", out)
 		}
 	})
 	startLocal(t, omenBin, q.omenLog,
-		"-nats", "nats://"+omenAddr+":4222", "-cell", liveCell, "-node", "omen",
+		"-nats", coordURL(omenAddr), "-cell", liveCell, "-node", "omen",
 		"-adapters", "probe,llamaswap", "-resources", "vram_bytes=24GiB",
 		"-max-concurrency", fmt.Sprint(workerConcurrency))
 
 	q.macArgs = []string{
-		"-nats", "nats://" + omenAddr + ":4222", "-cell", liveCell, "-node", "depths-mac",
+		"-nats", coordURL(omenAddr), "-cell", liveCell, "-node", "depths-mac",
 		"-adapters", "probe,openai", "-openai.base", mlxURL, "-openai.server", "mlx",
 		"-max-concurrency", fmt.Sprint(workerConcurrency),
 	}
@@ -259,7 +276,7 @@ func setup4(t *testing.T) *quad {
 		h.host.Send(t, h.bin)
 		// Registered before Start so cleanup also runs if Start fails halfway.
 		host := h.host
-		t.Cleanup(func() { host.Stop(t); host.Idle(t) })
+		t.Cleanup(func() { host.Stop(t); host.Idle(t); host.Purge(t) })
 		h.host.Start(t, h.args...)
 	}
 

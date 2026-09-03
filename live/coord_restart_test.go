@@ -27,12 +27,11 @@ import (
 	"github.com/phenomenon0/fabric/store"
 )
 
-// coordPort is fabricd's embedded NATS port for this suite — the same 4222
-// two_node_test.go's and four_node_test.go's own embedded servers use. Safe to
-// reuse: go test runs one test function at a time in this package, and each
-// earlier suite's t.Cleanup has already torn its server down by the time this
-// one's setup runs.
-const coordPort = 4222
+// coordName is the name this run's fabricd binary is built under. It carries
+// runTag for the same reason remoteBin and localBin do: the preflight below
+// asks "is a fabricd already running", and the honest answer for a suite
+// sharing omen with another one is "yes, and it is not mine".
+var coordName = "fabricd-" + runTag
 
 // TestCoordRestart is BLUEPRINT §13.1 on real hardware: fabricd dies mid-run
 // while four real workers hold leases, restarts from the same SQLite file, and
@@ -164,18 +163,26 @@ func setupRestart(t *testing.T) *restartFleet {
 	// worse than a red one. Same checks setup4 makes, for the same reasons —
 	// this is the same four-node fleet, just with the coordinator itself as
 	// the thing being killed instead of one worker.
-	if ln, err := net.Listen("tcp", "0.0.0.0:4222"); err != nil {
+	if ln, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(coordPort)); err != nil {
 		out, _ := exec.Command("ss", "-ltnp").CombinedOutput()
-		t.Fatalf("port 4222 is not free on omen, so fabricd cannot listen: %v\nss -ltnp:\n%s", err, out)
+		t.Fatalf("port %d is not free on omen, so fabricd cannot listen: %v\nss -ltnp:\n%s", coordPort, err, out)
 	} else {
 		ln.Close()
 	}
-	if out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("omen already runs a fabric-worker this suite did not start, and it will answer for "+
-			"node omen in this run:\n%s\nstop it first: pkill -f fabric-worker-linux-amd64", out)
+	// Both patterns are this run's own binary names. A worker or a fabricd
+	// belonging to a suite running beside this one is in a different cell on a
+	// different port and cannot be mistaken for this run's, and failing on it
+	// would make the parallel stages this fleet is meant to be tested under
+	// impossible to run at all.
+	omenPat := bracket(localBin("linux", "amd64"))
+	if out, _ := exec.Command("pgrep", "-fl", omenPat).CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("omen already runs a %s this suite did not start, and it will answer for "+
+			"node omen in this run:\n%s\nstop it first: pkill -f %s",
+			localBin("linux", "amd64"), out, localBin("linux", "amd64"))
 	}
-	if out, _ := exec.Command("pgrep", "-fl", "[f]abricd").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("omen already runs a fabricd this suite did not start:\n%s\nstop it first: pkill fabricd", out)
+	if out, _ := exec.Command("pgrep", "-fl", bracket(coordName)).CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("omen already runs a %s this suite did not start:\n%s\nstop it first: pkill -f %s",
+			coordName, out, coordName)
 	}
 	swap, err := exec.Command("curl", "-sf", "--max-time", "5", swapURL+"/running").CombinedOutput()
 	if err != nil {
@@ -192,10 +199,10 @@ func setupRestart(t *testing.T) *restartFleet {
 		h.MustIdle(t)
 	}
 
-	coordBin := buildFabricd(t, filepath.Join(dir, "fabricd"))
-	omenBin := build(t, "linux", "amd64", filepath.Join(dir, "fabric-worker-linux-amd64"))
-	macBin := build(t, "darwin", "arm64", filepath.Join(dir, "fabric-worker-darwin-arm64"))
-	piBin := build(t, "linux", "arm64", filepath.Join(dir, "fabric-worker-linux-arm64"))
+	coordBin := buildFabricd(t, filepath.Join(dir, coordName))
+	omenBin := build(t, "linux", "amd64", filepath.Join(dir, localBin("linux", "amd64")))
+	macBin := build(t, "darwin", "arm64", filepath.Join(dir, localBin("darwin", "arm64")))
+	piBin := build(t, "linux", "arm64", filepath.Join(dir, localBin("linux", "arm64")))
 
 	dbPath := filepath.Join(dir, "fabric.db")
 	coordLog := filepath.Join(dir, "fabricd.log")
@@ -250,17 +257,17 @@ func setupRestart(t *testing.T) *restartFleet {
 	rc.fleet = &fleet{f: f, db: db, mac: mac, omenLog: filepath.Join(dir, "omen-worker.log")}
 
 	t.Cleanup(func() {
-		out, _ := exec.Command("pgrep", "-fl", "[f]abric-worker-linux-amd64").CombinedOutput()
+		out, _ := exec.Command("pgrep", "-fl", omenPat).CombinedOutput()
 		if strings.TrimSpace(string(out)) != "" {
 			t.Errorf("omen still runs a worker this suite started:\n%s", out)
 		}
 	})
 	startLocal(t, omenBin, rc.omenLog,
-		"-nats", "nats://"+omenAddr+":4222", "-cell", liveCell, "-node", "omen",
+		"-nats", coordURL(omenAddr), "-cell", liveCell, "-node", "omen",
 		"-adapters", "probe,llamaswap", "-resources", "vram_bytes=24GiB")
 
 	macArgs := []string{
-		"-nats", "nats://" + omenAddr + ":4222", "-cell", liveCell, "-node", "depths-mac",
+		"-nats", coordURL(omenAddr), "-cell", liveCell, "-node", "depths-mac",
 		"-adapters", "probe,openai", "-openai.base", mlxURL, "-openai.server", "mlx",
 	}
 	piArgs := []string{"-nats", piNats, "-cell", liveCell, "-node", piNode, "-adapters", "probe"}
@@ -272,7 +279,7 @@ func setupRestart(t *testing.T) *restartFleet {
 	}{{mac, macBin, macArgs}, {pi, piBin, piArgs}, {fed, omenBin, fedArgs}} {
 		h.host.Send(t, h.bin)
 		host := h.host
-		t.Cleanup(func() { host.Stop(t); host.Idle(t) })
+		t.Cleanup(func() { host.Stop(t); host.Idle(t); host.Purge(t) })
 		h.host.Start(t, h.args...)
 	}
 
