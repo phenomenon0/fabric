@@ -575,11 +575,11 @@ func (c *Coordinator) onProgress(data []byte) error {
 	if err := proto.Unmarshal(data, &m); err != nil {
 		return err
 	}
-	payload, err := protojson.Marshal(&m)
+	payload, err := store.CanonJSON(&m)
 	if err != nil {
 		return err
 	}
-	return c.st.Progress(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(), string(payload))
+	return c.st.Progress(c.now(), m.GetTaskId(), m.GetEpoch(), m.GetWorkerId(), payload)
 }
 
 // onComplete is the fenced terminal write. A worker reporting a retryable

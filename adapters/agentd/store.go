@@ -8,6 +8,7 @@ import (
 
 	"github.com/phenomenon0/agentd/facade"
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/store"
 )
 
 // runEventEnvelope is what a run event becomes in task_events.payload_json.
@@ -117,7 +118,7 @@ func (s *LedgerStore) Append(event *facade.RunEvent) error {
 		Metadata:     event.Metadata,
 		Payload:      payloadJSON,
 	}
-	wire, err := json.Marshal(env)
+	wire, err := store.CanonJSON(env)
 	if err != nil {
 		return fmt.Errorf("marshal run event envelope: %w", err)
 	}

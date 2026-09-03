@@ -259,7 +259,7 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 			// for once per attempt of this task, and a task blocked before it
 			// ever ran has no epoch to name.
 			if err = appendEvent(tx, id, now, 0, "BLOCKED",
-				`{"reason":"`+sub.BlockReason+`"}`, "approval-req:"+id+":0"); err != nil {
+				canonObj("reason", sub.BlockReason), "approval-req:"+id+":0"); err != nil {
 				return "", false, err
 			}
 		}
@@ -355,7 +355,7 @@ func (s *Store) Lease(now time.Time, id, worker string, until time.Time, reserve
 	if err != nil {
 		return 0, err
 	}
-	if err := appendEvent(tx, id, now, epoch, "ASSIGNED", `{"worker":"`+worker+`"}`, ""); err != nil {
+	if err := appendEvent(tx, id, now, epoch, "ASSIGNED", canonObj("worker", worker), ""); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -717,7 +717,7 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 	if err != nil {
 		return err
 	}
-	if err := appendEvent(tx, id, now, 0, "HELD", `{"code":"`+werr.GetCode()+`"}`,
+	if err := appendEvent(tx, id, now, 0, "HELD", canonObj("code", werr.GetCode()),
 		"hold:"+id+":"+werr.GetCode()+":"+strconv.FormatInt(attempt, 10)); err != nil {
 		return err
 	}
@@ -1222,11 +1222,11 @@ func errJSON(e *fabricv0.Error) (any, error) {
 	if e == nil {
 		return nil, nil
 	}
-	b, err := protojson.Marshal(e)
+	c, err := CanonJSON(e)
 	if err != nil {
 		return nil, err
 	}
-	return string(b), nil
+	return c, nil
 }
 
 func dedupe(kind, id string, epoch uint64) string {
