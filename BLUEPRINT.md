@@ -1664,3 +1664,63 @@ already has sha256-over-canonical-bytes — but nothing in this fabric verifies 
 payload hash today, and a hash column nobody checks is a claim rather than a
 guarantee. It is the kind that rots silently. Add the column with its verifier
 or not at all.
+
+### 2026-09-03 — phase 8a (failover): the fence holds, the op lane has no fence
+
+§13.1's second half, run on real hardware for the first time. No `.proto`
+changed, so `frozen.binpb` and every fingerprint stand.
+
+R3 covered a coordinator that died and came back — one opinion in the fleet
+at every instant, and only the question of whether the next one picks up
+cleanly. This covers the window the fence was written for: a leader still
+running, still holding a ledger handle, still able to reach every worker,
+whose lease has expired underneath it.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| `cmd/fabricd` `-renew` | leadership renewed at `cell.RenewEvery`, not configurable | `-renew <d>`; 0 keeps `cell.RenewEvery` | SIGSTOP cuts a coordinator off from the KV and from its workers alike, so the renewal interval is the only knob that decides how long a thawed leader goes on believing it leads. At the §16 default it races its own scheduler cycle on the way back and usually exits before placing anything — which tests that a deposed leader dies politely, not the invariant in question. |
+| §18 `live/` | `two_node`, `four_node`, `coord_restart` | plus `failover_test.go`: two real `fabricd` processes, leader SIGSTOPped not killed, bus hosted by the test process | A standby has to watch `FABRIC_CELLS/coord.<cell>` while the leader is frozen. If the leader hosts that KV, freezing it freezes the key, and the lease can never be observed to expire in front of a witness. `-nats` (committed separately) is what makes a standby structurally possible. |
+
+**Measured** (omen + depths-mac, `probe.echo`, 60 tasks in three batches):
+standby claimed `coord_epoch` 1 → 2 12.9 s after the freeze — the *remaining*
+lease, not an RTO; with `-renew 10m` the leader's only renewal was at claim
+time, so the worst case is the full `cell.LeaseTTL` (30 s). It resumed
+placement on the backlog submitted into the partition. The thawed leader
+issued stale assigns and every one came back refused as `STALE_COORDINATOR`
+(Invariant XV at the worker, logged by `sched/place.go`). All 60 tasks across
+the partition ended with exactly one `COMPLETED`. `TestFailover` 141.37 s,
+`PASS`, both hosts confirmed clean afterward.
+
+**Spec debt, found by this test and deliberately not patched.** §13.1 rule 2
+says the `coord_epoch` fence makes phase 8 "a config change, not a wire
+change". That is true for `Assign` and false for the op lane. Every
+coordinator op — `start`, `complete`, `progress`, `run.append`, `renew`,
+`run.read` — is subscribed with
+`c.bus.Subscribe(subj, "coordinator", …)` (`sched/coordinator.go`), a NATS
+**queue group**. A deposed-but-live leader keeps receiving its share of every
+worker's ops and answers none of them. `coord_epoch` rides coordinator →
+worker; the worker → coordinator lane is load-balanced by subject and knows
+nothing about leadership.
+
+Measured over a fixed 45 s dwell with the leader frozen and the standby
+placing into it: **15 worker op timeouts, 4 of 12 tasks drained**, where an
+unimpeded fleet drains that batch in seconds. That makes §13.1's "exit on lost
+lease" load-bearing for *correctness of service*, not tidiness — it is the only
+thing that closes this lane today, and `failover_test.go` kills the deposed
+leader explicitly to stand in for it.
+
+Three ways out, in preference order:
+
+1. **Epoch in the op subject** (`fabric.<cell>.<epoch>.task.start`, …). A §9.2
+   subject-table change, so it is a wire change, and the honest one: a stale
+   coordinator is not subscribed to the live subject at all.
+2. **Per-epoch queue group name.** Rejected: renaming the group makes *both*
+   coordinators receive *every* op rather than half — strictly worse.
+3. **Tighten NATS's ping timeout.** `bus/nats/nats.go` sets no `PingInterval` /
+   `MaxPingsOut`, so a stalled client is evicted at the ~4-minute default,
+   two orders of magnitude off this fabric's own 15 s scale. It only helps a
+   leader that cannot self-detect, which the default `-renew` already handles
+   in ~10 s. A mitigation, not the fix.
+
+Not done here because (1) is a subject-table decision, and this document owns
+the subject table.
