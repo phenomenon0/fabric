@@ -147,6 +147,17 @@ func (a *Authority) ServerAuth() *natsbus.ServerAuth {
 type Permissions struct {
 	Subscribe []string
 	Publish   []string
+
+	// DenyPublish is subtracted from Publish by the server, and it exists
+	// because one entry in an allow list — "$JS.API.>" — is not decomposable
+	// into an allow list of its own. The JetStream API's read verbs vary in
+	// arity by client version (CONSUMER.CREATE takes two, three or four
+	// tokens depending on whether the consumer and filter are named), so an
+	// enumerated allow list is a thing that silently stops covering a lane the
+	// next nats.go release starts using — the precise failure mode §9.4 has
+	// already shipped once. Deny names the handful of verbs that are
+	// destructive, which is a closed set that does not drift.
+	DenyPublish []string
 }
 
 // CoordinatorPermissions is §A.2.3's table for the coordinator's own user
@@ -162,6 +173,12 @@ func CoordinatorPermissions(cell string) Permissions {
 		Publish: []string{
 			"fabric." + cell + ".>",
 			"$JS.API.>",
+			// A durable consumer's ack (§9.2's reliable lane). The consumer is
+			// AckExplicit, so without this every frame it handles redelivers
+			// forever — and silently, because nc.Publish is async and returns
+			// nil for a refused publish. $JS.API.> does not cover it: NATS
+			// matches a token at a time and ACK is not API.
+			"$JS.ACK.>",
 			"$KV.>",
 			"$O.>",
 			inbox,
@@ -208,6 +225,9 @@ func workerPermissions(cell, node, worker, opWorker string) Permissions {
 		// foreign enrolled worker a server-side refusal (§A.3.2).
 		inbox,
 		"$JS.API.>",
+		// As the coordinator's: an AckExplicit consumer that cannot ack stalls
+		// into endless redelivery and says nothing about it.
+		"$JS.ACK.>",
 		// Announce writes only its own advert key (§9.2's FABRIC_WORKERS).
 		"$KV.FABRIC_WORKERS." + bus.KeyWorker(cell, worker),
 		// §11's spill: this worker's own object-store writes.
@@ -216,7 +236,31 @@ func workerPermissions(cell, node, worker, opWorker string) Permissions {
 	for _, op := range taskOps {
 		pub = append(pub, bus.SubjTaskOp(cell, op, opWorker))
 	}
-	return Permissions{Subscribe: sub, Publish: pub}
+	return Permissions{Subscribe: sub, Publish: pub, DenyPublish: denyJetStreamAdmin}
+}
+
+// denyJetStreamAdmin is what stops "$JS.API.>" in a worker's allow list from
+// being account-wide JetStream admin. Every principal here is minted into one
+// business account and nats-server authorizes the JetStream API purely by
+// subject, so the allow line alone lets any enrolled worker delete or purge
+// KV_FABRIC_CELLS — erasing the coordinator epoch counter that Invariant XV's
+// fence is built on, after which the next holder starts again at 1 while a
+// partitioned worker still remembers 7.
+//
+// The set is the destructive verbs only. A worker binds every bucket fabricd
+// made (bus/nats openKV and objectStore) and creates none, so it never needs
+// STREAM.CREATE or STREAM.UPDATE; if that ever stops being true the bucket
+// open fails loudly at startup rather than a lane going quiet. Read verbs are
+// deliberately not enumerated — see Permissions.DenyPublish.
+var denyJetStreamAdmin = []string{
+	"$JS.API.STREAM.DELETE.>",
+	"$JS.API.STREAM.PURGE.>",
+	"$JS.API.STREAM.CREATE.>",
+	"$JS.API.STREAM.UPDATE.>",
+	"$JS.API.STREAM.SNAPSHOT.>",
+	"$JS.API.STREAM.RESTORE.>",
+	"$JS.API.STREAM.MSG.DELETE.>",
+	"$JS.API.ACCOUNT.PURGE.>",
 }
 
 // Creds is one minted user: the signed user JWT and its seed, in the two
@@ -244,6 +288,7 @@ func (a *Authority) MintUser(name string, p Permissions) (*Creds, error) {
 	uc := jwt.NewUserClaims(pub)
 	uc.Name = name
 	uc.Permissions.Pub.Allow = append([]string(nil), p.Publish...)
+	uc.Permissions.Pub.Deny = append([]string(nil), p.DenyPublish...)
 	uc.Permissions.Sub.Allow = append([]string(nil), p.Subscribe...)
 	userJWT, err := uc.Encode(a.accKP)
 	if err != nil {

@@ -1028,18 +1028,25 @@ That is not a widening of the trust boundary, it is a statement of it. §9.4 v0 
 
 #### A.2.3 The permission tables
 
-Least privilege is expressed by what the `Allow` lists omit; `Deny` stays empty. **Every string is built from the §9.2 subject helpers, never hand-written** — that is the trap §21's phase-2 row named: permissions written against the subject *table* rather than the *helpers* name keys that do not exist, and every worker silently loses its advert.
+Least privilege is expressed by what the `Allow` lists omit, with one exception named below where it is expressed by `Deny`. **Every string is built from the §9.2 subject helpers, never hand-written** — that is the trap §21's phase-2 row named: permissions written against the subject *table* rather than the *helpers* name keys that do not exist, and every worker silently loses its advert.
 
 `WorkerPermissions(cell, node, worker)` — worker `W` on node `N` of cell `C`:
 
 | | Subjects |
 |---|---|
 | Subscribe | `SubjAssign(C,W)`, `SubjCancel(C,W)`, `SubjTaskOp(C,"*",W)`, `SubjCmd(C,">")`, `SubjCmdAt(C,N,">")`, `_INBOX.>` |
-| Publish | `_INBOX.>`, `$JS.API.>`, `$KV.FABRIC_WORKERS.<KeyWorker(C,W)>`, `$O.FABRIC_OBJECTS.>`, and `SubjTaskOp(C, op, W)` for each of the seven ops |
+| Publish | `_INBOX.>`, `$JS.API.>`, `$JS.ACK.>`, `$KV.FABRIC_WORKERS.<KeyWorker(C,W)>`, `$O.FABRIC_OBJECTS.>`, and `SubjTaskOp(C, op, W)` for each of the seven ops |
+| Deny (publish) | `$JS.API.STREAM.{DELETE,PURGE,CREATE,UPDATE,SNAPSHOT,RESTORE,MSG.DELETE}.>`, `$JS.API.ACCOUNT.PURGE.>` |
+
+`$JS.ACK.>` is its own entry because `$JS.API.>` does not reach it — NATS matches one token at a time and `ACK` is not `API`. A durable consumer is `AckExplicit`, so a worker without it acks into a refusal, `nc.Publish` returns nil regardless, and §9.2's reliable lane stalls into endless redelivery saying nothing.
+
+The `Deny` row is the one place least privilege is not expressible as an omission. `$JS.API.>` on its own is account-wide JetStream administration — every principal is minted into one business account and nats-server authorizes the JetStream API purely by subject — so an enrolled worker could `STREAM.DELETE.KV_FABRIC_CELLS` and erase the coordinator epoch counter Invariant XV's fence rests on. It cannot simply be replaced by an enumerated allow list: the API's read verbs vary in arity by client version (`CONSUMER.CREATE` takes two, three or four tokens depending on whether the consumer and filter are named), so an enumeration is a thing that silently stops covering a lane the next `nats.go` release starts using — which is the §9.4 failure mode that has already shipped once. The destructive verbs are a closed set that does not drift, so those are what is named.
+
+Denying `STREAM.CREATE`/`UPDATE` is only safe because a worker creates nothing: `openKV` binds when the process is not the server's owner, and `objectStore` now does the same — it used to call `CreateOrUpdateObjectStore` unconditionally, so §11's spill bucket was created by whichever process spilled first and every worker needed the verb account-wide. `fabricd` creates `FABRIC_OBJECTS` at boot alongside the two KV buckets, for the same reason those are eager.
 
 Both command subjects, explicitly, per §9.4: a worker granted only `SubjCmd` serves `Do` and answers `NO_WORKER` to a `Do` with `Prefer`, which reads as a dead node rather than a missing grant.
 
-`CoordinatorPermissions(cell)` is the coordinator's own user (and any `fabricd -nats` standby): `fabric.<cell>.>` both ways plus `$JS.API.>`, `$KV.>`, `$O.>` and `_INBOX.>`. It is deliberately broad — the coordinator is the process that creates the buckets and streams.
+`CoordinatorPermissions(cell)` is the coordinator's own user (and any `fabricd -nats` standby): `fabric.<cell>.>` both ways plus `$JS.API.>`, `$JS.ACK.>`, `$KV.>`, `$O.>` and `_INBOX.>`. It is deliberately broad — the coordinator is the process that creates the buckets and streams.
 
 `WorkerPermissionsAnyLane` is the **negative control**, not a deployment option: `WorkerPermissions` with the seven publish lanes widened to `SubjTaskOp(C, op, ">")`. That is the pre-§9.4 shape, and A.6.2 mints one on purpose to prove the gate test goes red without the per-worker permission.
 
@@ -2158,3 +2165,53 @@ own workers, and `pi` claims `pi.local`'s.
 
 Found by an audit fan-out, not by a run. The live gate itself is still unrun
 since the separator landed.
+
+### 2026-09-03 — a worker's `$JS.API.>` was JetStream admin, and its ack was refused
+
+Two holes on the same line of `WorkerPermissions`, both found by audit rather
+than by a run, and both of the shape §9.4 keeps producing: a permission that is
+wrong in a direction nothing reports.
+
+**The ack.** `$JS.API.>` does not cover `$JS.ACK.>` — NATS matches one token at
+a time and `ACK` is not `API`. §9.2's durable consumer is `AckExplicit`, so a
+principal without the grant acks into a refusal; `nc.Publish` is async and
+returns nil either way, the `if err := m.Ack()` log never fires, and the lane
+stalls into endless redelivery in silence. Added to both tables.
+
+**The admin.** `$JS.API.>` on its own is account-wide JetStream administration:
+one business account, and nats-server authorizes the API purely by subject. Any
+enrolled worker could `$JS.API.STREAM.DELETE.KV_FABRIC_CELLS` and erase the
+coordinator epoch counter — after which §13's next holder starts again at 1
+while a partitioned worker still remembers 7, and Invariant XV's fence stops
+being one. Fixed with a `Deny` list rather than a narrower `Allow`, for the
+reason A.2.3 now records: the JetStream API's read verbs vary in arity by client
+version, so an enumerated allow list silently stops covering a lane the next
+`nats.go` release starts using. Destructive verbs are a closed set.
+
+That `Deny` is only safe because a worker creates nothing — and one path broke
+that rule. `objectStore` called `CreateOrUpdateObjectStore` unconditionally,
+unlike `openKV` two hundred lines above it, so §11's spill bucket was made by
+whichever process spilled first and every worker in the fleet needed
+`STREAM.CREATE` account-wide to do what a bind does. `objectStore` now takes
+`openKV`'s branch and `fabricd` creates `FABRIC_OBJECTS` at boot beside the two
+KV buckets.
+
+**And the reason neither was visible.** `bus/nats.Open` installed no
+`natsgo.ErrorHandler`, so async errors — above all permission violations —
+arrived nowhere. It now logs them. That single option is worth more than either
+fix: it is what turns the next mismatch from a lane that quietly stops into a
+line that says which subject was refused.
+
+**Pinned by** `TestWorkerCredsServeTheWholeWorkerPath`, which opens a real `Bus`
+under a *worker's* credentials against an auth-enabled server and takes every
+path a worker takes on boot — bind both buckets, announce, read and watch the
+coordinator key, spill and read back. Every other test in that file dials a raw
+`nats.Conn` and asserts one subject, which is a statement about the permission
+table; this one is a statement about the code, and it is the assertion whose
+absence let `-auth` ship connecting-but-not-serving. Paired with
+`TestWorkerCredsCannotAdministerJetStream` for the deny side, which also asserts
+`STREAM.INFO` stays *allowed*: a deny wide enough to refuse it takes every
+worker dark at startup, and that failure looks like nothing from the client.
+Mutation-verified three ways — drop the deny list and the admin test finds no
+violation; drop `$JS.ACK.>` and the ack raises one; restore `objectStore`'s
+unconditional create and the worker path fails on the spill.

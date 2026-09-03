@@ -1,6 +1,8 @@
 package nats_test
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	natsgo "github.com/nats-io/nats.go"
 
+	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/enroll"
 )
@@ -182,4 +185,159 @@ func assertQuiet(t *testing.T, viol <-chan error, what string) {
 		t.Fatalf("%s: unexpected violation %v", what, err)
 	case <-time.After(300 * time.Millisecond):
 	}
+}
+
+// TestWorkerCredsServeTheWholeWorkerPath is the assertion the §9.4 gate did not
+// have and should have: a Bus opened with a *worker's* minted credentials
+// against an auth-enabled server does everything a worker does, and nothing it
+// does raises a permission violation.
+//
+// Connecting is not serving. Every other test here dials the server with a raw
+// nats.Conn and asserts one subject at a time, which is a statement about the
+// permission table; this opens the real Bus, which is a statement about the
+// code. The distinction is not academic — `fabricd -auth` shipped with an
+// enrollment that connected fine and could not subscribe to its own
+// assignments, and no unit test could see it because none of them ran the
+// worker's own startup path under the worker's own credentials.
+//
+// It is also what makes the deny list safe to tighten. An over-narrow deny is
+// indistinguishable from a working one until a real worker takes the path that
+// needs the verb, and every path below is one a worker takes on every boot:
+// binding both KV buckets (Open), announcing (Announce), reading and watching
+// the coordinator key (Get/Watch, §13's watchCoord), and §11's spill
+// (PutObject/GetObject).
+func TestWorkerCredsServeTheWholeWorkerPath(t *testing.T) {
+	a, err := enroll.NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	coord, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+		Creds:      writeCreds(t, mustMint(t, a, "fabricd", enroll.CoordinatorPermissions("home"))),
+		ServerAuth: a.ServerAuth(),
+	})
+	if err != nil {
+		t.Fatalf("coordinator open: %v", err)
+	}
+	t.Cleanup(func() { coord.Close() })
+
+	// The id a real enrollment mints for: node "nA", boot minted at startup,
+	// credentials issued for the wildcard over the boot (§A.2.3).
+	const node, worker = "nA", "nA.01K9ZQ2M3N4P5Q6R7S8T9V0W1X"
+	wc := writeCreds(t, mustMint(t, a, node+".*", enroll.WorkerPermissions("home", node, node+".*")))
+
+	// URL set, so this Bus has no embedded server: it takes every bind path a
+	// worker takes, which is the half of bus/nats no other auth test reaches.
+	w, err := natsbus.Open(ctx, natsbus.Config{Cell: "home", URL: coord.URL(), Creds: wc})
+	if err != nil {
+		t.Fatalf("a worker's own credentials cannot open the bus: %v", err)
+	}
+	t.Cleanup(func() { w.Close() })
+
+	if err := w.Announce(ctx, bus.KeyWorker("home", worker), []byte("advert"), 15*time.Second); err != nil {
+		t.Fatalf("announce under worker creds: %v", err)
+	}
+	if _, err := w.Get(ctx, bus.KeyCoord("home")); err != nil && !errors.Is(err, bus.ErrKeyNotFound) {
+		t.Fatalf("reading the coordinator key under worker creds: %v", err)
+	}
+	sub, err := w.Watch(bus.KeyCells("home"), func(string, []byte, bool) {})
+	if err != nil {
+		t.Fatalf("watching FABRIC_CELLS under worker creds: %v", err)
+	}
+	t.Cleanup(func() { sub.Unsubscribe() })
+
+	// §11's spill, both halves. This is the path that used to make every
+	// worker a JetStream administrator: it called CreateOrUpdateObjectStore
+	// unconditionally, so the bucket was created by whoever spilled first.
+	if err := w.PutObject(ctx, "blob", strings.NewReader("payload")); err != nil {
+		t.Fatalf("spilling under worker creds: %v", err)
+	}
+	rc, err := w.GetObject(ctx, "blob")
+	if err != nil {
+		t.Fatalf("reading a spill under worker creds: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "payload" {
+		t.Fatalf("spilled payload came back %q", got)
+	}
+}
+
+// TestWorkerCredsCannotAdministerJetStream is the other side of the same line:
+// "$JS.API.>" is in a worker's publish allow list, and on its own that is
+// account-wide JetStream administration — every principal is minted into one
+// business account and nats-server authorizes the JetStream API purely by
+// subject. Deleting or purging KV_FABRIC_CELLS erases the coordinator epoch
+// counter, and §13's next holder then starts again at 1 while a partitioned
+// worker still remembers 7: Invariant XV's fence stops being a fence.
+//
+// The read verb at the end is not a courtesy assertion. A deny list wide
+// enough to also refuse it would take the fleet dark on the next boot, and
+// that failure looks like nothing at all from here.
+func TestWorkerCredsCannotAdministerJetStream(t *testing.T) {
+	a, err := enroll.NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := natsbus.Open(t.Context(), natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+		Creds:      writeCreds(t, mustMint(t, a, "fabricd", enroll.CoordinatorPermissions("home"))),
+		ServerAuth: a.ServerAuth(),
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	viol := make(chan error, 8)
+	nc, err := natsgo.Connect(b.URL(),
+		natsgo.UserCredentials(writeCreds(t, mustMint(t, a, "nA.*", enroll.WorkerPermissions("home", "nA", "nA.*")))),
+		natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, e error) { viol <- e }),
+	)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(nc.Close)
+
+	for _, subject := range []string{
+		"$JS.API.STREAM.DELETE.KV_FABRIC_CELLS",
+		"$JS.API.STREAM.PURGE.KV_FABRIC_CELLS",
+		"$JS.API.STREAM.UPDATE.KV_FABRIC_WORKERS",
+	} {
+		if err := nc.Publish(subject, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		expectViolation(t, viol, "worker publish to "+subject)
+	}
+
+	// Binding a bucket is STREAM.INFO, and it is what a worker's Open does
+	// twice before it can serve anything.
+	if err := nc.Publish("$JS.API.STREAM.INFO.KV_FABRIC_CELLS", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	assertQuiet(t, viol, "a worker must still be able to bind the buckets fabricd made; "+
+		"denying STREAM.INFO takes every worker in the fleet dark at startup")
+
+	// And the ack of a durable frame. $JS.API.> does not cover this — NATS
+	// matches one token at a time and ACK is not API — so it is its own allow
+	// entry. Without it an AckExplicit consumer (§9.2's reliable lane) acks
+	// into a refusal, nc.Publish returns nil anyway, and the lane stalls into
+	// endless redelivery with nothing logged on the client at all.
+	if err := nc.Publish("$JS.ACK.$G.abc.FABRIC_STREAM.c1.1.1.1.0.0", []byte("+ACK")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	assertQuiet(t, viol, "a durable consumer's ack must not be a permission violation")
 }

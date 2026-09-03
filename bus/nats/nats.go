@@ -163,6 +163,20 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 		// node that has to be restarted by hand, and §9.3's fleet cell is
 		// explicitly a link that comes and goes.
 		natsgo.MaxReconnects(-1),
+		// Async errors — above all §9.4 permission violations — arrive here or
+		// nowhere. A refused publish still returns nil from nc.Publish, so
+		// without this a credential that does not cover a subject the code
+		// uses is not an error anywhere: the flow simply stops. That is
+		// exactly how `fabricd -auth` shipped with a fleet that connected and
+		// then served nothing, and the violations were only ever visible
+		// because the server happened to log them on its own side.
+		natsgo.ErrorHandler(func(_ *natsgo.Conn, sub *natsgo.Subscription, err error) {
+			subject := ""
+			if sub != nil {
+				subject = sub.Subject
+			}
+			slog.Default().Error("fabric/bus/nats: async", "subject", subject, "err", err)
+		}),
 	}
 	if cfg.Creds != "" {
 		opts = append(opts, natsgo.UserCredentials(cfg.Creds))
@@ -207,6 +221,19 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	}); err != nil {
 		b.Close()
 		return nil, fmt.Errorf("fabric/bus/nats: %s: %w", cellsBucket, err)
+	}
+	// §11's spill bucket, eagerly and for the same reason the two above are
+	// eager: it used to be created lazily by whoever spilled first, and a
+	// worker can be that first caller. Creating a stream is a
+	// $JS.API.STREAM.CREATE, and a credential holding that verb holds it for
+	// every stream in the account — including the FABRIC_CELLS bucket whose
+	// epoch Invariant XV's fence is built on. Made here, the worker only ever
+	// binds it and needs no such verb.
+	if b.srv != nil {
+		if _, err := b.objectStore(ctx); err != nil {
+			b.Close()
+			return nil, fmt.Errorf("fabric/bus/nats: %s: %w", objectsBucket, err)
+		}
 	}
 	return b, nil
 }
@@ -877,7 +904,18 @@ func (b *Bus) objectStore(ctx context.Context) (jetstream.ObjectStore, error) {
 	if b.objects != nil {
 		return b.objects, nil
 	}
-	os, err := b.js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: objectsBucket})
+	// openKV's rule, which this used to be the one exception to: the process
+	// that owns the server owns the topology, and everyone else binds what it
+	// made. The exception was not visible as a bug because CreateOrUpdate
+	// succeeds either way — it cost a worker the $JS.API.STREAM.CREATE verb,
+	// account-wide, to do what a bind does.
+	open := b.js.ObjectStore
+	if b.srv != nil {
+		open = func(ctx context.Context, _ string) (jetstream.ObjectStore, error) {
+			return b.js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: objectsBucket})
+		}
+	}
+	os, err := open(ctx, objectsBucket)
 	if err != nil {
 		return nil, err
 	}

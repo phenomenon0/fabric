@@ -88,6 +88,7 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 	wantPub := []string{
 		"_INBOX.>",
 		"$JS.API.>",
+		"$JS.ACK.>",
 		"$KV.FABRIC_WORKERS." + bus.KeyWorker(cell, worker),
 		"$O.FABRIC_OBJECTS.>",
 	}
@@ -96,6 +97,24 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 	}
 	if !eq(u1.Permissions.Pub.Allow, wantPub) {
 		t.Fatalf("pub perms = %v, want the helper-derived %v", u1.Permissions.Pub.Allow, wantPub)
+	}
+	// And the deny side is part of the claim, not decoration: "$JS.API.>" in
+	// the allow list above is account-wide JetStream admin on its own, and
+	// what makes it least-privilege is that these verbs are subtracted. A mint
+	// that dropped them would produce a credential that still passes every
+	// allow-list assertion in this test.
+	if !eq(u1.Permissions.Pub.Deny, u2.Permissions.Pub.Deny) {
+		t.Fatalf("two mints of one worker disagree on deny perms:\n%v\n%v",
+			u1.Permissions.Pub.Deny, u2.Permissions.Pub.Deny)
+	}
+	for _, want := range []string{
+		"$JS.API.STREAM.DELETE.>", "$JS.API.STREAM.PURGE.>",
+		"$JS.API.STREAM.CREATE.>", "$JS.API.STREAM.UPDATE.>",
+	} {
+		if !contains(u1.Permissions.Pub.Deny, want) {
+			t.Fatalf("worker deny perms %v lack %s: an enrolled worker can destroy the bucket "+
+				"holding the coordinator epoch", u1.Permissions.Pub.Deny, want)
+		}
 	}
 }
 
@@ -145,7 +164,7 @@ func TestCoordinatorClaims(t *testing.T) {
 			t.Fatalf("coordinator sub perms %v lack %s", uc.Permissions.Sub.Allow, want)
 		}
 	}
-	for _, want := range []string{"fabric.home.>", "$JS.API.>", "$KV.>", "$O.>"} {
+	for _, want := range []string{"fabric.home.>", "$JS.API.>", "$JS.ACK.>", "$KV.>", "$O.>"} {
 		if !contains(uc.Permissions.Pub.Allow, want) {
 			t.Fatalf("coordinator pub perms %v lack %s", uc.Permissions.Pub.Allow, want)
 		}
