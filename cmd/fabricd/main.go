@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -101,7 +102,7 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	// between them.
 	hostname, _ := os.Hostname()
 	owner := hostname + "/" + ulid.MustNewDefault(time.Now()).String()
-	lease, err := cell.Claim(ctx, b, bus.KeyCoord(cfg.cell), owner, cell.LeaseTTL, time.Now)
+	lease, err := claimLeadership(ctx, b, bus.KeyCoord(cfg.cell), owner, cell.LeaseTTL, time.Now, log)
 	if err != nil {
 		return fmt.Errorf("coordinator lease: %w", err)
 	}
@@ -153,6 +154,44 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		// coordinator still running placement passes.
 		stop()
 		return err
+	}
+}
+
+// claimRetry is how often a challenger re-tries the coordinator lease while
+// FABRIC_CELLS/coord.<cell> still names a live owner. §13 rule 1 says a losing
+// Spawn "watches and retries when the key expires" — applied to the
+// coordinator itself, because §13.1 makes fabricd a Cell too. A single Claim
+// attempt (what this used to be) turns an ordinary restart into a fatal error
+// for up to LeaseTTL: kill -9 skips Release, so the dead process's record
+// still names it as owner with `until` up to 30 s in the future, and the next
+// fabricd on the same db file exited immediately with "lease held by another
+// owner" instead of waiting the few seconds it actually needed.
+const claimRetry = 500 * time.Millisecond
+
+// claimLeadership retries cell.Claim while it reports ErrHeld, and gives up on
+// any other error or on ctx. It is the only caller of cell.Claim in this
+// package, so there is exactly one way fabricd acquires leadership, whether
+// that succeeds on the first try (an empty or already-expired key) or the
+// tenth (a predecessor whose lease has not yet run out).
+func claimLeadership(ctx context.Context, kv bus.KV, key, owner string, ttl time.Duration, now func() time.Time, log *slog.Logger) (*cell.Lease, error) {
+	logged := false
+	for {
+		l, err := cell.Claim(ctx, kv, key, owner, ttl, now)
+		if err == nil {
+			return l, nil
+		}
+		if !errors.Is(err, cell.ErrHeld) {
+			return nil, err
+		}
+		if !logged {
+			log.Info("fabricd: coordinator lease held by another owner, waiting for it to expire", "key", key)
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(claimRetry):
+		}
 	}
 }
 

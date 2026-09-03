@@ -15,6 +15,7 @@ import (
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
+	"github.com/phenomenon0/fabric/cell"
 )
 
 // TestLosingLeadershipExitsTheProcess drives the whole shutdown shape §13.1
@@ -100,6 +101,73 @@ func TestLosingLeadershipExitsTheProcess(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("a deposed coordinator never exited; it is still placing work with an epoch every worker refuses")
+	}
+}
+
+// TestClaimLeadershipWaitsOutADeadOwnersLease is stage R3's actual gap: kill
+// -9 skips cell.Lease.Release, so a restarted fabricd's first cell.Claim reads
+// a record that still names the dead process as owner with `until` in the
+// future. Before this test existed, that single Claim returned ErrHeld and
+// serve() gave up immediately — a coordinator restarted seconds after a crash
+// exited 1 instead of coming back up once the dead lease actually expired.
+func TestClaimLeadershipWaitsOutADeadOwnersLease(t *testing.T) {
+	dir := t.TempDir()
+	port := freePort(t)
+	ctx := t.Context()
+
+	// An embedded server of its own, standing in for the one a live fabricd
+	// would have started — this test is about the retry loop above cell.Claim,
+	// not about serve()'s whole lifecycle (that is TestLosingLeadershipExitsTheProcess).
+	b, err := natsbus.Open(ctx, natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: port,
+		StoreDir: filepath.Join(dir, "jetstream"),
+	})
+	if err != nil {
+		t.Fatalf("embedded bus: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	key := bus.KeyCoord("home")
+	until := time.Now().Add(300 * time.Millisecond)
+	// Captured once, before the retry loop runs, so the check below compares
+	// against a fixed point in time rather than time.Until(until) re-evaluated
+	// after claimLeadership has already returned — which by construction is
+	// always <= 0 the moment claimLeadership succeeds, making the check
+	// unconditionally true regardless of whether the wait actually happened.
+	minWait := time.Until(until)
+	ghost, _ := json.Marshal(bus.CellRecord{Owner: "ghost/dead-boot", Epoch: 7, Until: until})
+	if _, err := b.Create(ctx, key, ghost); err != nil {
+		t.Fatalf("seeding the dead owner's record: %v", err)
+	}
+
+	start := time.Now()
+	got := make(chan *cell.Lease, 1)
+	errs := make(chan error, 1)
+	go func() {
+		l, err := claimLeadership(ctx, b, key, "new-fabricd", cell.LeaseTTL, time.Now, quiet())
+		if err != nil {
+			errs <- err
+			return
+		}
+		got <- l
+	}()
+
+	select {
+	case err := <-errs:
+		t.Fatalf("claimLeadership gave up while the dead owner's lease could still be recovered "+
+			"once it expired: %v", err)
+	case l := <-got:
+		if l.Epoch() != 8 {
+			t.Fatalf("claimed epoch %d, want 8 (the ghost's 7, plus 1 — a takeover, not a fresh key)", l.Epoch())
+		}
+		if took := time.Since(start); took < minWait {
+			t.Fatalf("claimed the lease after %s, before the dead owner's record (expiring at +%s) had "+
+				"actually expired: two owners could both believe they hold coord.home",
+				took, minWait)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("claimLeadership never claimed the lease even after the dead owner's record expired; " +
+			"a real restart within LeaseTTL of a kill -9 would exit instead of coming back up")
 	}
 }
 
