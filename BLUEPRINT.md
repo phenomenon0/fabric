@@ -1575,3 +1575,26 @@ Pinned by `TestAnInterruptedRunResumesFromTheLedgerOnTheNextAttempt`: attempt 1
 is interrupted mid-tool (pool Reap at LeaseTTL), attempt 2 resumes from the
 ledger — LLM calls == 2 (step 1 replayed, never re-called), tool effects == 1
 (the interrupted idempotent tool re-run exactly once), run completes.
+
+### 2026-09-03 — stage R3 (coordinator restart)
+
+§13.1, run against the real four-node fleet (omen, depths-mac, pi, fedora-1).
+No `.proto` changed, so `frozen.binpb` and every fingerprint stand and
+nothing was re-frozen.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §13.1 `claimLeadership` | one `cell.Claim`; any `ErrHeld` (including the old owner's own not-yet-expired lease) exited the process with status 1 | retries `cell.Claim` on `ErrHeld` every `claimRetry` (500 ms) until it succeeds or `ctx` is done | §13.1 says the coordinator is itself a Cell, and §16's rule for every other lease holder in this system is "retry while the key is held, don't die" — a `kill -9` leaves the dead owner's own lease live in the KV bucket for up to its TTL, so a supervisor that restarts fabricd within that window (systemd, an operator's script, this stage's own test) hit `ErrHeld` on the very first attempt and exited immediately instead of becoming the next coordinator once the old lease actually expired. |
+| §18 `live/` | two live test files (`two_node_test.go`, `four_node_test.go`) | plus `coord_restart_test.go`, a real `cmd/fabricd` child process killed with a real SIGKILL and restarted, never an in-process `Run`/`Close` | `cmd/fabricd` already is the whole of what §13.1 says dies and restarts; a second, in-process entry point built for the test would exercise a `serve()` the library has and the binary an operator actually runs does not. The test submits through `Store.Submit` directly rather than `fabric.Submit`, because `fabric.Submit` needs `Config.Store` — wiring that would make the test client a second coordinator over the same db. |
+| `cmd/fabricd/main_test.go` restart harness | n/a | `startCoord`'s `cmd.Wait` is owned by exactly one goroutine (closing a `done` channel), and every other caller reads that channel | `os/exec.Cmd.Wait` is not safe to call twice; an early `t.Fatalf` before the restart step previously raced a second `Wait` against the first under `-race`. |
+| live `leaseLost` helper | matched only a `LEASE_LOST` code on `Complete`'s error | also matches the plain transport error a `Complete` returns when the coordinator's *process*, not just its lease, is gone (`"fabric/bus: no responders"`) | Confirmed against a real run's `worker.log`: a coordinator restart, not just an expiry, is the shape this stage's own kill produces, and the old check did not recognize it — the test failed on a fabric that was recovering correctly. |
+
+Measured by `TestCoordRestart` against the real fleet (`kill -9` to the
+fabricd child, 8 tasks in flight, 60 total): new fabricd started 5.0s after
+the kill; `coord_epoch` 1 → 2; every worker's advert reappeared 20.1s after
+the restart; recovery (restart → first new assign) 25.1s; 8/60 tasks
+re-run (the 8 that were running at kill time), the other 52 committed once.
+`go test -race -tags live -count=1 -v -timeout 25m ./live/...`:
+`TestCoordRestart` 141.60s, `TestFourNodes` 236.96s, `TestTwoNodes` 223.46s,
+all `PASS`, all three remote hosts confirmed clean of `fabric-worker`
+afterward.
