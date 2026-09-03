@@ -1640,3 +1640,27 @@ Two things the doubled load did *not* move, both worth recording:
   `assign … err="context deadline exceeded"` retries for one task per run
   before placing it — the retry path working against a genuinely saturated
   Mac, and the first time it has been observed on real hardware.
+
+### 2026-09-03 — `task_events.payload_json`: one encoder, not three
+
+The journal had three writers and three disciplines, and nothing in this
+document said which bytes a given value should produce.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| `store/tasks.go` journal rows | seven `` `{"k":"`+v+`"}` `` literals, three of them interpolating a variable | `canonObj("k", v)` | `sub.BlockReason` is caller text. One double quote in an approval reason wrote a row no reader can parse back, into a table that is append-only by design and has no repair path. The other four literals were constants and already canonical; they are left alone. |
+| `sched/coordinator.go` `onProgress`, `store.errJSON` | raw `protojson.Marshal` output stored as the column | `store.CanonJSON` | protobuf-go's `internal/detrand` varies protojson's whitespace **per binary build**, deliberately, so that nobody byte-compares it. Storing it means the same logical event is different bytes after a rebuild. |
+| `adapters/agentd` run-event envelope | `encoding/json` on a struct | `store.CanonJSON` | Correct, but field-declaration order rather than sorted keys — a third answer to "what are the bytes for this value". |
+
+`store.CanonJSON` is sorted keys, no whitespace, exact digits (`UseNumber`, so a
+64-bit id does not detour through `float64` on its way through `any`).
+protojson already emits 64-bit ints as strings, so the two rules agree rather
+than fight. It is off the hot path by construction: the wire stays binary
+protobuf and this runs only where a payload becomes a durable row.
+
+**Not done, and deliberately.** No payload fingerprint column. Canonical bytes
+are the prerequisite for `sha256(row) == fingerprint(value)` — and `object/cas.go`
+already has sha256-over-canonical-bytes — but nothing in this fabric verifies a
+payload hash today, and a hash column nobody checks is a claim rather than a
+guarantee. It is the kind that rots silently. Add the column with its verifier
+or not at all.
