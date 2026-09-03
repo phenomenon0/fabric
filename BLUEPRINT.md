@@ -1508,3 +1508,25 @@ not wired — LedgerStore's reads fail loudly until C4 adds the read lane; a run
 here runs to completion in one attempt, and the four resume/approval milestone
 tests land with C4. Redaction of journal payloads (agentd's M3 redaction sits
 in its SQLite Append) is pending on this write path.
+
+### 2026-09-02 — phase 5 commit 4 (`C4` read half: the run's journal reads back)
+
+LedgerStore's reads are real (in-process): the run's events journaled through
+the fence decode back into run events — correlation/conversation/agent id and
+metadata ride the opaque payload envelope (task_events has no columns for
+them), fabric lifecycle rows are filtered out of the agentd view, and the
+run's own status derives from what it journaled (terminal event wins, then
+the latest RUN_STATUS). SetRunStatus journals the run's status instead of
+writing a second row.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §17 row 5 read lane | LedgerStore reads failed loudly | reads over an injected reader (in-process: a second pool on the coordinator's ledger file); the bus read lane for two-node cells is C5 | Recovery replays the ledger on resume; the in-process shape is Invariant VII's "same script, network later". |
+| §17 row 5 event columns | correlation/conversation/agent_id/metadata have no task_events column | they ride the opaque payload envelope; the payload itself stays agentd's typed JSON | The ledger row must reconstruct the event faithfully or recovery's tool classification (keyed by correlation/step) misreads. |
+| §17 row 5 vocab | agentd sees every task_events row | fabric lifecycle rows (SUBMITTED, ASSIGNED, ...) are filtered out of the run's view | The run and the fabric share one seq stream but not one vocabulary; agentd treats seq gaps as monotone. |
+| §17 row 5 status | agentd's status lived in its own runs table | the run's status is journaled (RUN_STATUS events); the task row's state stays the fabric's coordination state | Single truth: the run's own status is part of its journal; mapping needs_review onto the task's blocked state is the C4 approval lane, still to land. |
+
+Pinned by `adapters/agentd/read_test.go`: a run journals through the fence,
+and a fresh ledger-backed store with a reader decodes RUN_STARTED /
+LLM_CALL_COMPLETED / RUN_COMPLETED back with seqs intact, no fabric lifecycle
+rows leaking, and status derived as completed.
