@@ -1094,7 +1094,7 @@ func (fl *fleet) assignedWorkers(t *testing.T, ids []fabric.TaskID, node string)
 		if err := rows.Scan(&w); err != nil {
 			t.Fatalf("listing assigned workers: %v", err)
 		}
-		if w.Valid && strings.HasPrefix(w.String, node+"/") {
+		if w.Valid && workerNode(w.String) == node {
 			out = append(out, w.String)
 		}
 	}
@@ -1238,11 +1238,16 @@ func (a *assignLog) since(t0 time.Time, workers []string) []assignRec {
 
 // sinceOn is the same question asked by node rather than by worker id, for a
 // caller that never saw the process and so cannot name its boot id: a worker id
-// is "<node>/<boot>".
+// is "<node>.<boot>".
+//
+// It compares the whole node half, not a prefix. A prefix cannot tell node "pi"
+// from node "pi.local" — both are real names on this fleet — and it was a
+// prefix on the OLD separator that made every assertion built on this function
+// pass vacuously: nothing has matched "<node>/" since the id took a dot.
 func (a *assignLog) sinceOn(t0 time.Time, nodes ...string) []assignRec {
 	return a.filter(t0, func(w string) bool {
 		for _, n := range nodes {
-			if strings.HasPrefix(w, n+"/") {
+			if workerNode(w) == n {
 				return true
 			}
 		}

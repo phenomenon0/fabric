@@ -2128,3 +2128,33 @@ reproduces the original three violations verbatim.
 lane — `SUBMITTED → ADMITTED → ASSIGNED (omen.01M1MD87CGVVWNZQ68KY9Z2AWA, coord
 epoch 1) → STARTED → COMPLETED`, no permission violation in either log, and an
 anonymous `fabric workers` refused with `Authorization Violation`.
+
+### 2026-09-03 — the separator change missed three live call sites, and nothing could tell us
+
+The row above claims `live/*_test.go` node extraction moved to `workerNode`. Two
+sites did. Three did not, and they are the ones the flagship tests rest on:
+
+| Site | Was | Consequence |
+|---|---|---|
+| `two_node_test.go` `assignedWorkers` | `HasPrefix(w, node+"/")` | returns nil, so both kill-a-node tests abort on their own empty-list guard |
+| `two_node_test.go` `assignLog.sinceOn` | `HasPrefix(w, n+"/")` | returns nothing, so every assertion asked by node passes vacuously |
+| `four_node_test.go` reap check | `!HasPrefix(w, piNode+"/")` | negated, so it errors on every reaped worker including the one that was killed |
+
+All three now ask `workerNode(w) == node`: the whole node half, not a prefix.
+A prefix cannot separate `pi` from `pi.local`, and both are real names here.
+
+The reason this survived a green suite is the reason it is worth a row. Every
+file in `live/` carries `//go:build live`, so a default `go test ./...` compiles
+none of it — the separator change could not break anything it could see. And the
+one vacuous helper, `sinceOn`, fails by finding no rows to disagree with, which
+reads identical to a passing assertion.
+
+So `workerNode` moved out of the tagged `host_test.go` into an untagged
+`live/workerid_test.go`, alongside `TestWorkerNodeNamesTheMachineAndOnlyIt`.
+It is the only part of the live suite that can be wrong without hardware, and
+it is now the only part that runs without it. Mutation-verified: cut at the
+first dot instead of the last and both halves fire — the dotted node loses its
+own workers, and `pi` claims `pi.local`'s.
+
+Found by an audit fan-out, not by a run. The live gate itself is still unrun
+since the separator landed.

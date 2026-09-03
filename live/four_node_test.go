@@ -677,7 +677,7 @@ func (q *quad) unplug(t *testing.T) {
 	// load — produces exactly this PASS and exactly this reap delay, because
 	// probe.echo is idempotent and the work simply runs again.
 	for _, w := range q.reapedOff(t, ids) {
-		if !strings.HasPrefix(w, piNode+"/") {
+		if workerNode(w) != piNode {
 			t.Errorf("an attempt in this batch was reaped off worker %s, which was never killed: the "+
 				"coordinator took a lease from a live worker, and Invariant I only allows it to take "+
 				"one from a worker that stopped renewing", w)
