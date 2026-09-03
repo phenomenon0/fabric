@@ -24,6 +24,7 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/cell"
+	"github.com/phenomenon0/fabric/enroll"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
 )
@@ -40,16 +41,27 @@ func run() error {
 		cfg config
 		db  = flag.String("db", "fabric.db", "SQLite ledger path")
 		// Loopback by default. §9.4's v0 trust boundary is Tailscale
-		// membership, and until `fabric enroll` mints credentials the embedded
-		// server has no auth at all: anything that can reach the port gets full
-		// JetStream admin — it can write coord.<cell> and forge a higher
-		// coord_epoch, or publish on any worker's assign subject. A routable
-		// address is therefore something an operator asks for by name
-		// (-host 100.108.6.13, §9.3), not a default.
+		// membership, and without -auth the embedded server has no auth at
+		// all: anything that can reach the port gets full JetStream admin — it
+		// can write coord.<cell> and forge a higher coord_epoch, or publish on
+		// any worker's assign subject. A routable address is therefore
+		// something an operator asks for by name (-host 100.108.6.13, §9.3),
+		// not a default, and -auth is what makes asking for one safe.
 		host  = flag.String("host", "127.0.0.1", "address the embedded NATS server listens on")
 		port  = flag.Int("port", 4222, "port the embedded NATS server listens on")
 		cellN = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
+		// §9.4 turned on. Without it the embedded server runs with no auth at
+		// all — anything that can reach the port gets full JetStream admin, so
+		// it can forge a higher coord_epoch on coord.<cell> or publish on any
+		// worker's assign subject. With it, the server starts operator-trusted
+		// against the host's own authority (<db-dir>/auth, the directory
+		// `fabric enroll` already writes), and the coordinator dials it with a
+		// user it signs for itself at boot.
+		//
+		// Off by default because turning it on makes every worker without a
+		// .creds file unable to connect, which is a migration, not a flag.
+		auth = flag.Bool("auth", false, "run the embedded server operator-trusted, self-minting the coordinator's credentials under <db-dir>/auth (§9.4)")
 		// §13.1 rule 1: a standby fabricd watches FABRIC_CELLS/coord.<cell> and
 		// takes over when the leader's lease expires. It can only watch a key it
 		// can reach, and two coordinators on one bus cannot both own the port
@@ -66,7 +78,7 @@ func run() error {
 		renew = flag.Duration("renew", 0, "how often to renew leadership; 0 means the §16 default")
 	)
 	flag.Parse()
-	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, natsURL: *natsURL, renew: *renew}
+	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, natsURL: *natsURL, renew: *renew}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -82,6 +94,9 @@ type config struct {
 	// rather than the host of a new one. host and port are then unused.
 	natsURL string
 	port    int
+	// auth starts the embedded server in §9.4's operator-trusted mode and
+	// self-mints the coordinator's own credentials from the host authority.
+	auth bool
 	// renew is how often leadership is renewed; 0 means cell.RenewEvery. The
 	// test sets it so a takeover is observed in milliseconds instead of a
 	// third of the lease.
@@ -104,6 +119,26 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	defer st.Close()
 
 	bcfg := natsbus.Config{Cell: cfg.cell, Creds: cfg.creds}
+	if cfg.auth {
+		// A joiner hosts no server, so it has nothing to put in operator-trusted
+		// mode — and its own host authority is not the one the leader trusts.
+		// An authenticated standby is enrolled like a worker: given a .creds
+		// file minted on the coordinator host and shipped to it (§A.2.2).
+		if cfg.natsURL != "" {
+			return errors.New("-auth starts the embedded server; a -nats joiner is given its credentials with -creds")
+		}
+		a, credsPath, err := enroll.Coordinator(cfg.cell, cfg.db)
+		if err != nil {
+			return fmt.Errorf("boot self-mint: %w", err)
+		}
+		bcfg.ServerAuth = a.ServerAuth()
+		// -creds wins: an operator who names a file is telling us this
+		// coordinator's identity comes from somewhere other than the self-mint.
+		if bcfg.Creds == "" {
+			bcfg.Creds = credsPath
+		}
+		log.Info("bus auth enabled", "auth_dir", filepath.Join(filepath.Dir(cfg.db), "auth"), "creds", bcfg.Creds)
+	}
 	if cfg.natsURL != "" {
 		// A joiner hosts nothing, so it declares no StoreDir: the JetStream
 		// state belongs to the server that owns it, and a second directory

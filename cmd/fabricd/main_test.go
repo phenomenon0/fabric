@@ -7,8 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/cell"
+	"github.com/phenomenon0/fabric/enroll"
 )
 
 // TestLosingLeadershipExitsTheProcess drives the whole shutdown shape §13.1
@@ -201,3 +204,107 @@ func dial(t *testing.T, port int) *natsbus.Bus {
 }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// TestAuthTurnsTheEmbeddedServerOn is §A.5's first bullet, closed: the
+// mechanism was complete and tested and fabricd never constructed a
+// ServerAuth, so a real deployment embedded a no-auth server no matter what
+// the appendix said. `-auth` is the switch, and this asserts the two things
+// that make it real rather than decorative.
+//
+// One: the server refuses an anonymous client. That is the whole point — with
+// no auth, anything that reaches the port gets full JetStream admin and can
+// forge a higher coord_epoch on coord.<cell>.
+//
+// Two: a worker enrolled *after* the coordinator booted can connect. That is
+// not a formality. `fabric enroll` and the boot self-mint are two separate
+// entries into the same host authority, and if they minted two accounts the
+// server would refuse every worker on the host that enrolled it — the failure
+// mode where auth "works" and the fleet is simply dark.
+func TestAuthTurnsTheEmbeddedServerOn(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "fabric.db")
+	port := freePort(t)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+
+	exit := make(chan error, 1)
+	go func() {
+		exit <- serve(ctx, stop, config{
+			db: db, host: "127.0.0.1", port: port, cell: "home", auth: true,
+			renew: 200 * time.Millisecond,
+		}, quiet())
+	}()
+
+	// The boot self-mint is the coordinator's first act, so its own creds file
+	// appearing means the host authority exists for enroll to reuse.
+	authDir := filepath.Join(dir, "auth")
+	coordCreds := filepath.Join(authDir, "coordinator.creds")
+	waitFile(t, coordCreds, exit)
+	if fi, err := os.Stat(coordCreds); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("coordinator.creds mode = %v, want 0600: a credential is a secret", fi.Mode().Perm())
+	}
+
+	// A worker enrolled against the same ledger dir, as an operator would.
+	creds, err := enroll.CLI("nodeA", "home", "boot", db)
+	if err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	url := "nats://127.0.0.1:" + strconv.Itoa(port)
+	var wb *natsbus.Bus
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		wb, err = natsbus.Open(ctx, natsbus.Config{URL: url, Cell: "home", Creds: creds})
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("an enrolled worker could not reach its own coordinator: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer wb.Close()
+
+	// The server is demonstrably up and serving that account, so an anonymous
+	// connection failing now is a refusal, not a race with startup.
+	if b, err := natsbus.Open(ctx, natsbus.Config{URL: url, Cell: "home"}); err == nil {
+		b.Close()
+		t.Fatal("an anonymous client connected to an -auth server: the embedded server is still open to anything that reaches the port")
+	}
+}
+
+// TestAuthOnAJoinerIsRefused: -auth self-mints from *this* host's authority,
+// which is not the one the leader trusts. A standby is enrolled and handed a
+// .creds file like any other principal, so asking for both is a mistake worth
+// naming rather than a silently ignored flag.
+func TestAuthOnAJoinerIsRefused(t *testing.T) {
+	err := serve(t.Context(), func() {}, config{
+		db: filepath.Join(t.TempDir(), "fabric.db"), cell: "home",
+		natsURL: "nats://127.0.0.1:4222", auth: true,
+	}, quiet())
+	if err == nil || !strings.Contains(err.Error(), "-creds") {
+		t.Fatalf("serve(-auth -nats) = %v, want an error pointing at -creds", err)
+	}
+}
+
+// waitFile blocks until path exists, failing loudly if serve returns first —
+// otherwise a coordinator that died at boot shows up as a timeout on a file.
+func waitFile(t *testing.T, path string, exit <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		select {
+		case err := <-exit:
+			t.Fatalf("fabricd exited before writing %s: %v", filepath.Base(path), err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never appeared", path)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

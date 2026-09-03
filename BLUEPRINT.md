@@ -1100,13 +1100,25 @@ On an auth-enabled server this check is belt to the server's braces: the publish
 
 `lease_owner = :worker` is a **fence, not an authentication** — it proves a statement is in-order, not that it came from who it says.
 
+### A.3.7 Turning it on
+
+`fabricd -auth`. Everything above is a mechanism; this is the switch, and until it existed a real deployment embedded a **no-auth** server no matter what this appendix said.
+
+`enroll.Host(db)` is the one place a host authority comes from — load `<db-dir>/auth`, mint and persist on first use. `fabric enroll` and fabricd's boot self-mint (`enroll.Coordinator`) both enter through it, in either order, so they cannot end up with two accounts whose server refuses the other's principals. That is the failure worth naming: two mints look like working auth and a dark fleet.
+
+The coordinator's own user is signed at boot with `CoordinatorPermissions(cell)` and written to `auth/coordinator.creds` at 0600. It is re-minted every boot rather than reused — the account seed is the durable secret, the creds are derived, and a coordinator that cannot re-sign its own user has an authority problem a stale file would only hide. An explicit `-creds` wins, for the operator whose coordinator identity comes from somewhere else.
+
+`-auth` with `-nats` is an **error**, not a no-op. A joiner hosts no server to put in operator-trusted mode, and its own host authority is not the one the leader trusts; an authenticated standby is enrolled like any other principal and handed a `.creds` file (§A.2.2).
+
+Off by default, because turning it on makes every worker without a `.creds` file unable to connect — a migration, not a flag.
+
 ### A.4 The embedded server
 
 `natsbus.Config.ServerAuth` is nil by default and the server then runs exactly as before, with no auth — every existing test is untouched. Set it, and `embed()` starts operator-trusted. A caller that sets `ServerAuth` must also set `Creds`, or `Open` fails at connect: an auth-enabled server nobody can get into is better reported as an error than as a hang.
 
 ### A.5 What is not built
 
-- **`fabricd` never turns it on.** It has `-creds` but no `-auth`, no boot self-mint, and never constructs a `ServerAuth`. Only tests do. So the mechanism is complete and tested end to end while a real `fabricd` deployment still embeds a **no-auth** server — which is why §9.3's `-host` still defaults to `127.0.0.1`.
+- **`-auth` is off by default.** `fabricd -auth` (2026-09-03) self-mints the coordinator's user from the host authority and starts the embedded server operator-trusted; without the flag the server still runs with no auth at all. Off by default because turning it on makes every worker without a `.creds` file unable to connect — that is a migration, not a flag — and it is why §9.3's `-host` still defaults to `127.0.0.1`.
 - **No `auth.json`.** §9.4 promises one principal table (nkey → worker_id → allowed capabilities). What exists is the authority directory plus one `.creds` per node; the capability half has no representation at all.
 - **No `fabric enroll --rotate`.** Rotation today is deleting a `.creds` and enrolling again, which does not revoke the old user — the old JWT stays valid until the account key changes, and changing it invalidates every worker at once.
 - **No client principal.** §9.4's "a client may publish `task.submit`" has no subject to grant: §9.2's submit lane still has no subscriber (§21, phase 1). `Submission.SubmitterPrincipal` (§B.3.2) is the field waiting for it.
@@ -1300,7 +1312,7 @@ Same stage, third pass. Everything here was forced by a review finding against t
 | §9.2 `FABRIC_WORKERS` TTL 15 s | — | it is the *bucket* TTL, and `Announce`'s per-key `ttl` argument is accepted and ignored | Same call already carries §9.2's one TTL for the whole bucket. A second, per-key number could disagree with the 15 s the coordinator filters `last_heartbeat_at` on, and then "dead" would mean two different things depending on which side you asked. |
 | §9.2 `FABRIC_CELLS` | listed beside `FABRIC_WORKERS` | created with **no** TTL | The lease's expiry is the `until` inside the value; the `epoch` beside it is the monotonic counter Invariant XV rests on. Expiring the key would reset that counter, and the next holder would start again at 1 while a partitioned worker still remembered 7 — the exact split-brain the fence exists to catch. |
 | §9.1 `ErrNoReply` | a distinct outcome | unreachable over NATS; it surfaces as a timeout | A responder that runs and answers nothing is indistinguishable on the wire from one that is slow. Closing the gap means an explicit empty ack, which collides with §9.2's fenced writes where zero bytes already means "it landed". Marked as a ceiling; `inproc` still returns it. |
-| §9.4 | v0 trusts Tailscale membership; `fabric enroll` mints per-principal creds | `bus/nats` takes a credentials file path; the embedded server started by `fabricd` runs with **no auth at all** | **Superseded 2026-09-03 (Appendix A): the mint is built; `fabricd` still does not turn it on (§A.5).** Was: not built, and said so in a `TODO(§9.4)` in `bus/nats/nats.go` — dialing a creds-protected server worked, minting the creds did not. The advert identity check §9.4 also asks for — the advert's `worker_id` must match its KV key — is phase 1's and still enforced. |
+| §9.4 | v0 trusts Tailscale membership; `fabric enroll` mints per-principal creds | `bus/nats` takes a credentials file path; the embedded server started by `fabricd` runs with **no auth at all** | **Superseded 2026-09-03 (Appendix A): the mint is built and `fabricd -auth` turns it on; off by default (§A.5).** Was: not built, and said so in a `TODO(§9.4)` in `bus/nats/nats.go` — dialing a creds-protected server worked, minting the creds did not. The advert identity check §9.4 also asks for — the advert's `worker_id` must match its KV key — is phase 1's and still enforced. |
 | §13 rule 3 | the Cell snapshots state to CAS every N messages and the next holder restores | no snapshots | State lives in the handler's closure and a takeover starts fresh. A snapshot needs a place (the object store is there) and a cadence, and nothing in phase 2 — including the coordinator lease, whose state is the SQLite file — has state a restart must not drop. Ceiling marked on `cell.Spawn`. |
 | §13 lease value | `{owner, epoch, until}`, encoding unstated | JSON | A proto message for it would move `frozen.binpb` (§10) for a value only `cell` reads, and `nats kv get FABRIC_CELLS coord.home` printing something legible is worth more than the bytes. |
 | §13 `Ask` reply | "carries the responding epoch", shape unstated | reuses `Complete{task_id, epoch, result-or-error}`; the request reuses `Envelope` | Those two messages already are "id + epoch + outcome" and "id + kind + capability + payload". Adding a Cell-specific pair would have moved the frozen wire in a phase whose deliverable is a transport, to say nothing new. |
@@ -2026,3 +2038,34 @@ red both ways — replace `leaseHolder` with a plain `st.Get` and the first prob
 returns A's five ledger rows; drop `checkWorker` and the second does. The test
 asserts the server does **not** refuse either publish, which is the point: this
 is the read the permission tier is structurally unable to see.
+
+### 2026-09-03 — `fabricd -auth`: the switch §9.4 was missing
+
+§A.5's first bullet, closed. No `.proto` changed, so `frozen.binpb` and every
+fingerprint stand.
+
+The §9.4 tier was complete and tested end to end — authority, minting,
+per-worker subject permissions, the `checkWorker`/`leaseHolder` checks — and
+`fabricd` never constructed a `ServerAuth`. Only tests did. So every real
+deployment embedded a **no-auth** server: anything that could reach the port
+got full JetStream admin, and could write `coord.<cell>` to forge a higher
+`coord_epoch` or publish on any worker's assign subject. The appendix described
+a fleet nobody was running.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| `cmd/fabricd` | `-creds` only | plus `-auth` (§A.3.7) | The flag constructs `ServerAuth` from the host authority and dials with a user it signs for itself at boot. Off by default: turning it on makes every worker without a `.creds` file unable to connect, which is a migration, not a flag. |
+| `enroll` | `CLI` held the load-or-mint inline | `enroll.Host(db)` extracted; `enroll.Coordinator(cell, db)` added | One entry to the host authority, so `fabric enroll` and the boot self-mint cannot mint two accounts. Two accounts is the failure that looks like working auth and a dark fleet — the server refuses every worker enrolled on the host that booted it. |
+| `-auth` + `-nats` | — | error naming `-creds` | A joiner hosts no server to make operator-trusted, and its own host authority is not the one the leader trusts. An authenticated standby is enrolled like any other principal. |
+| §9.3 `-host` default | loopback "until `fabric enroll` mints credentials" | loopback still, now because `-auth` is opt-in | The reasoning moved: the credentials exist, so the default is about the flag being off, not the mechanism being absent. |
+| `bus/nats/nats.go` `TODO(§9.4)` | "until it exists, an embedded server here runs with no auth at all" | the TODO is retired; the sentence about `-auth` being off is kept, because it is still true | The TODO outlived what it was waiting for. |
+
+**Pinned by** `TestAuthTurnsTheEmbeddedServerOn`: fabricd booted with `-auth`,
+then a worker enrolled *after* it against the same ledger dir, and both halves
+asserted — the enrolled worker connects, and an anonymous client does not. The
+anonymous check runs only after the enrolled dial has succeeded, so a refusal
+is a refusal and not a race with startup. Mutation-verified red both ways: drop
+`bcfg.ServerAuth` and the anonymous client gets in; make `enroll.Coordinator`
+mint a fresh authority instead of the host's and the enrolled worker gets
+`Authorization Violation` from its own coordinator. `TestAuthOnAJoinerIsRefused`
+pins the third.

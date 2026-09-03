@@ -167,11 +167,11 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	if cfg.Creds != "" {
 		opts = append(opts, natsgo.UserCredentials(cfg.Creds))
 	}
-	// TODO(§9.4): `fabric enroll <node>` mints these credentials and writes the
-	// per-principal permissions (worker W may subscribe only
-	// fabric.<cell>.task.assign.W and write only key W in FABRIC_WORKERS).
-	// Until it exists, an embedded server started here runs with no auth at
-	// all and v0 trusts Tailscale membership, exactly as §9.4 says v0 does.
+	// `fabric enroll <node>` mints these credentials and their per-principal
+	// permissions (§A.2.2); `fabricd -auth` self-mints the coordinator's own
+	// and starts the embedded server operator-trusted. Without -auth the
+	// embedded server still runs with no auth at all and v0 trusts Tailscale
+	// membership, exactly as §9.4 says v0 does.
 	nc, err := natsgo.Connect(url, opts...)
 	if err != nil {
 		b.shutdown()
