@@ -299,13 +299,21 @@ func TestCLIMintsOneNodesEveryBoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := Permissions{Subscribe: uc.Permissions.Sub.Allow, Publish: uc.Permissions.Pub.Allow}
+	granted := func(subject string) bool {
+		return matchesAny(uc.Permissions.Sub.Allow, subject) || matchesAny(uc.Permissions.Pub.Allow, subject)
+	}
+
+	// The concrete subjects a worker on pi actually uses, boot id and all. The
+	// question is not what strings the mint produced — it is whether a live
+	// worker's own lanes are covered, which is the thing the `-boot` flag got
+	// wrong and no allow-list comparison could see.
+	const boot = "01K9ZQ2M3N4P5Q6R7S8T9V0W1X"
 	for _, want := range []string{
-		"fabric.home.task.assign.pi.*",
-		"fabric.home.task.complete.pi.*",
-		"$KV.FABRIC_WORKERS.fabric.home.worker.pi.*",
+		"fabric.home.task.assign.pi." + boot,
+		"fabric.home.task.complete.pi." + boot,
+		"$KV.FABRIC_WORKERS.fabric.home.worker.pi." + boot,
 	} {
-		if !contains(p.Subscribe, want) && !contains(p.Publish, want) {
+		if !granted(want) {
 			t.Errorf("enrolled node pi got no permission for %q; a worker on pi cannot use its own lane", want)
 		}
 	}
@@ -313,11 +321,49 @@ func TestCLIMintsOneNodesEveryBoot(t *testing.T) {
 	// different machine and not a longer boot id. os.Hostname on this fleet's
 	// Mac answers "Depths-Mac-Studio.local", so this is a name that exists.
 	for _, leak := range []string{
-		"fabric.home.task.assign.pi.local.BOOT",
-		"fabric.home.task.complete.other.BOOT",
+		"fabric.home.task.assign.pi.local." + boot,
+		"fabric.home.task.complete.other." + boot,
 	} {
-		if contains(p.Subscribe, leak) || contains(p.Publish, leak) {
-			t.Errorf("pi's enrollment names %q: it reaches a machine the operator never enrolled", leak)
+		if granted(leak) {
+			t.Errorf("pi's enrollment reaches %q: a machine the operator never enrolled", leak)
 		}
 	}
+}
+
+// matchesAny asks the question a NATS server asks — does any granted pattern
+// match this concrete subject — instead of the question string equality asks,
+// which is whether the mint emitted a particular spelling.
+//
+// The difference is the whole assertion. Every pattern in a worker's allow list
+// holds a wildcard, and no concrete subject a worker uses is ever equal to one,
+// so an `==` against a live subject is a comparison that cannot come out true.
+// The least-privilege half of the test above was exactly that for one release:
+// it looked like it forbade two subjects and in fact forbade nothing, because a
+// leak that matters — minting `<node>.>` instead of `<node>.*` — grants
+// `fabric.home.task.assign.pi.>`, a string that equals neither of them.
+//
+// `*` is one token; `>` is one or more remaining tokens and only legal last.
+func matchesAny(patterns []string, subject string) bool {
+	toks := strings.Split(subject, ".")
+	for _, p := range patterns {
+		if matchTokens(strings.Split(p, "."), toks) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchTokens(pat, toks []string) bool {
+	for i, pt := range pat {
+		if pt == ">" {
+			return i < len(toks)
+		}
+		if i >= len(toks) {
+			return false
+		}
+		if pt != "*" && pt != toks[i] {
+			return false
+		}
+	}
+	return len(pat) == len(toks)
 }
