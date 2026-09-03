@@ -81,6 +81,14 @@ func (s *Store) Watch(ctx context.Context, id string) <-chan Event {
 		for {
 			evs, err := s.Events(id, last)
 			if err != nil {
+				// An orderly Close is not a read failure. The caller's stream
+				// ends either way — there is nothing left to read it from —
+				// but saying so at ERROR on every shutdown with a watcher in
+				// flight trains the reader to skim the one line in this
+				// package that means the journal broke.
+				if s.closed.Load() || ctx.Err() != nil {
+					return
+				}
 				// ponytail: slog.Default(), because Open takes no logger and
 				// this is the only place in the package that has to say
 				// anything. Thread the coordinator's logger through if a

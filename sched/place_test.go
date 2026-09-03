@@ -699,6 +699,18 @@ func (f *fx) racesStart(id string, out chan<- error) {
 			f.t.Errorf("assign: %v", err)
 			return
 		}
+		// The producer's half of §10's lease_ms. A real worker dates its own
+		// deadline from this and from nothing else — lease_until is this
+		// coordinator's clock — so a coordinator that stops sending the grant
+		// leaves every worker on the fleet unable to expire an attempt, which
+		// is Invariant XII's second half off with no error anywhere. Asserted
+		// on the wire here because it is the one place the value this package
+		// puts on an Assign can be read.
+		if want := uint64(sched.LeaseTTL / time.Millisecond); a.GetLeaseMs() != want {
+			f.t.Errorf("Assign.lease_ms = %d, want %d (sched.LeaseTTL): the worker has nothing else "+
+				"to measure its own deadline with, so it would hold this attempt forever",
+				a.GetLeaseMs(), want)
+		}
 		ack, err := proto.Marshal(&fabricv0.AssignAck{
 			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), Accepted: true,
 		})

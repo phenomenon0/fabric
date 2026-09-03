@@ -90,6 +90,7 @@ func coordFence(t *testing.T, wrap func(*inproc.Bus) fenceBus) {
 		t.Helper()
 		raw, err := proto.Marshal(&fabricv0.Assign{
 			TaskId: task, Epoch: 1, CoordEpoch: coordEpoch,
+			LeaseMs: uint64(time.Hour / time.Millisecond),
 			Task:    &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(task)},
 			Reserve: &fabricv0.Resources{Units: oneCPU},
 		})
@@ -151,6 +152,7 @@ func fenceRig(t *testing.T, b fenceBus) func(task, capability string, coordEpoch
 		t.Helper()
 		raw, err := proto.Marshal(&fabricv0.Assign{
 			TaskId: task, Epoch: 1, CoordEpoch: coordEpoch,
+			LeaseMs: uint64(time.Hour / time.Millisecond),
 			Task:    &fabricv0.Envelope{Id: task, Capability: capability, Payload: []byte(task)},
 			Reserve: &fabricv0.Resources{Units: oneCPU},
 		})

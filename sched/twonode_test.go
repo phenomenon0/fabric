@@ -479,6 +479,7 @@ func (f *netFx) assign(t *testing.T, node, task string, coordEpoch uint64) *fabr
 	b, err := proto.Marshal(&fabricv0.Assign{
 		TaskId: task, Epoch: 1, CoordEpoch: coordEpoch,
 		LeaseUntil: timestamppb.New(now.Add(sched.LeaseTTL)),
+		LeaseMs:    uint64(sched.LeaseTTL / time.Millisecond),
 		Reserve:    &fabricv0.Resources{Units: oneCPU},
 		Task: &fabricv0.Envelope{
 			Id: task, Kind: fabricv0.Kind_TASK, Capability: "llm.generate",

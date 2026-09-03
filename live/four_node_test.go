@@ -89,8 +89,8 @@ const (
 // second copy would be a second opinion about what the journal means.
 type quad struct {
 	*fleet
-	pi, fed         Host
-	piArgs, fedArgs []string
+	pi, fed Host
+	piArgs  []string
 	// cpu is each node's advertised cpu_milli, read from its advert. Never
 	// hardcoded: the ceiling in (a) is "what this node said it had", and a
 	// literal here would make the assertion a statement about this file.
@@ -197,9 +197,10 @@ func setup4(t *testing.T) *quad {
 	// (c) need to ask — a worker that is dead, or that does not serve the
 	// capability, never acks, and ASSIGNED is only written after an ack, so a
 	// coordinator that keeps *choosing* it writes nothing to the ledger at all.
-	// Both of those are logged at Warn or Info, so the default handler's level
-	// is enough; only §7's ADMISSION_REJECTED is Debug and neither sub-test
-	// asks about queue admission.
+	// It records every "fabric/sched: assign*" line at any level (see
+	// assignLog.Enabled), so what these two sub-tests can see does not depend
+	// on a level chosen in another package — today's refusals are Warn and
+	// Info, and §7's ADMISSION_REJECTED is already Debug.
 	assigns := &assignLog{Handler: slog.Default().Handler(), rec: &assignRecs{}}
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "fabricd-live", Cell: liveCell, Store: dbPath,
@@ -246,7 +247,7 @@ func setup4(t *testing.T) *quad {
 		"-nats", piNats, "-cell", liveCell, "-node", piNode,
 		"-adapters", "probe", "-max-concurrency", fmt.Sprint(workerConcurrency),
 	}
-	q.fedArgs = []string{
+	fedArgs := []string{
 		"-nats", fedNats, "-cell", liveCell, "-node", fedNode,
 		"-adapters", "probe", "-max-concurrency", fmt.Sprint(workerConcurrency),
 	}
@@ -254,7 +255,7 @@ func setup4(t *testing.T) *quad {
 		host Host
 		bin  string
 		args []string
-	}{{mac, macBin, q.macArgs}, {pi, piBin, q.piArgs}, {fed, omenBin, q.fedArgs}} {
+	}{{mac, macBin, q.macArgs}, {pi, piBin, q.piArgs}, {fed, omenBin, fedArgs}} {
 		h.host.Send(t, h.bin)
 		// Registered before Start so cleanup also runs if Start fails halfway.
 		host := h.host
@@ -326,6 +327,20 @@ func (q *quad) spread(t *testing.T) {
 		if arches[node] == "" {
 			t.Fatalf("node %s is in the fleet but not in arches, so no probe of its can be checked "+
 				"against the hardware it claims to run on", node)
+		}
+		// The one pair `arch` cannot separate. omen and fedora-1 are both
+		// linux/amd64 and run the same binary, so until here the only thing
+		// tying the fedora worker to the fedora machine was that setup4 shelled
+		// out over `ssh omen@fedora-1` — an ssh alias change, a stale
+		// ~/.ssh/config or a hand-started omen worker wearing `-node fedora-1`
+		// would produce exactly this run's green split. cpu_milli is
+		// runtime.NumCPU()*1000 on the machine that started, so the advert
+		// already carries a per-machine discriminator for that pair; it was
+		// only being printed.
+		if want := cpus[node]; q.cpu[node] != want {
+			t.Errorf("node %s advertises cpu_milli %d but %s has %d cores: this worker is not running "+
+				"on the machine its -node flag names, so every per-node number in this test is about "+
+				"the wrong box", node, q.cpu[node], node, want/1000)
 		}
 	}
 	if _, ok := q.total(t, piNode)["vram_bytes"]; ok {
@@ -418,6 +433,14 @@ func (q *quad) spread(t *testing.T) {
 var arches = map[string]string{
 	"omen": "linux/amd64", "depths-mac": "darwin/arm64",
 	piNode: "linux/arm64", fedNode: "linux/amd64",
+}
+
+// cpus is each machine's core count times 1000 — what cmd/fabric-worker derives
+// its advertised cpu_milli from (runtime.NumCPU()*1000). It is the only thing
+// on the wire that tells omen and fedora-1 apart: same GOOS/GOARCH, same
+// binary, 16 cores against 8.
+var cpus = map[string]int64{
+	"omen": 16000, "depths-mac": 28000, piNode: 4000, fedNode: 8000,
 }
 
 // ---- (b) filter ----------------------------------------------------------
@@ -598,6 +621,16 @@ func (q *quad) unplug(t *testing.T) {
 		}
 		if o.expired > 1 {
 			t.Errorf("probe %s was reaped %d times; one death must cost one attempt", id, o.expired)
+		}
+		// §17 row 2's criterion is "re-placed exactly once", and attempts is not
+		// derivable from expired: a worker that acks and then hands the task
+		// back with a retryable error writes an ASSIGNED with no LEASE_EXPIRED,
+		// so a probe that cost three attempts would pass the reap checks alone.
+		// This is the one set the sub-test exists to measure, and it was the
+		// only one without the bound.
+		if o.attempts != o.expired+1 {
+			t.Errorf("probe %s lost %d lease(s) but was assigned %d times; one death must cost "+
+				"exactly one re-placement", id, o.expired, o.attempts)
 		}
 		if o.node == piNode {
 			t.Errorf("probe %s was completed by %s, the node that had just been killed", id, o.node)

@@ -14,6 +14,10 @@ option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct litera
 message Assign {
   string task_id = 1;
   uint64 epoch = 2;
+  // The end of the grant on the COORDINATOR's clock. It is written for the
+  // coordinator's own bookkeeping and for operators and logs — §5.3's reaper
+  // compares the tasks.lease_until column, not this field, and no worker reads
+  // it. The worker's deadline is lease_ms below, measured locally.
   google.protobuf.Timestamp lease_until = 3;
   Envelope task = 4;
   Resources reserve = 5;

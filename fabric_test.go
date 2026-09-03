@@ -609,3 +609,90 @@ func TestAPinnedCommandRunsOnceWhenTwoWorkersShareTheNode(t *testing.T) {
 			"the same at-most-once Command and the caller kept only the first reply", n, got)
 	}
 }
+
+// The three names that end up inside a bus subject — Config.Node, Config.Cell
+// and Capability.Name — are checked on the paths every embedder uses, not just
+// on the one cmd/fabric-worker uses.
+//
+// This is a wiring test, and it exists because the guard is invisible to every
+// other test in the repo: bus.CheckToken is covered as a pure function, but
+// deleting its three call sites here leaves the whole suite green while
+// restoring exactly what it was written for. `Node: "*"` subscribes
+// fabric.<cell>.at.*.cmd.<cap> and answers every OTHER node's pinned Do, which
+// on §15.2's display/reboot lane is Invariant XII's second reboot; `Cell: "*"`
+// crosses §13's isolation boundary and serves every cell; a capability named
+// ">" subscribes fabric.<cell>.cmd.> and answers for capabilities this worker
+// never registered.
+//
+// The legal dotted hostname is the other half, and it is the half that keeps
+// the guard from being re-tightened: `ssh depths-mac hostname` answers
+// "Depths-Mac-Studio.local", and os.Hostname is the -node default, so refusing
+// a dot made a working node a startup error. A dot only adds a subject token,
+// and both ends build the identical literal by concatenation.
+func TestOpenAndProvideRefuseANameThatWouldSubscribeSomebodyElsesSubjects(t *testing.T) {
+	bad := []string{"*", ">", "a..b", "a.", "has space"}
+	check := func(t *testing.T, what, name string, err error) {
+		t.Helper()
+		var ferr *fabric.Error
+		if !errors.As(err, &ferr) {
+			t.Fatalf("%s = %v, want a *fabric.Error: %q is a wildcard or an empty subject token, so "+
+				"this process would receive messages addressed to another name", what, err, name)
+		}
+		if ferr.Code != "SCHEMA_MISMATCH" {
+			t.Errorf("%s error code = %q, want SCHEMA_MISMATCH", what, ferr.Code)
+		}
+		if !strings.Contains(ferr.Message, name) {
+			t.Errorf("%s error %q does not quote %q, so it names nothing the operator can change",
+				what, ferr.Message, name)
+		}
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	for _, name := range bad {
+		t.Run("node="+name, func(t *testing.T) {
+			_, err := fabric.Open(context.Background(), fabric.Config{
+				Node: name, Bus: inproc.New(), Log: quiet,
+			})
+			check(t, "Open with Node "+name, name, err)
+		})
+		t.Run("cell="+name, func(t *testing.T) {
+			_, err := fabric.Open(context.Background(), fabric.Config{
+				Node: "omen", Cell: name, Bus: inproc.New(), Log: quiet,
+			})
+			check(t, "Open with Cell "+name, name, err)
+		})
+		t.Run("capability="+name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := openBusOnly(t, ctx, inproc.New(), "omen")
+			err := fabric.Provide(f, fabric.Capability{Name: name},
+				func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+					return in, nil
+				})
+			check(t, "Provide with Name "+name, name, err)
+		})
+	}
+
+	// And the node this fleet actually has. Refusing it is the regression in
+	// the other direction: a startup error on a machine that had worked.
+	t.Run("a real hostname with a dot", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f, err := fabric.Open(ctx, fabric.Config{
+			Node: "Depths-Mac-Studio.local", Cell: "home", Bus: inproc.New(), Log: quiet,
+		})
+		if err != nil {
+			t.Fatalf("Open with the Mac's own os.Hostname: %v; a dot only adds a subject token and "+
+				"both ends of every subject build the identical literal", err)
+		}
+		t.Cleanup(func() { f.Close() })
+		// probe.echo is the dotted capability name this repo ships, and it goes
+		// through the same guard.
+		if err := fabric.Provide(f, fabric.Capability{Name: "probe.echo"},
+			func(ctx context.Context, in *fabricv0.ProbeRequest) (*fabricv0.ProbeReply, error) {
+				return &fabricv0.ProbeReply{}, nil
+			}); err != nil {
+			t.Fatalf("Provide(probe.echo): %v; a dotted capability name is this repo's own", err)
+		}
+	})
+}

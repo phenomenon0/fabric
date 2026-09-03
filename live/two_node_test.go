@@ -1183,6 +1183,16 @@ func (r assignRec) String() string {
 	return r.at.Format(time.RFC3339) + " " + r.msg + " worker=" + r.worker
 }
 
+// Enabled is unconditional, and that is the point: the embedded handler's is
+// the process logger's level (Info), so a placement line logged below it would
+// never reach Handle and `since`/`sinceOn` would return an empty slice with
+// nothing to say it had. Those assertions are "the coordinator stopped choosing
+// the corpse" and "it never offered llm.generate to the CPU nodes" — both pass
+// vacuously on an empty slice. What gets recorded is decided by the message
+// prefix in Handle, here; the wrapped handler still re-filters for display, so
+// stderr is unchanged.
+func (a *assignLog) Enabled(context.Context, slog.Level) bool { return true }
+
 func (a *assignLog) Handle(ctx context.Context, r slog.Record) error {
 	if strings.HasPrefix(r.Message, "fabric/sched: assign") {
 		got := assignRec{at: r.Time, msg: r.Message}

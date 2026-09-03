@@ -345,6 +345,15 @@ func ProvideAll[I, O proto.Message](f *Fabric, caps []Capability, h func(ctx con
 	if len(caps) == 0 {
 		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: ProvideAll with no capabilities"}
 	}
+	// The capability name reaches the same concatenation Config.Node does:
+	// worker.bindCmd builds bus.SubjCmd(cell, name) and bus.SubjCmdAt(cell,
+	// node, name) from it. Open guards the two names it is given, but this one
+	// arrives here, so a `>` would subscribe fabric.<cell>.cmd.> — this worker
+	// answering every capability on the cell, which is the escape the node
+	// guard exists to close, one token over.
+	if err := bus.CheckToken("Capability.Name", caps[0].Name); err != nil {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+	}
 	var zi I
 	var zo O
 	pcs := make([]*fabricv0.Capability, 0, len(caps))

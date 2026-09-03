@@ -165,10 +165,16 @@ func SubjCmd(cell, capability string) string { return "fabric." + cell + ".cmd."
 // on one node from both running the handler for one at-most-once Command
 // (Invariant XII).
 //
-// The node goes before the capability so the name stays unambiguous: a
-// capability name may contain dots (`probe.echo`), a node name is one token,
-// and appending the node would make `cmd.probe.echo` on node `pi` and a
-// capability literally called `probe.echo.pi` the same subject.
+// The node goes before the capability, with the fixed `cmd` token between
+// them, so the two variable names cannot run into each other: appending the
+// node instead would make `cmd.probe.echo` on node `pi` and a capability
+// literally called `probe.echo.pi` the same subject, with nothing in between.
+// Both names may contain dots (`probe.echo`; `Depths-Mac-Studio.local`), and
+// what makes that safe is not that either is one token — it is that both ends
+// of this subject build the identical literal by concatenation, so an extra
+// token matches an extra token. CheckToken (below) refuses the names that
+// break that: a wildcard, whitespace, an empty token. fabric.ProvideAll runs
+// it over the capability name for exactly this reason.
 //
 // This does not put a host in a capability's identity (Invariant VI): the
 // identity is still the name, and the node is a property of the instance —

@@ -947,6 +947,20 @@ func (w *Worker) onAssign(m bus.Msg) {
 		// serves: the two disagree about what is here, which is what
 		// SCHEMA_MISMATCH names. Retryable, because another node may have it.
 		refuse(ack, "SCHEMA_MISMATCH", true, "no such capability: "+a.GetTask().GetCapability())
+	case a.GetLeaseMs() == 0:
+		// The grant has to arrive as a duration (§10 Assign.lease_ms): it is
+		// the only thing this worker can date its own deadline from, and
+		// RenewAll is the only worker-side expiry there is. Accepting an
+		// Assign without one leaves `expires` zero, so the expiry can never
+		// fire and Invariant XII's second half is off — silently, on this
+		// worker only, for as long as that producer is on the fleet. Refused
+		// rather than logged for the same reason an unknown capability is:
+		// the two ends disagree about the shape of the message, which is what
+		// SCHEMA_MISMATCH names, and a worker that cannot enforce a lease must
+		// not hold one. Retryable, because a differently-versioned coordinator
+		// is not this task's fault.
+		refuse(ack, "SCHEMA_MISMATCH", true, "Assign carries no lease_ms; this worker cannot date "+
+			"its own deadline and would never abort the attempt")
 	case w.cfg.MaxConcurrency > 0 && uint32(w.ledger.Held()) >= w.cfg.MaxConcurrency:
 		// §6 advertises max_concurrency and §8 scores against it, but nothing
 		// enforced it: a capability whose Requires is empty reserves nothing,
@@ -1005,10 +1019,10 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	// has already re-placed. The renew path (RenewAll) has always re-dated the
 	// deadline as now+ttl on one clock; this is the same arithmetic for the
 	// first grant.
-	if ms := a.GetLeaseMs(); ms > 0 {
-		at.ttl = time.Duration(ms) * time.Millisecond
-		at.expires = w.now().Add(at.ttl)
-	}
+	// Unconditional: assign refuses an Assign without a lease_ms above, so
+	// there is no path here that leaves the deadline unset.
+	at.ttl = time.Duration(a.GetLeaseMs()) * time.Millisecond
+	at.expires = w.now().Add(at.ttl)
 	w.mu.Lock()
 	w.held[a.GetTaskId()] = at
 	w.mu.Unlock()

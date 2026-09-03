@@ -232,6 +232,11 @@ func (h *harness) assignCap(task, capability, payload string, epoch, coordEpoch 
 	h.t.Helper()
 	b, err := proto.Marshal(&fabricv0.Assign{
 		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
+		// Every Assign a coordinator sends carries the grant, and the worker
+		// now refuses one that does not (§10 lease_ms), so the shared helper
+		// has to send one too. Long enough that no test here reaches it by
+		// accident: the deadline itself is the subject of assignLeased.
+		LeaseMs: uint64(time.Hour / time.Millisecond),
 		Task:    &fabricv0.Envelope{Id: task, Capability: capability, Payload: []byte(payload)},
 		Reserve: &fabricv0.Resources{Units: oneCPU},
 	})
@@ -514,7 +519,8 @@ func (h *harness) assignFree(task, payload string, epoch, coordEpoch uint64) *fa
 	h.t.Helper()
 	b, err := proto.Marshal(&fabricv0.Assign{
 		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
-		Task: &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
+		LeaseMs: uint64(time.Hour / time.Millisecond),
+		Task:    &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
 	})
 	if err != nil {
 		h.t.Fatalf("marshal assign: %v", err)
@@ -637,6 +643,44 @@ func TestTheLeaseDeadlineIsMeasuredOnTheWorkersOwnClockNotTheCoordinators(t *tes
 				t.Errorf("ledger holds %d after the lease expired, want 0", got)
 			}
 		})
+	}
+}
+
+// The other end of the same property: a grant this worker cannot read at all.
+// lease_ms is field 8 and additive, so an Assign without it is what a
+// pre-R2 coordinator — or any second producer of Assign — puts on the wire,
+// and the worker has nothing else to date a deadline from (lease_until is the
+// coordinator's clock, which is exactly what the test above rules out). An
+// accepted attempt would then have expires zero, RenewAll's expiry could never
+// fire, and Invariant XII's second half would be off on this node only, with
+// no error and no log — the same failure the test above fixes, restored by an
+// empty field instead of a wrong clock. So it is refused, coded, and the task
+// stays placeable elsewhere.
+func TestAnAssignWithNoLeaseGrantIsRefusedRatherThanRunWithNoDeadline(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("ungranted", false)
+
+	ack := h.assignLeased("T", "ungranted", 1, 0, 0, 0)
+	if ack.GetAccepted() {
+		t.Fatalf("the worker accepted an Assign with no lease_ms: it holds a task whose deadline is " +
+			"the zero time, so RenewAll can never expire it and a partitioned handler runs to " +
+			"completion past a lease the coordinator has already re-placed")
+	}
+	if got := ack.GetError().GetCode(); got != "SCHEMA_MISMATCH" {
+		t.Errorf("refusal code %q, want SCHEMA_MISMATCH: the two ends disagree about the shape of "+
+			"the message, and the coordinator branches on the code", got)
+	}
+	if !ack.GetError().GetRetryable() {
+		t.Errorf("the refusal is not retryable, so a coordinator that omits the grant fails the task " +
+			"outright instead of offering it to a node that can hold it")
+	}
+	if !strings.Contains(ack.GetReason(), "lease_ms") {
+		t.Errorf("refusal reason %q does not name lease_ms, so the operator's log says only that "+
+			"some schema disagreed", ack.GetReason())
+	}
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Errorf("ledger holds %d after a refused assign, want 0: the reservation was taken for an "+
+			"attempt that never started", got)
 	}
 }
 

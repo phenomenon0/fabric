@@ -50,6 +50,13 @@ type Store struct {
 	// package goes through begin(), which is what the batching claim is about.
 	txns atomic.Uint64
 
+	// closed is set by Close before either pool is torn down, so a Watch
+	// goroutine still in flight can tell an orderly shutdown from a read that
+	// actually failed. Without it every Close with a live watcher printed an
+	// ERROR ("sql: database is closed", or "disk I/O error" once the file is
+	// gone) on the happy path, which is how a real one gets skimmed past.
+	closed atomic.Bool
+
 	mu    sync.Mutex
 	subs  map[int]chan struct{}
 	nextS int
@@ -117,6 +124,7 @@ func dsn(path string, readOnly bool) string {
 // to the database — which is a t.TempDir cleanup racing a live handle, not a
 // test bug.
 func (s *Store) Close() error {
+	s.closed.Store(true)
 	err := s.r.Close()
 	if err2 := s.w.Close(); err == nil {
 		err = err2

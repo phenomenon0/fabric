@@ -24,9 +24,13 @@ const (
 )
 
 type Assign struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	TaskId     string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
-	Epoch      uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	TaskId string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch  uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	// The end of the grant on the COORDINATOR's clock. It is written for the
+	// coordinator's own bookkeeping and for operators and logs — §5.3's reaper
+	// compares the tasks.lease_until column, not this field, and no worker reads
+	// it. The worker's deadline is lease_ms below, measured locally.
 	LeaseUntil *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=lease_until,json=leaseUntil" json:"lease_until,omitempty"`
 	Task       *Envelope              `protobuf:"bytes,4,opt,name=task" json:"task,omitempty"`
 	Reserve    *Resources             `protobuf:"bytes,5,opt,name=reserve" json:"reserve,omitempty"`
