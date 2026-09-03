@@ -50,9 +50,16 @@ func run() error {
 		port  = flag.Int("port", 4222, "port the embedded NATS server listens on")
 		cellN = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
+		// §13.1 rule 1: a standby fabricd watches FABRIC_CELLS/coord.<cell> and
+		// takes over when the leader's lease expires. It can only watch a key it
+		// can reach, and two coordinators on one bus cannot both own the port
+		// that bus listens on — so a standby has to join a server it does not
+		// host. Empty keeps the default: embed a server on -host/-port, which is
+		// the single-coordinator deployment every phase before 8 runs.
+		natsURL = flag.String("nats", "", "join an existing NATS server at this URL instead of embedding one (§13.1 standby)")
 	)
 	flag.Parse()
-	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds}
+	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, natsURL: *natsURL}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -64,7 +71,10 @@ func run() error {
 // actually is — rather than the one pure predicate inside it.
 type config struct {
 	db, host, cell, creds string
-	port                  int
+	// natsURL, when set, makes this coordinator a client of an existing server
+	// rather than the host of a new one. host and port are then unused.
+	natsURL string
+	port    int
 	// renew is how often leadership is renewed; 0 means cell.RenewEvery. The
 	// test sets it so a takeover is observed in milliseconds instead of a
 	// third of the lease.
@@ -86,12 +96,20 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	}
 	defer st.Close()
 
-	b, err := natsbus.Open(ctx, natsbus.Config{
-		Cell: cfg.cell, Creds: cfg.creds, Host: cfg.host, Port: cfg.port,
+	bcfg := natsbus.Config{Cell: cfg.cell, Creds: cfg.creds}
+	if cfg.natsURL != "" {
+		// A joiner hosts nothing, so it declares no StoreDir: the JetStream
+		// state belongs to the server that owns it, and a second directory
+		// beside a second ledger would be a second opinion about the same
+		// streams.
+		bcfg.URL = cfg.natsURL
+	} else {
+		bcfg.Host, bcfg.Port = cfg.host, cfg.port
 		// JetStream state next to the ledger: the two are one node's state and
 		// backing up one without the other is backing up neither.
-		StoreDir: filepath.Join(filepath.Dir(cfg.db), "jetstream"),
-	})
+		bcfg.StoreDir = filepath.Join(filepath.Dir(cfg.db), "jetstream")
+	}
+	b, err := natsbus.Open(ctx, bcfg)
 	if err != nil {
 		return err
 	}
