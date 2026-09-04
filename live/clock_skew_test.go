@@ -3,22 +3,34 @@
 // This file's property is whether lease ownership is decided by one clock —
 // the coordinator's, via store.Reap comparing lease_until against its own
 // now() — or by whichever machine happens to be running the worker. That
-// question is unanswerable on an injected clock: a fake clock is set by the
-// same test that reads it, so a bug that let a worker's own view of time
-// decide who holds a lease would be invisible on it, because "the injected
-// clock" and "the worker's clock" are the same value by construction. It is
+// question is unanswerable on a fake clock: sched's fake clock is a value the
+// test hands to the code under test, so "the injected clock" and "the worker's
+// clock" are the same variable by construction, and a bug that let a worker's
+// own view of time decide who holds a lease would be invisible. It is
 // answerable only against a machine whose clock the coordinator does not
-// control and does not agree with. The Pi 4 in this fleet has no
-// battery-backed RTC — it free-runs from whatever NTP gave it at its last boot
-// and, per setupSkew's own measurement below, sits days behind omen's clock
-// today. If lease adjudication were ever rewritten to read a worker's
-// advertised clock instead of comparing lease_until against the coordinator's
-// own now() (sched/coordinator.go's c.now(), fed straight into
-// store.Store.Reap), that node's multi-day skew would make the bug impossible
-// to miss: leases reaped off it instantly, or never reaped at all. Landing in
-// the same reap window as a node whose clock agrees with omen's to within a
-// second is the only evidence there is that the coordinator never looked at
-// the worker's clock at all.
+// control and does not agree with.
+//
+// skewInject below is not that fake clock, and the difference is the whole
+// design. It steps the Pi's real system clock through timedatectl and date, on
+// the far side of an ssh connection, before any worker starts. The worker
+// process then reads a wrong OS clock it did not choose and cannot see is
+// wrong — which is the situation being tested — while this test only ever
+// reads omen's. Two machines, two clocks, and the disagreement between them is
+// real even though the moment it began was chosen.
+//
+// It used to be inherited rather than chosen. The Pi 4 in this fleet has no
+// battery-backed RTC, so until it was given an NTP source it could reach, it
+// free-ran days behind omen on every boot. That was a real fault, and a
+// reproducible test only by accident — fixing the fleet's timekeeping
+// (ca62568) turned it into a test that could never pass again.
+//
+// If lease adjudication were ever rewritten to read a worker's advertised
+// clock instead of comparing lease_until against the coordinator's own now()
+// (sched/coordinator.go's c.now(), fed straight into store.Store.Reap), the
+// Pi's skew would make the bug impossible to miss: leases reaped off it
+// instantly, or never reaped at all. Landing in the same reap window as a node
+// whose clock agrees with omen's to within a second is the only evidence there
+// is that the coordinator never looked at the worker's clock at all.
 package live
 
 import (
@@ -44,17 +56,86 @@ import (
 	"github.com/phenomenon0/fabric/worker"
 )
 
-// skewMinDrift is the floor this test demands of the Pi's measured skew
-// before it trusts its own result. A bug that let a worker's clock decide
-// lease ownership would already be visible at a skew of a few seconds against
-// a 30 s LeaseTTL, but a few seconds is also comfortably inside ordinary NTP
-// and ssh-round-trip jitter, so a test pinned there would flip on noise as
-// often as on a real regression. An hour is nowhere near that line — the Pi's
-// observed skew is on the order of days — so demanding at least an hour keeps
-// the test from quietly passing on a day the Pi's clock is closer to sane than
-// usual while still being far short of the multi-day drift this fleet actually
-// produces.
+// skewMinDrift is the floor this test demands of the Pi's measured skew before
+// it trusts its own result. A bug that let a worker's clock decide lease
+// ownership would already be visible at a skew of a few seconds against a 30 s
+// LeaseTTL, but a few seconds is also comfortably inside ordinary NTP and
+// ssh-round-trip jitter, so a test pinned there would flip on noise as often as
+// on a real regression. An hour is nowhere near that line.
+//
+// It is a check on skewInject below, not on the weather. This test used to
+// inherit its fault from the hardware: the Pi has no battery-backed RTC and,
+// until it was given an NTP source it could actually reach, free-ran days
+// behind omen on every boot. That made the test real but not reproducible —
+// and the day the fleet was fixed (ca62568) it became a test that could only
+// fail. The skew is now set on purpose, and this floor is what catches the
+// injection silently not landing, which would otherwise leave the whole run
+// asserting against a Pi in perfect sync.
 const skewMinDrift = time.Hour
+
+// skewInjected is how far back skewInject puts the Pi's clock. Comfortably over
+// skewMinDrift so an ssh round trip cannot straddle the floor, and far short of
+// the multi-day drift the hardware used to produce on its own — the property
+// under test is that the coordinator's clock decides lease ownership, and one
+// clock being hours wrong settles that as well as one being days wrong.
+const skewInjected = 5 * time.Hour
+
+// skewInject puts the Pi's clock skewInjected into the past and restores it
+// when the test ends. It is the same shape as this suite's other faults — the
+// kill -9 in TestFourNodes, the SIGSTOP in TestTwoNodes — a thing done to the
+// fleet on purpose, at a known moment, and undone after.
+//
+// timesyncd has to be stopped before the clock can be moved, or it corrects the
+// step within a poll and the test races its own fault. Restoring turns it back
+// on rather than stepping the clock forward again, so the Pi re-syncs from the
+// source it already has (omen, over the USB link — it has no internet route)
+// and lands on the fleet's time rather than on this process's idea of it.
+//
+// The restore then waits for the step to actually land, because set-ntp true
+// only enables the client — the correction arrives a poll later. Returning
+// early would leave the next test in a full-suite run measuring a Pi that is
+// still skewInjected behind and logging that as its evidence; TestFourNodes
+// and TestResourcePlacement only log skew rather than assert on it, so nothing
+// would fail, and a wrong number in a passing test's evidence is worse than a
+// failure. Waiting here is what makes "undone after" true when it returns.
+func skewInject(t *testing.T, h Host) {
+	t.Helper()
+	// Registered before the clock is touched: a failure between the two
+	// commands below must still leave the fleet keeping time.
+	t.Cleanup(func() {
+		if _, err := h.Try("sudo -n timedatectl set-ntp true"); err != nil {
+			t.Errorf("could not re-enable NTP on %s, so it is left with a clock %s behind the "+
+				"fleet and every later run of this suite starts from a lie: %v", h.Addr, skewInjected, err)
+			return
+		}
+		// Try rather than Skew: Skew fatals on a bad ssh round trip, and a
+		// fatal raised from a cleanup would fail a test that already passed
+		// over one flaky connection. Here a blip is just another poll.
+		deadline := time.Now().Add(90 * time.Second)
+		last := "no successful reading"
+		for {
+			out, err := h.Try("date -u +%s")
+			if err != nil {
+				last = fmt.Sprintf("last ssh attempt failed: %v", err)
+			} else if sec, perr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); perr != nil {
+				last = fmt.Sprintf("last reading %q is not a Unix time", strings.TrimSpace(out))
+			} else if d := time.Unix(sec, 0).Sub(time.Now()).Round(time.Second); d > -time.Minute && d < time.Minute {
+				return
+			} else {
+				last = fmt.Sprintf("still %s off omen's clock", d)
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("NTP is back on at %s but it has not resynced after 90s (%s), so the injected "+
+					"fault outlived the test that injected it and any later test measuring this node "+
+					"is reading a lie", h.Addr, last)
+				return
+			}
+			time.Sleep(2 * time.Second)
+		}
+	})
+	h.Run(t, "sudo -n timedatectl set-ntp false")
+	h.Run(t, fmt.Sprintf("sudo -n date -s '-%d seconds'", int64(skewInjected.Seconds())))
+}
 
 // skewFleet is TestClockSkew's own two-remote-node fleet: omen's embedded
 // coordinator, a worker on depths-mac (clock effectively in sync with omen)
@@ -246,10 +327,12 @@ func setupSkew(t *testing.T) *skewFleet {
 		h.MustIdle(t)
 	}
 
-	// Skew, measured before a single binary is built. This is the whole
-	// instrument the test depends on, so it is worth failing fast and cheaply
-	// (three ssh round trips) rather than after cross-compiling three
-	// binaries and standing up a coordinator.
+	// The fault goes in before a single binary is built, and the measurement
+	// that follows is what proves it landed. Both are worth doing here rather
+	// than after cross-compiling three binaries and standing up a coordinator:
+	// this is the whole instrument the test depends on, and it costs four ssh
+	// round trips to find out it is broken.
+	skewInject(t, pi)
 	skew := map[string]time.Duration{
 		"depths-mac": mac.Skew(t),
 		piNode:       pi.Skew(t),
@@ -257,10 +340,12 @@ func setupSkew(t *testing.T) *skewFleet {
 	}
 	t.Logf("clock-skew: skew vs omen measured over ssh (`date -u +%%s`, halved round trip) — %v", skew)
 	if d := skew[piNode]; d > -skewMinDrift && d < skewMinDrift {
-		t.Fatalf("pi's measured skew vs omen is only %s, under this test's %s floor: the whole point of "+
-			"running this on the Pi is a disagreement large enough that a coordinator reading the wrong "+
-			"clock would be unmissable, and %s is not that — rerun once the Pi has drifted further from "+
-			"NTP (it has no battery-backed RTC and free-runs from its last boot)", d, skewMinDrift, d)
+		t.Fatalf("skewInject asked for %s of drift on the pi and its measured skew vs omen is only %s, "+
+			"under this test's %s floor: the whole point of running this on the Pi is a disagreement "+
+			"large enough that a coordinator reading the wrong clock would be unmissable, and %s is not "+
+			"that. Check that `sudo -n timedatectl` and `sudo -n date` still run without a password "+
+			"there — a silent sudo failure leaves the clock correct and everything below asserting "+
+			"nothing", skewInjected, d, skewMinDrift, d)
 	}
 
 	omenBin := build(t, "linux", "amd64", filepath.Join(dir, localBin("linux", "amd64")))
