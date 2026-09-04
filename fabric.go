@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -19,7 +20,9 @@ import (
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
 	"github.com/phenomenon0/fabric/cell"
+	"github.com/phenomenon0/fabric/internal/capcontract"
 	"github.com/phenomenon0/fabric/internal/fp"
+	"github.com/phenomenon0/fabric/internal/res"
 	"github.com/phenomenon0/fabric/internal/telemetry"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
@@ -62,12 +65,16 @@ type Config struct {
 const DefaultCallTimeout = 30 * time.Second
 
 type Fabric struct {
-	cfg   Config
-	bus   bus.Bus
-	st    *store.Store
-	obj   *object.Store
-	coord *sched.Coordinator
-	w     *worker.Worker
+	cfg Config
+	bus bus.Bus
+	// privateBus is true only for the bus Open created itself. A caller-supplied
+	// inproc bus may be shared by several Fabric instances and therefore needs
+	// the same coordinator fence and object publication as any network bus.
+	privateBus bool
+	st         *store.Store
+	obj        *object.Store
+	coord      *sched.Coordinator
+	w          *worker.Worker
 
 	// lease is the coordinator lease this Fabric holds while it runs one
 	// (§13.1), and renewed is closed when the goroutine renewing it is gone.
@@ -85,7 +92,9 @@ type Fabric struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu sync.Mutex
+	mu        sync.Mutex
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Open builds the fabric. The coordinator is started before the worker so the
@@ -112,24 +121,33 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	if cfg.Bus == nil {
+	privateBus := cfg.Bus == nil
+	if privateBus {
 		cfg.Bus = inproc.New()
 	}
-	if cfg.MaxConcurrency <= 0 {
+	if cfg.MaxConcurrency < 0 || uint64(cfg.MaxConcurrency) > math.MaxUint32 {
+		return nil, &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: Config.MaxConcurrency must fit a uint32"}
+	}
+	if cfg.MaxConcurrency == 0 {
 		cfg.MaxConcurrency = 8
+	}
+	if !res.Valid(cfg.Resources) {
+		return nil, &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: Config.Resources contains an empty key or negative capacity"}
 	}
 
 	if cfg.Objects == "" {
 		cfg.Objects = DefaultObjectDir(cfg.Store)
 	}
 
-	f := &Fabric{cfg: cfg, bus: cfg.Bus}
+	f := &Fabric{cfg: cfg, bus: cfg.Bus, privateBus: privateBus}
 	f.ctx, f.cancel = context.WithCancel(ctx)
 
 	// The CAS is opened before anything can be submitted or placed: §11's
 	// spill rule runs on the Submit path, and a node whose object store failed
 	// to open would truncate a large payload into a task row rather than fail.
-	obj, err := object.Open(cfg.Objects, objectBus(f.bus))
+	obj, err := object.Open(cfg.Objects, objectBus(f.bus, f.privateBus))
 	if err != nil {
 		f.cancel()
 		return nil, err
@@ -239,7 +257,7 @@ func Attach(ctx context.Context, cfg Config, st *store.Store, co *sched.Coordina
 
 	// Same ordering guarantee as Open (§11): the CAS has to be open before
 	// anything reaches Submit's spill.
-	obj, err := object.Open(cfg.Objects, objectBus(f.bus))
+	obj, err := object.Open(cfg.Objects, objectBus(f.bus, f.privateBus))
 	if err != nil {
 		f.cancel()
 		return nil, err
@@ -268,7 +286,7 @@ func Attach(ctx context.Context, cfg Config, st *store.Store, co *sched.Coordina
 // claim closes it, with the same CAS cmd/fabricd uses — there is one
 // coordinator lease in this system, not one per entry point.
 func (f *Fabric) leadCell(ctx context.Context) error {
-	if _, private := f.bus.(*inproc.Bus); private {
+	if f.privateBus {
 		// A private bus has no other coordinator on it by construction, and
 		// nothing outside this process can read the epoch it would claim.
 		return nil
@@ -328,6 +346,11 @@ func (f *Fabric) renew() {
 				if f.ctx.Err() != nil {
 					return
 				}
+				if !cell.Fatal(err, f.lease.Until(), f.cfg.Now()) {
+					f.cfg.Log.Warn("fabric: coordinator lease renewal failed; retrying inside the lease margin",
+						"cell", f.cfg.Cell, "epoch", f.lease.Epoch(), "err", err)
+					continue
+				}
 				f.cfg.Log.Error("fabric: lost the coordinator lease; this node stops placing",
 					"cell", f.cfg.Cell, "epoch", f.lease.Epoch(), "err", err)
 				f.coord.Close()
@@ -362,8 +385,8 @@ func (f *Fabric) coordEpoch() uint64 {
 // resident for §17 row 3's input — for a peer that by construction does not
 // exist. Invariant VII's single-process fabric reads its spilled payloads back
 // out of the local directory it just wrote them to.
-func objectBus(b bus.Bus) bus.Bus {
-	if _, local := b.(*inproc.Bus); local {
+func objectBus(b bus.Bus, private bool) bus.Bus {
+	if private {
 		return nil
 	}
 	return b
@@ -384,24 +407,26 @@ func (f *Fabric) Drain(ctx context.Context) error {
 }
 
 func (f *Fabric) Close() error {
-	f.cancel()
-	if f.w != nil {
-		f.w.Close()
-	}
-	// Attach wraps a store and coordinator it did not open — the caller still
-	// owns and is still running them (see Attach) — so closing them here
-	// would pull them out from under whoever called Attach.
-	if f.attached {
-		return nil
-	}
-	if f.coord != nil {
-		f.coord.Close()
-	}
-	f.dropLease()
-	if f.st != nil {
-		return f.st.Close()
-	}
-	return nil
+	f.closeOnce.Do(func() {
+		f.cancel()
+		if f.w != nil {
+			f.w.Close()
+		}
+		// Attach wraps a store and coordinator it did not open — the caller still
+		// owns and is still running them (see Attach) — so closing them here
+		// would pull them out from under whoever called Attach.
+		if f.attached {
+			return
+		}
+		if f.coord != nil {
+			f.coord.Close()
+		}
+		f.dropLease()
+		if f.st != nil {
+			f.closeErr = f.st.Close()
+		}
+	})
+	return f.closeErr
 }
 
 // dropLease hands leadership back. Nothing happens if this Fabric never held
@@ -446,26 +471,16 @@ func Provide[I, O proto.Message](f *Fabric, cap Capability, h func(ctx context.C
 // same name replaces the whole set, which is how the residency ticker
 // republishes `loaded` without the advert growing an entry per swap.
 func ProvideAll[I, O proto.Message](f *Fabric, caps []Capability, h func(ctx context.Context, in I) (O, error)) error {
-	if len(caps) == 0 {
-		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: ProvideAll with no capabilities"}
+	if h == nil {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: ProvideAll with a nil handler"}
 	}
-	// The capability name reaches the same concatenation Config.Node does:
-	// worker.bindCmd builds bus.SubjCmd(cell, name) and bus.SubjCmdAt(cell,
-	// node, name) from it. Open guards the two names it is given, but this one
-	// arrives here, so a `>` would subscribe fabric.<cell>.cmd.> — this worker
-	// answering every capability on the cell, which is the escape the node
-	// guard exists to close, one token over.
-	if err := bus.CheckToken("Capability.Name", caps[0].Name); err != nil {
-		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+	if err := validateCapabilitySet(caps); err != nil {
+		return err
 	}
 	var zi I
 	var zo O
 	pcs := make([]*fabricv0.Capability, 0, len(caps))
 	for _, c := range caps {
-		if c.Name != caps[0].Name {
-			return &Error{Code: ErrSchemaMismatch.Code,
-				Message: "fabric: ProvideAll mixes capability names " + caps[0].Name + " and " + c.Name}
-		}
 		pcs = append(pcs, capProto(c, zi, zo))
 	}
 	if err := f.w.RegisterAll(caps[0].Name, pcs, func(ctx context.Context, req []byte) ([]byte, error) {
@@ -482,6 +497,35 @@ func ProvideAll[I, O proto.Message](f *Fabric, caps []Capability, h func(ctx con
 		return err
 	}
 	return f.advertise()
+}
+
+func validateCapabilitySet(caps []Capability) error {
+	if len(caps) == 0 {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: capability set is empty"}
+	}
+	// The capability name reaches the same concatenation Config.Node does:
+	// worker.bindCmd builds bus.SubjCmd(cell, name) and bus.SubjCmdAt(cell,
+	// node, name) from it. Open guards the two names it is given, but this one
+	// arrives here, so a `>` would subscribe fabric.<cell>.cmd.> — this worker
+	// answering every capability on the cell, which is the escape the node
+	// guard exists to close, one token over.
+	if err := bus.CheckToken("Capability.Name", caps[0].Name); err != nil {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+	}
+	for _, c := range caps {
+		if c.Name != caps[0].Name {
+			return &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: ProvideAll mixes capability names " + caps[0].Name + " and " + c.Name}
+		}
+		timeoutMS := c.Timeout.Milliseconds()
+		if !res.Valid(c.Requires) || c.Cost.PerCall < 0 || c.Cost.PerUnit < 0 || c.Timeout < 0 ||
+			(c.Timeout > 0 && timeoutMS == 0) || timeoutMS > int64(^uint32(0)) ||
+			(c.Cost.PerUnit > 0 && c.Cost.Unit == "") {
+			return &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: capability " + c.Name + " has invalid resources, cost, unit, or timeout"}
+		}
+	}
+	return nil
 }
 
 // Placed is the capability instance §8 chose for the task this handler is
@@ -529,15 +573,17 @@ func ReportProgress(ctx context.Context, fraction float32, note string) {
 // stop matching what the handler actually decodes (§10).
 func capProto(cap Capability, zi, zo proto.Message) *fabricv0.Capability {
 	return &fabricv0.Capability{
-		Name:       cap.Name,
-		Attrs:      cap.Attrs,
-		Requires:   &fabricv0.Resources{Units: cap.Requires},
-		Idempotent: cap.Idempotent,
-		Risk:       string(cap.Risk),
-		SideEffect: string(cap.SideEffect),
-		TimeoutMs:  uint32(cap.Timeout.Milliseconds()),
-		RequestFp:  fp.FingerprintOf(zi),
-		ReplyFp:    fp.FingerprintOf(zo),
+		Name:        cap.Name,
+		Attrs:       cap.Attrs,
+		Requires:    &fabricv0.Resources{Units: cap.Requires},
+		Idempotent:  cap.Idempotent,
+		Risk:        string(cap.Risk),
+		SideEffect:  string(cap.SideEffect),
+		TimeoutMs:   uint32(cap.Timeout.Milliseconds()),
+		RequestFp:   fp.FingerprintOf(zi),
+		ReplyFp:     fp.FingerprintOf(zo),
+		RequestType: string(zi.ProtoReflect().Descriptor().FullName()),
+		ReplyType:   string(zo.ProtoReflect().Descriptor().FullName()),
 		Cost: &fabricv0.Cost{
 			PerCallMicro: cap.Cost.PerCall,
 			PerUnitMicro: cap.Cost.PerUnit,
@@ -598,6 +644,25 @@ type TaskSpec struct {
 
 type TaskOption func(*TaskSpec)
 
+func validateTaskSpec(cap string, spec TaskSpec) error {
+	if err := bus.CheckToken("capability", cap); err != nil {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+	}
+	if spec.Queue == "" {
+		return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: queue is empty"}
+	}
+	if !res.Valid(spec.Requires) || spec.EstimatedUnits < 0 || spec.MaxCost < 0 || spec.MaxAttempts < 0 {
+		return &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: task resources, estimated units, max cost, and max attempts must be non-negative"}
+	}
+	for _, ref := range spec.Inputs {
+		if !object.Valid(ref.Hash) {
+			return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: invalid input object reference " + ref.Hash}
+		}
+	}
+	return nil
+}
+
 func Queue(id string) TaskOption      { return func(s *TaskSpec) { s.Queue = id } }
 func Priority(p int) TaskOption       { return func(s *TaskSpec) { s.Priority = p } }
 func Needs(r Resources) TaskOption    { return func(s *TaskSpec) { s.Requires = r } }
@@ -652,12 +717,19 @@ func Timeout(d time.Duration) CallOption { return func(s *CallSpec) { s.Timeout 
 // Submit durably enqueues a task and returns its id. It marshals in and calls
 // SubmitRaw with the "batch" default queue — see SubmitRaw for what
 // submission actually does and why the queue argument exists there.
+//
+// The request-contract check against the advert lives here rather than in the
+// submit body because this is the only layer that has a descriptor to check.
 func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...TaskOption) (TaskID, error) {
+	if in == nil || !in.ProtoReflect().IsValid() {
+		return "", &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: task request is nil"}
+	}
 	marshalled, err := proto.Marshal(in)
 	if err != nil {
 		return "", err
 	}
-	return SubmitRaw(ctx, f, cap, "batch", marshalled, opts...)
+	return submitRaw(ctx, f, cap, "batch", marshalled,
+		fp.FingerprintOf(in), string(in.ProtoReflect().Descriptor().FullName()), opts...)
 }
 
 // SubmitRaw durably enqueues a task from already-marshalled bytes and returns
@@ -690,12 +762,25 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 // schema on the caller's behalf. The error is retryable, so a caller that
 // expects the provider to arrive can retry; §21 records the choice.
 func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opts ...TaskOption) (TaskID, error) {
+	return submitRaw(ctx, f, cap, queue, in, nil, "", opts...)
+}
+
+// requestType empty skips the request-contract check, which is the raw
+// caller's case and not a hole in it: a relay handler forwards a payload it
+// never decoded, so it has no descriptor of its own to compare against the
+// advert. The typed Submit that started the chain already made that
+// comparison, and §11's spill would have to be undone to redo it here.
+func submitRaw(ctx context.Context, f *Fabric, cap, queue string, in, requestFP []byte,
+	requestType string, opts ...TaskOption) (TaskID, error) {
 	if f.st == nil {
 		return "", &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator (Config.Store is empty)"}
 	}
 	spec := TaskSpec{Queue: queue}
 	for _, o := range opts {
 		o(&spec)
+	}
+	if err := validateTaskSpec(cap, spec); err != nil {
+		return "", err
 	}
 
 	// The advert is the source of truth for what a capability costs and needs
@@ -704,6 +789,13 @@ func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opt
 	adv, gated, err := f.capability(cap, spec.Attrs)
 	if err != nil {
 		return "", err
+	}
+	if requestType != "" && (!bytes.Equal(requestFP, adv.GetRequestFp()) || requestType != adv.GetRequestType()) {
+		return "", &Error{
+			Code: ErrSchemaMismatch.Code,
+			Message: fmt.Sprintf("fabric: %s expects %s (%x), caller supplied %s (%x)", cap,
+				adv.GetRequestType(), adv.GetRequestFp(), requestType, requestFP),
+		}
 	}
 	requires := spec.Requires
 	if requires == nil {
@@ -714,7 +806,11 @@ func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opt
 		PerUnit: adv.GetCost().GetPerUnitMicro(),
 		Unit:    adv.GetCost().GetUnit(),
 	}
-	est := cost.Estimate(spec.EstimatedUnits)
+	est, ok := cost.estimate(spec.EstimatedUnits)
+	if !ok {
+		return "", &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: capability cost estimate is negative or overflows int64"}
+	}
 	if spec.MaxCost > 0 && est > spec.MaxCost {
 		return "", &Error{
 			Code: ErrBudgetExceeded.Code, Retryable: false,
@@ -742,10 +838,6 @@ func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opt
 	if err != nil {
 		return "", err
 	}
-	if err := f.backpressure(spec.Queue); err != nil {
-		return "", err
-	}
-
 	inputs := make([]string, 0, len(spec.Inputs))
 	for _, r := range spec.Inputs {
 		inputs = append(inputs, r.Hash)
@@ -759,19 +851,22 @@ func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opt
 	if gated {
 		block = BlockApprovalRequired
 	}
-	// Counted before the row is written, so §17 row 3's byte counter measures
-	// what the coordinator actually accepted rather than what the bus carried:
-	// on a single-process fabric Submit is the coordinator's whole input.
-	f.coord.Ingest(len(payload))
-	id, _, err := f.st.Submit(f.cfg.Now(), store.Submission{
+	id, existing, err := f.st.Submit(f.cfg.Now(), store.Submission{
 		Queue: spec.Queue, Capability: cap, Scope: spec.Scope, Attrs: spec.Attrs,
 		// §10's carrier, taken from the caller's context here because this is
 		// the last point at which it exists: placement runs on the
 		// coordinator's own goroutine minutes later, so a trace not written
 		// with the row is a task that starts a new one on whichever node runs
 		// it.
-		Trace:    telemetry.Inject(ctx),
-		Requires: requires, RequestFP: adv.GetRequestFp(), Request: payload, RequestRef: ref,
+		Trace:               telemetry.Inject(ctx),
+		Requires:            requires,
+		RequestFP:           adv.GetRequestFp(),
+		RequestType:         adv.GetRequestType(),
+		ReplyFP:             adv.GetReplyFp(),
+		ReplyType:           adv.GetReplyType(),
+		ContractFP:          capcontract.Fingerprint(adv),
+		CapabilityTimeoutMS: adv.GetTimeoutMs(),
+		Request:             payload, RequestRef: ref,
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),
 		Deadline: spec.Deadline, NotBefore: spec.NotBefore, BlockReason: block,
@@ -783,7 +878,12 @@ func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opt
 		Parent:     spec.Parent,
 	})
 	if err != nil {
-		return "", err
+		return "", f.translate(err)
+	}
+	if !existing {
+		// BytesIn measures accepted task data. An idempotent retry returns an
+		// existing row and a max-pending refusal accepts no new coordinator data.
+		f.coord.Ingest(len(payload))
 	}
 	f.nudge()
 	return TaskID(id), nil
@@ -796,7 +896,7 @@ func (f *Fabric) nudge() {
 	if f.coord == nil {
 		return
 	}
-	go func() { _ = f.coord.CycleNow(f.ctx) }()
+	f.coord.Nudge()
 }
 
 // capability finds an advertised capability by name AND the attribute
@@ -822,7 +922,11 @@ func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Cap
 	}
 	var found *fabricv0.Capability
 	var gated bool
+	now := f.cfg.Now()
 	for _, w := range ws {
+		if w.Draining || now.Sub(w.LastHeartbeat) > sched.WorkerDeadAfter {
+			continue
+		}
 		c := sched.CapOf(w.Advert, name, attrs, nil)
 		if c == nil {
 			continue
@@ -832,21 +936,14 @@ func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Cap
 			found = c
 			continue
 		}
-		// Two providers that disagree about the request shape cannot both be
-		// described by one task row: the row carries exactly one request_fp,
-		// and placement refuses every candidate that does not match it. Say so
-		// here rather than submitting work that can only ever be placed on
-		// whichever node happened to be read first.
-		//
-		// Before the merge, not after: stricter may return `c` itself, and the
-		// comparison then read c against c and was true for every input — the
-		// check could only ever fire when the first provider happened to be the
-		// stricter one, which is the arbitrary worker_id order the merge exists
-		// to stop depending on.
-		if !bytes.Equal(found.GetRequestFp(), c.GetRequestFp()) {
+		// A task freezes every policy that affects its safety, not only the
+		// request shape. Resolving idempotence, timeout, price, risk, side effects,
+		// or reply schema by worker-id order can make the scheduler place work
+		// under a contract different from the one admission approved.
+		if !capcontract.Equal(found, c) {
 			return nil, false, &Error{
 				Code: ErrSchemaMismatch.Code,
-				Message: "providers of " + name + " disagree about the request schema; " +
+				Message: "providers of " + name + " disagree about the capability contract; " +
 					"constrain the choice with fabric.Attr",
 			}
 		}
@@ -901,40 +998,10 @@ type TaskStatus struct {
 	Reason *Error
 }
 
-// backpressure is §7's max_pending, enforced where it can do something: at
-// submission. Checked on the admission edge it would be a no-op, because
-// admitting a task is what makes the pending count go down.
-func (f *Fabric) backpressure(queue string) error {
-	qs, err := f.st.Queues()
-	if err != nil {
-		return err
-	}
-	for _, q := range qs {
-		if q.ID != queue {
-			continue
-		}
-		if q.MaxPending == nil {
-			return nil
-		}
-		_, _, pending, err := f.st.Counts(queue)
-		if err != nil {
-			return err
-		}
-		if pending >= *q.MaxPending {
-			return &Error{
-				Code: ErrAdmissionRejected.Code, Retryable: true,
-				Message: fmt.Sprintf("queue %s already has %d pending (max_pending %d)", queue, pending, *q.MaxPending),
-			}
-		}
-		return nil
-	}
-	return &Error{Code: ErrNotFound.Code, Message: "no such queue: " + queue}
-}
-
 // Await blocks until the task finishes and returns its typed result.
 func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error) {
 	var zero O
-	b, err := awaitBytes(ctx, f, id)
+	b, err := awaitBytes(ctx, f, id, fp.FingerprintOf(zero), string(zero.ProtoReflect().Descriptor().FullName()))
 	if err != nil {
 		return zero, err
 	}
@@ -952,7 +1019,7 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 // parent-side adapter forwarding the reply back across the hop never decodes
 // it, only spills and relays it.
 func AwaitBytes(ctx context.Context, f *Fabric, id TaskID) ([]byte, error) {
-	return awaitBytes(ctx, f, id)
+	return awaitBytes(ctx, f, id, nil, "")
 }
 
 // awaitBytes is Await and AwaitBytes' shared wait loop. Everything up to the
@@ -960,7 +1027,12 @@ func AwaitBytes(ctx context.Context, f *Fabric, id TaskID) ([]byte, error) {
 // error and hint — is identical whether the caller wants a proto.Message or
 // raw bytes; only what happens to the resolved payload differs, which is
 // Await's one line unmarshalling it.
-func awaitBytes(ctx context.Context, f *Fabric, id TaskID) ([]byte, error) {
+// wantType empty turns the reply-contract check off, and that is AwaitBytes'
+// case rather than a loophole: bytes have no descriptor, so a relay handler has
+// nothing of its own to assert the row's reply_fp against. It forwards what the
+// child cell produced, and the typed Await at the far end of the chain is where
+// the contract is finally checked.
+func awaitBytes(ctx context.Context, f *Fabric, id TaskID, wantFP []byte, wantType string) ([]byte, error) {
 	if f.st == nil {
 		return nil, &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
 	}
@@ -976,6 +1048,17 @@ func awaitBytes(ctx context.Context, f *Fabric, id TaskID) ([]byte, error) {
 		}
 		switch {
 		case t.State == StateSucceeded:
+			// Pre-contract succeeded rows have neither reply field. Their result
+			// was written before the coordinator recorded a typed reply contract,
+			// so keep them readable during a rolling upgrade and let the caller's
+			// generic type select the decode target. Once any task contract field
+			// exists, however, an empty or mismatched reply is a real schema error.
+			legacyReply := capcontract.LegacyTask(t.RequestType, t.ReplyFP, t.ReplyType, t.ContractFP, t.CapabilityTimeoutMS)
+			if wantType != "" && !legacyReply && (!bytes.Equal(wantFP, t.ReplyFP) || wantType != t.ReplyType) {
+				return nil, &Error{Code: ErrSchemaMismatch.Code,
+					Message: fmt.Sprintf("fabric: task %s returns %s (%x), caller requested %s (%x)",
+						id, t.ReplyType, t.ReplyFP, wantType, wantFP)}
+			}
 			// A result over 64 KiB is in the CAS, not in the row (§11): the
 			// task table holds the reference and the caller fetches the bytes,
 			// which is what keeps a large reply out of the coordinator too.
@@ -1209,9 +1292,24 @@ func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (events
 // for anything that touches a device or spends money.
 func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...CallOption) (O, error) {
 	var zero O
+	if err := bus.CheckToken("capability", cap); err != nil {
+		return zero, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+	}
+	if in == nil || !in.ProtoReflect().IsValid() {
+		return zero, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: command request is nil"}
+	}
 	spec := CallSpec{Timeout: DefaultCallTimeout}
 	for _, o := range opts {
 		o(&spec)
+	}
+	if spec.Timeout < 0 {
+		return zero, &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: command timeout cannot be negative"}
+	}
+	if spec.Prefer != "" {
+		if err := bus.CheckToken("preferred node", spec.Prefer); err != nil {
+			return zero, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+		}
 	}
 	marshalled, err := proto.Marshal(in)
 	if err != nil {
@@ -1224,6 +1322,8 @@ func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Me
 	if err != nil {
 		return zero, err
 	}
+	env.SchemaFp = fp.FingerprintOf(in)
+	env.TypeName = string(in.ProtoReflect().Descriptor().FullName())
 	req, err := proto.Marshal(env)
 	if err != nil {
 		return zero, err
@@ -1272,6 +1372,13 @@ func Do[O proto.Message](ctx context.Context, f *Fabric, cap string, in proto.Me
 	if werr := rep.GetError(); werr != nil {
 		return zero, ErrorFromProto(werr)
 	}
+	expectedFP := fp.FingerprintOf(zero)
+	expectedType := string(zero.ProtoReflect().Descriptor().FullName())
+	if !bytes.Equal(rep.GetSchemaFp(), expectedFP) || rep.GetTypeName() != expectedType {
+		return zero, &Error{Code: ErrSchemaMismatch.Code,
+			Message: fmt.Sprintf("fabric: command %s returned %s (%x), caller requested %s (%x)",
+				cap, rep.GetTypeName(), rep.GetSchemaFp(), expectedType, expectedFP)}
+	}
 	b, err := f.unspill(ctx, rep.GetResult(), rep.GetResultRef())
 	if err != nil {
 		return zero, err
@@ -1295,6 +1402,10 @@ func (f *Fabric) translate(err error) error {
 		return &Error{Code: ErrLeaseLost.Code, Message: err.Error()}
 	case errors.Is(err, store.ErrUnauthorized):
 		return &Error{Code: ErrUnauthorized.Code, Message: err.Error()}
+	}
+	var full *store.MaxPendingError
+	if errors.As(err, &full) {
+		return &Error{Code: ErrAdmissionRejected.Code, Retryable: true, Message: full.Error()}
 	}
 	return err
 }

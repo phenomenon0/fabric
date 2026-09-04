@@ -67,8 +67,19 @@ var frozen = []struct {
 	// Rotated 2026-09-03 by RunRead's identity fields (epoch, worker_id):
 	// closing §9.4's read hole, where any enrolled worker could ask for any
 	// task's ledger. Additive, and again the file's bytes moved.
-	{&fabricv0.Assign{}, "ef8c37196a6494213302373404b2b520ed5acafb03b736910b525e87c38d50b9"},
-	{&fabricv0.Advert{}, "b53c11918f585a4f16b14ac8ad42cc1508ec349b339169863c06792a979739a2"},
+	// Rotated by the capability-contract carry: Assign now carries the rest of
+	// the contract placement selected (reply_fp, request/reply type names,
+	// capability_timeout_ms, contract_fp) so the worker can refuse a grant whose
+	// provider re-registered between Submit and placement; Complete carries the
+	// outcome's schema_fp/type_name so the coordinator checks the schema before
+	// it commits; and RunRead/RunReadReply gained the paging bound (limit,
+	// next_seq, has_more) that keeps one read from materializing an unbounded
+	// transcript. All additive, but the file's bytes moved.
+	{&fabricv0.Assign{}, "a351dca260722e03088444abfd65da4792866789e83d5e56a5eb858947f27225"},
+	// Rotated with it: Capability gained request_type / reply_type, the full
+	// names that let a refusal name the two types that disagree. The
+	// fingerprints stay the routing authority; the names are for the error.
+	{&fabricv0.Advert{}, "a3cacf3bf66f72118f333de3fd23b8cfc2c8e779bc02a9156738fd1eb27369ff"},
 }
 
 // protobufVersion reports the resolved google.golang.org/protobuf, which is

@@ -49,16 +49,16 @@ const (
 type gate int
 
 const (
-	ungated gate = iota
-	humanGated // Risk/SideEffect that worker.NeedsApproval refuses to auto-run
+	ungated    gate = iota
+	humanGated      // Risk/SideEffect that worker.NeedsApproval refuses to auto-run
 )
 
 type fault int
 
 const (
-	noFault      fault = iota
-	bridgeDrops        // the bridge dies mid-flight; the CHILD never notices
-	childCellDies      // the child's coordinator dies under a running attempt
+	noFault       fault = iota
+	bridgeDrops         // the bridge dies mid-flight; the CHILD never notices
+	childCellDies       // the child's coordinator dies under a running attempt
 )
 
 type scenario struct {

@@ -118,12 +118,13 @@ func (f *netFx) addNode(id string, attrs map[string]string, block chan struct{})
 // link to be severable without closing the connection from this side.
 func (f *netFx) addNodeVia(id, url string, attrs map[string]string, block chan struct{}) *netNode {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	nb, err := natsbus.Open(f.ctx, natsbus.Config{Cell: "home", URL: url})
 	if err != nil {
 		f.t.Fatalf("dial %s: %v", id, err)
 	}
 	w := worker.New(worker.Config{
-		Bus: nb, Cell: "home", ID: id, Node: id, BootID: "boot", Total: netCPU,
+		Bus: nb, Cell: "home", ID: workerID, Node: id, BootID: "boot", Total: netCPU,
 		MaxConcurrency: 4, Interval: netTick, Now: f.clk.Now, Log: quiet(),
 	})
 	w.Register(&fabricv0.Capability{
@@ -149,7 +150,7 @@ func (f *netFx) addNodeVia(id, url string, attrs map[string]string, block chan s
 	if err := w.Serve(f.ctx); err != nil {
 		f.t.Fatalf("serve %s: %v", id, err)
 	}
-	n := &netNode{id: id, b: nb, w: w}
+	n := &netNode{id: workerID, b: nb, w: w}
 	f.t.Cleanup(func() { w.Close(); nb.Close() })
 	return n
 }
@@ -469,11 +470,11 @@ func TestNATSCoordEpochFence(t *testing.T) {
 	}
 
 	// The new leader places something, so the worker's high-water moves.
-	if ack := f.assign(t, "w1", "ghost-new", next.Epoch()); ack.GetError() != nil {
+	if ack := f.assign(t, "w1", map[string]string{"model": "a"}, "ghost-new", next.Epoch()); ack.GetError() != nil {
 		t.Fatalf("assign at the current coord_epoch was refused: %v", ack.GetError())
 	}
 	// The old leader, still convinced it is current, places something else.
-	ack := f.assign(t, "w1", "ghost-old", f.lease.Epoch())
+	ack := f.assign(t, "w1", map[string]string{"model": "a"}, "ghost-old", f.lease.Epoch())
 	if ack.GetError().GetCode() != "STALE_COORDINATOR" {
 		t.Fatalf("assign at the superseded coord_epoch = %v, want STALE_COORDINATOR", ack.GetError())
 	}
@@ -482,17 +483,23 @@ func TestNATSCoordEpochFence(t *testing.T) {
 // assign hand-sends one Assign, which is how a superseded coordinator is
 // staged without running a second one: the message is what the worker judges,
 // not who sent it.
-func (f *netFx) assign(t *testing.T, node, task string, coordEpoch uint64) *fabricv0.AssignAck {
+//
+// attrs names the advertised instance placement chose (§8.2). A worker accepts
+// a grant only for an instance it currently advertises, so a hand-sent Assign
+// that leaves cap_attrs empty is refused as SCHEMA_MISMATCH before the epoch
+// comparison this test is about is ever reached.
+func (f *netFx) assign(t *testing.T, node string, attrs map[string]string, task string, coordEpoch uint64) *fabricv0.AssignAck {
 	t.Helper()
+	node = testWorkerID(node)
 	now := f.clk.Now()
 	b, err := proto.Marshal(&fabricv0.Assign{
-		TaskId: task, Epoch: 1, CoordEpoch: coordEpoch,
+		TaskId: task, Epoch: 1, CoordEpoch: coordEpoch, CapAttrs: attrs,
 		LeaseUntil: timestamppb.New(now.Add(sched.LeaseTTL)),
 		LeaseMs:    uint64(sched.LeaseTTL / time.Millisecond),
 		Reserve:    &fabricv0.Resources{Units: oneCPU},
 		Task: &fabricv0.Envelope{
 			Id: task, Kind: fabricv0.Kind_TASK, Capability: "llm.generate",
-			Payload: []byte(task), SentAt: timestamppb.New(now),
+			Payload: []byte(task), SchemaFp: []byte("fp"), SentAt: timestamppb.New(now),
 		},
 	})
 	if err != nil {
@@ -516,16 +523,17 @@ func (f *netFx) assign(t *testing.T, node, task string, coordEpoch uint64) *fabr
 // costs the full assignTimeout.
 func (f *netFx) blackhole(id string, attrs map[string]string) {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	nb, err := natsbus.Open(f.ctx, natsbus.Config{Cell: "home", URL: f.url})
 	if err != nil {
 		f.t.Fatalf("dial %s: %v", id, err)
 	}
 	f.t.Cleanup(func() { nb.Close() })
-	if _, err := nb.Subscribe(bus.SubjAssign("home", id), "", func(bus.Msg) {}); err != nil {
+	if _, err := nb.Subscribe(bus.SubjAssign("home", workerID), "", func(bus.Msg) {}); err != nil {
 		f.t.Fatalf("subscribe %s: %v", id, err)
 	}
 	ad, err := proto.Marshal(&fabricv0.Advert{
-		WorkerId: id, Node: id, BootId: "boot",
+		WorkerId: workerID, Node: id, BootId: "boot",
 		Total:          &fabricv0.Resources{Units: netCPU},
 		Free:           &fabricv0.Resources{Units: netCPU},
 		MaxConcurrency: 4,
@@ -537,7 +545,7 @@ func (f *netFx) blackhole(id string, attrs map[string]string) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := nb.Announce(f.ctx, bus.KeyWorker("home", id), ad, natsbus.WorkerTTL); err != nil {
+	if err := nb.Announce(f.ctx, bus.KeyWorker("home", workerID), ad, natsbus.WorkerTTL); err != nil {
 		f.t.Fatalf("announce %s: %v", id, err)
 	}
 }

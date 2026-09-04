@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"strings"
+	"time"
 )
 
 //go:embed schema.sql
@@ -28,6 +29,16 @@ var alters = []string{
 	// of the run claim, both written by Submit.
 	`ALTER TABLE tasks ADD COLUMN principal TEXT`,
 	`ALTER TABLE tasks ADD COLUMN run_token TEXT`,
+	// End-to-end capability contract. Defaults keep pre-upgrade terminal rows
+	// readable; migration finalizes their nonterminal peers below rather than
+	// guessing reply, retry, or timeout semantics.
+	`ALTER TABLE tasks ADD COLUMN request_type TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE tasks ADD COLUMN reply_fp BLOB NOT NULL DEFAULT X''`,
+	`ALTER TABLE tasks ADD COLUMN reply_type TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE tasks ADD COLUMN contract_fp BLOB NOT NULL DEFAULT X''`,
+	`ALTER TABLE tasks ADD COLUMN capability_timeout_ms INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE tasks ADD COLUMN lease_node TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE tasks ADD COLUMN charged_window_at INTEGER`,
 	// Tier 2 vault (§C.2.1 in the coordinator store, §C.3): the same table
 	// shape as agentd's own SQLite vault. A new table, not a column, so the
 	// CREATE is unconditional and IF NOT EXISTS does the idempotence.
@@ -46,15 +57,125 @@ var alters = []string{
 }
 
 func migrate(db *sql.DB) error {
+	preContract, err := preContractSchema(db)
+	if err != nil {
+		return err
+	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		return err
 	}
 	for _, stmt := range alters {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumn(err) {
+		_, err := db.Exec(stmt)
+		if err != nil && !isDuplicateColumn(err) {
+			return err
+		}
+	}
+	// A pre-contract nonterminal row cannot be replayed safely by a new
+	// coordinator: its reply schema, timeout, and safety/retry contract were
+	// never persisted. Do not infer those fields from a live provider (which
+	// could have changed while the row was in flight). Finalize it with an
+	// explicit upgrade error so Await returns promptly and an operator can
+	// resubmit it through the current Submit path. Succeeded rows are left
+	// untouched; Await has a narrow compatibility path for their wholly empty
+	// reply metadata.
+	origin, err := migrationOrigin(db)
+	if err != nil {
+		return err
+	}
+	// A current coordinator must fence untyped nonterminal rows on every open,
+	// not only on the ALTER that first introduced the columns. A rolled-back
+	// (or interrupted) old coordinator can insert all-default rows into an
+	// already-current schema, and provenance alone cannot distinguish those
+	// rows from the rows left by a partially completed migration. Terminal
+	// succeeded rows are deliberately excluded so their result remains readable
+	// by the narrow legacy Await path.
+	if err := retireLegacyTasks(db); err != nil {
+		return err
+	}
+	if origin == "" {
+		origin = "current"
+		if preContract {
+			origin = "legacy"
+		}
+		if _, err := db.Exec(`INSERT INTO schema_meta(key_name,value) VALUES('contract_origin',?)`, origin); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func preContractSchema(db *sql.DB) (bool, error) {
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tasks'`).Scan(&tables); err != nil {
+		return false, err
+	}
+	if tables == 0 {
+		return false, nil
+	}
+	var columns int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='contract_fp'`).Scan(&columns); err != nil {
+		return false, err
+	}
+	return columns == 0, nil
+}
+
+func migrationOrigin(db *sql.DB) (string, error) {
+	var origin string
+	err := db.QueryRow(`SELECT value FROM schema_meta WHERE key_name='contract_origin'`).Scan(&origin)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return origin, err
+}
+
+// retireLegacyTasks atomically finalizes rows that cannot be replayed under a
+// current typed contract and appends one upgrade event per row. It is safe to
+// run on every open: the predicate is limited to nonterminal rows whose entire
+// contract is absent, while succeeded rows retain their legacy Await path.
+func retireLegacyTasks(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`UPDATE tasks
+		SET state='failed', finalized_at=updated_at,
+			block_reason=NULL, lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL,
+			charged_window_at=NULL,
+			error_json=json_object('code','SCHEMA_MISMATCH','retryable',json('false'),
+				'message','task predates the capability contract upgrade; resubmit it')
+		WHERE state IN ('pending','eligible','leased','running','blocked')
+		  AND request_type=''
+		  AND length(reply_fp)=0
+		  AND reply_type=''
+		  AND length(contract_fp)=0
+		  AND capability_timeout_ms=0
+		RETURNING task_id, lease_epoch`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var epoch uint64
+		if err := rows.Scan(&id, &epoch); err != nil {
+			return err
+		}
+		var seq int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id=?`, id).Scan(&seq); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO task_events(task_id,seq,ts,epoch,type,payload_json,dedupe_key)
+			VALUES(?,?,?,?,?,?,?)
+			ON CONFLICT DO NOTHING`, id, seq, time.Now().UnixMilli(), epoch, "FAILED",
+			`{"code":"SCHEMA_MISMATCH","reason":"capability contract upgrade"}`, "upgrade-contract:"+id); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func isDuplicateColumn(err error) bool {

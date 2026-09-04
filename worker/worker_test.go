@@ -23,11 +23,58 @@ import (
 
 	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
+	"github.com/phenomenon0/fabric/internal/capcontract"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
 var oneCPU = map[string]int64{"cpu_milli": 1000}
+
+func TestAssignFencesTheCompleteCapabilityContract(t *testing.T) {
+	cap := &fabricv0.Capability{
+		Name: "test.echo", RequestFp: []byte("request"), ReplyFp: []byte("reply"),
+		RequestType: "fabric.v0.Envelope", ReplyType: "fabric.v0.Envelope",
+		Idempotent: true, Risk: "read_only", SideEffect: "none", TimeoutMs: 1000,
+		Cost: &fabricv0.Cost{PerCallMicro: 7},
+	}
+	assign := &fabricv0.Assign{
+		Task:    &fabricv0.Envelope{Capability: cap.GetName(), SchemaFp: cap.GetRequestFp(), TypeName: cap.GetRequestType()},
+		ReplyFp: cap.GetReplyFp(), RequestType: cap.GetRequestType(), ReplyType: cap.GetReplyType(),
+		CapabilityTimeoutMs: cap.GetTimeoutMs(), ContractFp: capcontract.Fingerprint(cap),
+	}
+	if got := validateTaskContract(assign, cap); got != nil {
+		t.Fatalf("matching contract refused: %v", got)
+	}
+	changed := proto.Clone(cap).(*fabricv0.Capability)
+	changed.Risk = "dangerous"
+	if got := validateTaskContract(assign, changed); got.GetCode() != "SCHEMA_MISMATCH" {
+		t.Fatalf("re-registered risk contract = %v, want SCHEMA_MISMATCH", got)
+	}
+	assign.ContractFp = nil
+	if got := validateTaskContract(assign, cap); got.GetCode() != "SCHEMA_MISMATCH" {
+		t.Fatalf("missing typed contract fingerprint = %v, want SCHEMA_MISMATCH", got)
+	}
+
+	// A pre-upgrade coordinator omits all typed contract fields. A new worker
+	// must reject that Assign: without a protocol-version opt-in there is no
+	// safe way to know that its live reply and timeout contract is what the old
+	// coordinator expects.
+	legacy := &fabricv0.Assign{
+		Task: &fabricv0.Envelope{Capability: cap.GetName(), SchemaFp: cap.GetRequestFp()},
+	}
+	if got := validateTaskContract(legacy, cap); got.GetCode() != "SCHEMA_MISMATCH" {
+		t.Fatalf("wholly legacy assign = %v, want SCHEMA_MISMATCH", got)
+	}
+	legacy.Task.SchemaFp = []byte("wrong request")
+	if got := validateTaskContract(legacy, cap); got.GetCode() != "SCHEMA_MISMATCH" {
+		t.Fatalf("legacy request fingerprint mismatch = %v, want SCHEMA_MISMATCH", got)
+	}
+	partial := proto.Clone(assign).(*fabricv0.Assign)
+	partial.ContractFp = nil
+	if got := validateTaskContract(partial, cap); got.GetCode() != "SCHEMA_MISMATCH" {
+		t.Fatalf("partially populated assign = %v, want SCHEMA_MISMATCH", got)
+	}
+}
 
 // harness is one worker, one in-process bus, and a stand-in coordinator that
 // answers START, COMPLETE and RENEW. Handlers are gated per payload so a test
@@ -87,7 +134,7 @@ func newHarness(t *testing.T, total map[string]int64) *harness {
 	}
 	h.objects = objects
 	h.w = New(Config{
-		Bus: h.b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+		Bus: h.b, Cell: "home", ID: "omen.boot", Node: "omen", BootID: "boot",
 		Total: total, MaxConcurrency: 4, Log: quiet, Objects: objects,
 		Now:    h.now,
 		OnDone: func(task string, err error) { h.done <- task },
@@ -287,14 +334,10 @@ func (h *harness) cancel(task string, epoch, coordEpoch uint64) {
 	}
 }
 
-// The reason this file exists. A worker holds one attempt of a task, loses the
-// lease, and is handed the SAME task back as a newer attempt — which is exactly
-// what §5.3's reaper plus §8's placement produce when the first attempt stalls.
-// If the abandoned attempt releases the reservation by task id when it finally
-// returns, the ledger reports capacity the live attempt is still using and the
-// worker accepts work it cannot run. No coordinator can catch that: §8.3 makes
-// the ledger, not the coordinator's view, authoritative.
-func TestAnAbandonedAttemptDoesNotReleaseTheNewOnesReservation(t *testing.T) {
+// Losing authority does not make an uncooperative handler stop consuming its
+// physical resource. The same worker must refuse the retry until the old
+// goroutine actually exits; placement remains free to run it on another node.
+func TestAnAbandonedAttemptKeepsItsReservationUntilItStops(t *testing.T) {
 	h := newHarness(t, oneCPU) // room for exactly one task
 	h.expect("first", true)    // stubborn: keeps running after the lease is lost
 	h.expect("second", false)
@@ -308,28 +351,28 @@ func TestAnAbandonedAttemptDoesNotReleaseTheNewOnesReservation(t *testing.T) {
 	h.setLost("T")
 	h.w.RenewAll(context.Background(), time.Now())
 	h.setLost()
-	if got := h.w.Ledger().Held(); got != 0 {
-		t.Fatalf("after a lost lease the ledger holds %d reservations, want 0", got)
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Fatalf("after a lost lease the ledger holds %d reservations, want 1 while the handler still runs", got)
 	}
 
-	// The reaper requeued the task and placement handed it back here.
-	if ack := h.assign("T", "second", 2, 0); !ack.GetAccepted() {
-		t.Fatalf("re-assign refused: %v", ack.GetReason())
+	// The reaper may requeue immediately, but this particular worker is still
+	// physically busy and must refuse the same task as well as unrelated work.
+	if ack := h.assign("T", "second", 2, 0); ack.GetAccepted() {
+		t.Fatal("worker accepted a retry while the abandoned handler still used its capacity")
 	}
-	h.waitEntered("second")
 
-	// Now the abandoned attempt finally returns.
+	// Once the abandoned attempt returns, its reservation and execution slot are
+	// released and the retry can start.
 	h.release("first")
 	h.waitDone()
-
-	if got := h.w.Ledger().Held(); got != 1 {
-		t.Fatalf("ledger holds %d reservations after the stale attempt returned, want 1 "+
-			"(the live attempt's): releasing by task id frees capacity that is in use", got)
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Fatalf("ledger holds %d reservations after the stale attempt returned, want 0", got)
 	}
-	if free := h.w.Ledger().Free()["cpu_milli"]; free != 0 {
-		t.Fatalf("free cpu_milli = %d, want 0: the second attempt is still running", free)
+	if ack := h.assign("T", "second", 2, 0); !ack.GetAccepted() {
+		t.Fatalf("retry after old handler exit refused: %v", ack.GetReason())
 	}
-	// And the ledger, not the coordinator, is what refuses the next placement.
+	h.waitEntered("second")
+	// The live retry now occupies the only slot.
 	ack := h.assign("U", "third", 1, 0)
 	if ack.GetAccepted() {
 		t.Fatal("a second task was accepted onto a worker with no free capacity")
@@ -337,6 +380,39 @@ func TestAnAbandonedAttemptDoesNotReleaseTheNewOnesReservation(t *testing.T) {
 	if ack.GetError().GetCode() != "ADMISSION_REJECTED" {
 		t.Errorf("refusal code = %q, want ADMISSION_REJECTED", ack.GetError().GetCode())
 	}
+}
+
+func TestTasksAndCommandsShareMaxConcurrency(t *testing.T) {
+	h := newHarness(t, map[string]int64{"cpu_milli": 1_000_000})
+	h.w.cfg.MaxConcurrency = 1
+	if err := h.w.Register(&fabricv0.Capability{Name: "test.echo"}, h.handle); err != nil {
+		t.Fatalf("register resource-free capability: %v", err)
+	}
+	h.expect("task", false)
+	h.expect("cmd", false)
+	if ack := h.assignFree("T", "task", 1, 0); !ack.GetAccepted() {
+		t.Fatalf("task refused: %v", ack.GetError())
+	}
+	h.waitEntered("task")
+	req, err := proto.Marshal(&fabricv0.Envelope{
+		Kind: fabricv0.Kind_COMMAND, Capability: "test.echo", Payload: []byte("cmd"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := h.b.Request(context.Background(), bus.SubjCmd("home", "test.echo"), req, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep fabricv0.Complete
+	if err := proto.Unmarshal(rb, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if got := rep.GetError().GetCode(); got != "ADMISSION_REJECTED" {
+		t.Fatalf("command beside running task = %q, want ADMISSION_REJECTED", got)
+	}
+	h.release("task")
+	h.waitDone()
 }
 
 // One Renew covers every lease the worker holds (§5.3), so its ack names a
@@ -493,6 +569,58 @@ func TestCommandsAnswerWithoutReservingCapacity(t *testing.T) {
 	}
 }
 
+func TestReadRunJournalDrainsBoundedPages(t *testing.T) {
+	b := inproc.New()
+	w := New(Config{Bus: b, Cell: "home", ID: "worker-1.boot", Node: "worker-1", BootID: "boot", MaxConcurrency: 1})
+	ctx := context.WithValue(context.Background(), workerKey{}, w)
+	ctx = WithCallID(WithCallEpoch(ctx, 7), "task-1")
+	if _, err := ReadRunJournalPage(ctx, "other-task", 0, 0); err == nil {
+		t.Fatal("ReadRunJournalPage allowed a task id different from the attempt CallID")
+	}
+	var seen []*fabricv0.RunRead
+	_, err := b.Subscribe(bus.SubjRunRead("home", w.ID()), "coordinator", func(m bus.Msg) {
+		var req fabricv0.RunRead
+		if err := proto.Unmarshal(m.Data, &req); err != nil {
+			t.Errorf("decode RunRead: %v", err)
+			return
+		}
+		seen = append(seen, &req)
+		var rep *fabricv0.RunReadReply
+		switch len(seen) {
+		case 1:
+			rep = &fabricv0.RunReadReply{EventsJson: `[{"seq":1,"type":"A"}]`, TaskState: "running", NextSeq: 1, HasMore: true}
+		case 2:
+			rep = &fabricv0.RunReadReply{EventsJson: `[{"seq":2,"type":"B"}]`, TaskState: "succeeded", NextSeq: 2}
+		default:
+			t.Errorf("unexpected page %d", len(seen))
+			return
+		}
+		b, err := proto.Marshal(rep)
+		if err != nil {
+			t.Errorf("encode RunReadReply: %v", err)
+			return
+		}
+		m.Reply(b)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	events, state, _, err := ReadRunJournal(ctx, "task-1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events != `[{"seq":1,"type":"A"},{"seq":2,"type":"B"}]` {
+		t.Fatalf("drained events = %s", events)
+	}
+	if state != "succeeded" {
+		t.Fatalf("drained task state = %q, want succeeded", state)
+	}
+	if len(seen) != 2 || seen[0].GetLimit() != runJournalPageLimit || seen[1].GetAfterSeq() != 1 {
+		t.Fatalf("page requests = %+v, want bounded limit and cursor continuation", seen)
+	}
+}
+
 // §6 advertises max_concurrency and §8 scores placement against it, but the
 // ledger only ever refused on resources — so a capability that reserves nothing
 // (a tool call, an HTTP fetch: plenty of them declare no Requires) had no limit
@@ -502,6 +630,9 @@ func TestCommandsAnswerWithoutReservingCapacity(t *testing.T) {
 func TestMaxConcurrencyIsEnforcedByTheWorkerNotJustAdvertised(t *testing.T) {
 	h := newHarness(t, map[string]int64{"cpu_milli": 1_000_000}) // resources are not the limit here
 	h.w.cfg.MaxConcurrency = 2
+	if err := h.w.Register(&fabricv0.Capability{Name: "test.echo"}, h.handle); err != nil {
+		t.Fatalf("register resource-free capability: %v", err)
+	}
 	for _, label := range []string{"one", "two", "three"} {
 		h.expect(label, false)
 	}
@@ -712,13 +843,18 @@ func TestAnAssignWithNoLeaseGrantIsRefusedRatherThanRunWithNoDeadline(t *testing
 // the coordinator's clock is offset by, so a test can hand this worker the
 // grant a machine whose clock disagrees with the fleet's would receive.
 func (h *harness) assignLeased(task, payload string, epoch, coordEpoch uint64, ttl, skew time.Duration) *fabricv0.AssignAck {
+	return h.assignLeasedContract(task, payload, epoch, coordEpoch, ttl, skew, 0)
+}
+
+func (h *harness) assignLeasedContract(task, payload string, epoch, coordEpoch uint64, ttl, skew time.Duration, capabilityTimeout uint32) *fabricv0.AssignAck {
 	h.t.Helper()
 	b, err := proto.Marshal(&fabricv0.Assign{
 		TaskId: task, Epoch: epoch, CoordEpoch: coordEpoch,
-		LeaseMs:    uint64(ttl / time.Millisecond),
-		LeaseUntil: timestamppb.New(time.Now().Add(skew + ttl)),
-		Task:       &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
-		Reserve:    &fabricv0.Resources{Units: oneCPU},
+		LeaseMs:             uint64(ttl / time.Millisecond),
+		LeaseUntil:          timestamppb.New(time.Now().Add(skew + ttl)),
+		CapabilityTimeoutMs: capabilityTimeout,
+		Task:                &fabricv0.Envelope{Id: task, Capability: "test.echo", Payload: []byte(payload)},
+		Reserve:             &fabricv0.Resources{Units: oneCPU},
 	})
 	if err != nil {
 		h.t.Fatalf("marshal assign: %v", err)
@@ -732,6 +868,83 @@ func (h *harness) assignLeased(task, payload string, epoch, coordEpoch uint64, t
 		h.t.Fatalf("ack: %v", err)
 	}
 	return &ack
+}
+
+func TestCapabilityTimeoutCancelsTaskAndStopsRenewal(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("timed", false)
+	h.w.mu.Lock()
+	h.w.caps[0].TimeoutMs = 40
+	h.w.mu.Unlock()
+	if ack := h.assignLeasedContract("T", "timed", 1, 0, time.Hour, 0, 40); !ack.GetAccepted() {
+		t.Fatalf("timeout assign refused: %v", ack.GetError())
+	}
+	h.waitEntered("timed")
+	h.waitDone()
+	if err := h.taskCtx("timed").Err(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("task context error = %v, want capability deadline", err)
+	}
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Fatalf("ledger holds %d after capability timeout, want 0", got)
+	}
+	select {
+	case c := <-h.completes:
+		if got := c.GetError().GetCode(); got != "TIMEOUT" {
+			t.Fatalf("completion error code = %q, want TIMEOUT", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout attempt did not complete")
+	}
+}
+
+func TestCapabilityTimeoutKeepsCapacityUntilAStubbornHandlerExits(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	h.expect("stubborn-timeout", true)
+	h.expect("next", false)
+	h.w.mu.Lock()
+	h.w.caps[0].TimeoutMs = 40
+	h.w.mu.Unlock()
+	if ack := h.assignLeasedContract("T", "stubborn-timeout", 1, 0, time.Hour, 0, 40); !ack.GetAccepted() {
+		t.Fatalf("timeout assign refused: %v", ack.GetError())
+	}
+	h.waitEntered("stubborn-timeout")
+	select {
+	case <-h.taskCtx("stubborn-timeout").Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("stubborn handler's context did not reach its capability deadline")
+	}
+	if got := h.w.Ledger().Held(); got != 1 {
+		t.Fatalf("ledger holds %d after timeout while handler still runs, want 1", got)
+	}
+	if ack := h.assignLeased("N", "next", 1, 0, time.Hour, 0); ack.GetAccepted() {
+		t.Fatal("worker accepted a second task while a timed-out handler still consumed its capacity")
+	}
+	h.release("stubborn-timeout")
+	h.waitDone()
+	if got := h.w.Ledger().Held(); got != 0 {
+		t.Fatalf("ledger holds %d after stubborn handler exited, want 0", got)
+	}
+	select {
+	case c := <-h.completes:
+		if got := c.GetError().GetCode(); got != "TIMEOUT" {
+			t.Fatalf("completion error code = %q, want TIMEOUT", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout attempt did not complete after handler exit")
+	}
+}
+
+func TestReportCostIgnoresNegativeValues(t *testing.T) {
+	s := &costSink{}
+	ctx := context.WithValue(context.Background(), costKey{}, s)
+	ReportCost(ctx, -1)
+	if s.set.Load() {
+		t.Fatal("negative ReportCost marked a correction that the coordinator rejects")
+	}
+	ReportCost(ctx, 0)
+	if !s.set.Load() || s.micro.Load() != 0 {
+		t.Fatalf("zero ReportCost = set:%v micro:%d, want explicit zero correction", s.set.Load(), s.micro.Load())
+	}
 }
 
 // A handler that has already lost its lease still finishes — a stubborn one is

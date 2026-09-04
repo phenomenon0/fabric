@@ -62,6 +62,14 @@ func Put(ctx context.Context, f *Fabric, r io.Reader, schema string) (ObjectRef,
 // Get opens an object, verifying its content against its address as it is read
 // (§11). Local CAS first, then the bus.
 func Get(ctx context.Context, f *Fabric, ref ObjectRef) (io.ReadCloser, error) {
+	if !object.Valid(ref.Hash) {
+		return nil, &Error{
+			Code:      ErrSchemaMismatch.Code,
+			Message:   "fabric: malformed object reference hash",
+			Field:     "hash",
+			Retryable: false,
+		}
+	}
 	rc, err := f.obj.Get(ctx, ref.Hash)
 	if err != nil {
 		// Coded, like the unspill path below. §4.2 is what a caller branches

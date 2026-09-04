@@ -42,6 +42,18 @@ message Assign {
   // deadline as now+ttl on one clock (§8.3); this makes the first grant do the
   // same.
   uint64 lease_ms = 8;
+  // The rest of the capability contract placement selected. The worker checks
+  // these against the exact advertised instance before accepting the grant;
+  // otherwise a provider update between Submit and placement could silently
+  // change retry, timeout, or reply semantics.
+  bytes reply_fp = 9;
+  string request_type = 10;
+  string reply_type = 11;
+  uint32 capability_timeout_ms = 12;
+  // Fingerprint of the complete non-instance Capability contract (attrs and
+  // requires excluded). It closes the re-registration gap between placement
+  // selecting an instance and the worker accepting its grant.
+  bytes contract_fp = 13;
 }
 
 message AssignAck {
@@ -122,6 +134,10 @@ message Complete {
   // FAIL and PROGRESS predicates read it too, which is also what Invariant XIV's
   // principal binding (§9.4) needs on this path.
   string worker_id = 7;
+  // The schema of the success outcome. The coordinator checks it against the
+  // task row before committing, and a Command caller checks it before decode.
+  bytes schema_fp = 8;
+  string type_name = 9;
 }
 
 message Progress {
@@ -166,6 +182,9 @@ message RunRead {
   uint64 after_seq = 2;
   uint64 epoch = 3;
   string worker_id = 4;
+  // Zero asks for the server default. Implementations clamp larger values so
+  // one request can never materialize an unbounded transcript.
+  uint32 limit = 5;
 }
 
 message RunReadReply {
@@ -173,6 +192,8 @@ message RunReadReply {
   string error = 2;       // protojson of fabricv0.Error; empty = ok
   string task_state = 3;  // the task row's coordination state, for the run projection
   string block_reason = 4;
+  uint64 next_seq = 5;    // last returned seq, or after_seq when empty
+  bool has_more = 6;
 }
 
 // Block is §14's approval gate at handler level: the fenced worker→coordinator

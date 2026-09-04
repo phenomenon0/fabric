@@ -54,6 +54,7 @@ type Bus struct {
 type sub struct {
 	b       *Bus
 	subject string
+	group   string
 	h       func(bus.Msg)
 }
 
@@ -61,6 +62,21 @@ type watcher struct {
 	b      *Bus
 	prefix string
 	h      func(key string, val []byte, gone bool)
+
+	// Events are enqueued while Bus.mu still orders KV writes, then drained with
+	// that lock released. This gives a watcher one serialized replay/live stream
+	// without holding the bus lock across arbitrary callback code (callbacks are
+	// allowed to write back to the bus).
+	mu       sync.Mutex
+	queue    []watchEvent
+	draining bool
+	closed   bool
+}
+
+type watchEvent struct {
+	key  string
+	val  []byte
+	gone bool
 }
 
 func New() *Bus {
@@ -83,20 +99,27 @@ func (s *sub) Unsubscribe() error {
 
 func (w *watcher) Unsubscribe() error {
 	w.b.mu.Lock()
-	defer w.b.mu.Unlock()
 	for i, x := range w.b.watchers {
 		if x == w {
 			w.b.watchers = append(w.b.watchers[:i:i], w.b.watchers[i+1:]...)
 			break
 		}
 	}
+	w.b.mu.Unlock()
+	w.mu.Lock()
+	w.closed = true
+	w.queue = nil
+	w.mu.Unlock()
 	return nil
 }
 
-// Subscribe ignores queueGroup: see Bus.next — every multi-subscriber Request
-// subject in §9.2 is one group, so round-robin over the subject is the group.
+// Subscribe retains queueGroup because NATS delivers one copy to every plain
+// subscriber and one copy to one member of each queue group. Keeping that rule
+// on the in-process transport is part of Invariant VII: adding an observer must
+// not steal requests from a provider locally when it would only observe them on
+// the network transport.
 func (b *Bus) Subscribe(subject, queueGroup string, h func(bus.Msg)) (bus.Sub, error) {
-	s := &sub{b: b, subject: subject, h: h}
+	s := &sub{b: b, subject: subject, group: queueGroup, h: h}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.subs[subject] = append(b.subs[subject], s)
@@ -154,16 +177,47 @@ func (b *Bus) listeners(subject string) []*sub {
 	return ls
 }
 
-// pick takes the next subscriber for a request subject, round-robin.
-func (b *Bus) pick(subject string, n int) int {
+// recipients applies NATS queue semantics to all matching subscriptions: every
+// no-group subscriber receives the message, while each named queue group gets
+// one round-robin member. Selection happens under one lock so concurrent
+// publishers cannot consume the same cursor position.
+func (b *Bus) recipients(subject string) []*sub {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	i := b.next[subject] % n
-	b.next[subject] = i + 1
-	return i
+	var matching []*sub
+	matching = append(matching, b.subs[subject]...)
+	for pat, subs := range b.subs {
+		if pat != subject && isPattern(pat) && match(pat, subject) {
+			matching = append(matching, subs...)
+		}
+	}
+	plain := make([]*sub, 0, len(matching))
+	groups := make(map[string][]*sub)
+	order := make([]string, 0)
+	for _, s := range matching {
+		if s.group == "" {
+			plain = append(plain, s)
+			continue
+		}
+		if _, ok := groups[s.group]; !ok {
+			order = append(order, s.group)
+		}
+		groups[s.group] = append(groups[s.group], s)
+	}
+	for _, group := range order {
+		members := groups[group]
+		key := subject + "\x00" + group
+		i := b.next[key] % len(members)
+		b.next[key] = i + 1
+		plain = append(plain, members[i])
+	}
+	return plain
 }
 
-// Request delivers to one subscriber, round-robin, and returns its reply.
+// Request fans out exactly as NATS does and returns the first reply: all plain
+// subscribers plus one member of every queue group receive it. It reports
+// ErrNoReply only after every selected handler returned without answering; one
+// fast silent observer must not mask a slower provider's valid response.
 //
 // The handler runs on its own goroutine and this waits on the reply, ctx, or
 // timeout — whichever comes first. Running it inline was cheaper and made
@@ -177,14 +231,13 @@ func (b *Bus) pick(subject string, n int) int {
 // placement cycle that leased the task has returned — that ordering lives in
 // the coordinator, which is where a real transport leaves it too.
 func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout time.Duration) ([]byte, error) {
-	ls := b.listeners(subject)
+	ls := b.recipients(subject)
 	if len(ls) == 0 {
 		return nil, bus.ErrNoResponders
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	h := ls[b.pick(subject, len(ls))].h
 	// Buffered, and only the first reply is kept: a handler that answers twice
 	// (or answers after this call gave up) must not block on a send nobody is
 	// receiving. Invariant V — no unbounded buffers, and no leaked goroutines.
@@ -193,16 +246,19 @@ func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout 
 	// here: §9.2's fenced writes answer "it landed" with zero bytes, so the
 	// channel has to carry "answered" separately from what was answered.
 	done := make(chan reply, 1)
-	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		h(bus.Msg{Subject: subject, Data: data, Reply: func(r []byte) {
-			select {
-			case done <- reply{r}:
-			default:
-			}
-		}})
-	}()
+	returned := make(chan struct{}, len(ls))
+	for _, s := range ls {
+		h := s.h
+		go func() {
+			defer func() { returned <- struct{}{} }()
+			h(bus.Msg{Subject: subject, Data: clone(data), Reply: func(r []byte) {
+				select {
+				case done <- reply{clone(r)}:
+				default:
+				}
+			}})
+		}()
+	}
 
 	var late <-chan time.Time
 	if timeout > 0 {
@@ -210,24 +266,28 @@ func (b *Bus) Request(ctx context.Context, subject string, data []byte, timeout 
 		defer t.Stop()
 		late = t.C
 	}
-	select {
-	case r := <-done:
-		return r.data, nil
-	case <-returned:
-		// The handler finished without replying — a different bug from a slow
-		// one, and instant, so reporting it as a timeout would have sent the
-		// caller off to retry a provider that is simply broken.
+	for finished := 0; finished < len(ls); {
 		select {
 		case r := <-done:
 			return r.data, nil
-		default:
-			return nil, bus.ErrNoReply
+		case <-returned:
+			finished++
+			if finished == len(ls) {
+				// A reply can have been queued just before the last handler returned.
+				select {
+				case r := <-done:
+					return r.data, nil
+				default:
+					return nil, bus.ErrNoReply
+				}
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-late:
+			return nil, context.DeadlineExceeded
 		}
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-late:
-		return nil, context.DeadlineExceeded
 	}
+	return nil, bus.ErrNoReply
 }
 
 // reply exists so a nil answer and no answer are two different values.
@@ -246,8 +306,8 @@ type reply struct{ data []byte }
 // two publish handlers in this fabric do not; the day one does, it is a
 // goroutine plus a WaitGroup here, not a redesign.
 func (b *Bus) Publish(ctx context.Context, subject string, data []byte) error {
-	for _, s := range b.listeners(subject) {
-		s.h(bus.Msg{Subject: subject, Data: data})
+	for _, s := range b.recipients(subject) {
+		s.h(bus.Msg{Subject: subject, Data: clone(data)})
 	}
 	return nil
 }
@@ -291,9 +351,9 @@ func (b *Bus) StreamReaders(ctx context.Context, subject string) (int, error) {
 // clock to keep in step.
 func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Duration) error {
 	b.mu.Lock()
-	_, ws := b.put(key, val)
+	_, starters := b.put(key, val)
 	b.mu.Unlock()
-	notify(ws, key, val)
+	drainWatchers(starters)
 	return nil
 }
 
@@ -301,17 +361,17 @@ func (b *Bus) Announce(ctx context.Context, key string, val []byte, ttl time.Dur
 func (b *Bus) Watch(prefix string, h func(key string, val []byte, gone bool)) (bus.Sub, error) {
 	w := &watcher{b: b, prefix: prefix, h: h}
 	b.mu.Lock()
-	b.watchers = append(b.watchers, w)
-	cur := make(map[string][]byte, len(b.kv))
 	for k, v := range b.kv {
 		if strings.HasPrefix(k, prefix) {
-			cur[k] = v
+			w.queue = append(w.queue, watchEvent{key: k, val: clone(v)})
 		}
 	}
+	// Claim the drainer before publishing the watcher. A concurrent write can
+	// then only append behind the replay; it cannot start a second callback loop.
+	w.draining = true
+	b.watchers = append(b.watchers, w)
 	b.mu.Unlock()
-	for k, v := range cur {
-		h(k, v, false)
-	}
+	w.drain()
 	return w, nil
 }
 
@@ -355,7 +415,7 @@ func (b *Bus) Get(ctx context.Context, key string) (bus.Entry, error) {
 	if !ok {
 		return bus.Entry{}, bus.ErrKeyNotFound
 	}
-	return bus.Entry{Value: v, Revision: b.rev[key]}, nil
+	return bus.Entry{Value: clone(v), Revision: b.rev[key]}, nil
 }
 
 func (b *Bus) Create(ctx context.Context, key string, val []byte) (uint64, error) {
@@ -364,9 +424,9 @@ func (b *Bus) Create(ctx context.Context, key string, val []byte) (uint64, error
 		b.mu.Unlock()
 		return 0, bus.ErrConflict
 	}
-	rev, ws := b.put(key, val)
+	rev, starters := b.put(key, val)
 	b.mu.Unlock()
-	notify(ws, key, val)
+	drainWatchers(starters)
 	return rev, nil
 }
 
@@ -386,9 +446,9 @@ func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (u
 		b.mu.Unlock()
 		return 0, bus.ErrConflict
 	}
-	got, ws := b.put(key, val)
+	got, starters := b.put(key, val)
 	b.mu.Unlock()
-	notify(ws, key, val)
+	drainWatchers(starters)
 	return got, nil
 }
 
@@ -402,18 +462,50 @@ func (b *Bus) Update(ctx context.Context, key string, val []byte, rev uint64) (u
 // FABRIC_CELLS for the coordinator's epoch would hear nothing at all.
 func (b *Bus) put(key string, val []byte) (uint64, []*watcher) {
 	b.nextRev++
-	b.kv[key], b.rev[key] = val, b.nextRev
-	return b.nextRev, append([]*watcher(nil), b.watchers...)
-}
-
-// notify fans one write out to the watchers whose prefix matches. It is called
-// with b.mu released: handlers run arbitrary caller code — worker.watchCoord's
-// takes the worker's own lock — and holding the bus lock across them is a
-// deadlock waiting for the first handler that writes back.
-func notify(ws []*watcher, key string, val []byte) {
-	for _, w := range ws {
-		if strings.HasPrefix(key, w.prefix) {
-			w.h(key, val, false)
+	b.kv[key], b.rev[key] = clone(val), b.nextRev
+	var starters []*watcher
+	for _, w := range b.watchers {
+		if strings.HasPrefix(key, w.prefix) && w.enqueue(watchEvent{key: key, val: clone(val)}) {
+			starters = append(starters, w)
 		}
 	}
+	return b.nextRev, starters
 }
+
+// enqueue is called while Bus.mu orders writes. It never invokes the handler.
+func (w *watcher) enqueue(e watchEvent) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return false
+	}
+	w.queue = append(w.queue, e)
+	if w.draining {
+		return false
+	}
+	w.draining = true
+	return true
+}
+
+func (w *watcher) drain() {
+	for {
+		w.mu.Lock()
+		if w.closed || len(w.queue) == 0 {
+			w.draining = false
+			w.mu.Unlock()
+			return
+		}
+		e := w.queue[0]
+		w.queue = w.queue[1:]
+		w.mu.Unlock()
+		w.h(e.key, e.val, e.gone)
+	}
+}
+
+func drainWatchers(ws []*watcher) {
+	for _, w := range ws {
+		w.drain()
+	}
+}
+
+func clone(b []byte) []byte { return append([]byte(nil), b...) }

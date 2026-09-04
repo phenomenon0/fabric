@@ -344,14 +344,16 @@ func TestARetryIsAdmittedAgainButNotChargedAgain(t *testing.T) {
 // running attempt.
 func TestAStaleAttemptOnTheSameWorkerIsRefusedByTheEpochAlone(t *testing.T) {
 	f := newFx(t)
-	a := newStubbornWorker(f, "A")
+	// Two units let the retried attempt overlap the abandoned syscall without
+	// pretending the old one's physical reservation disappeared on lease loss.
+	a := newStubbornWorkerWithTotal(f, "A", map[string]int64{"cpu_milli": 2000})
 
 	id := f.submit("job", true, 3)
 	f.cycle()
 	if n := a.waitEntered(); n != 1 {
 		t.Fatalf("first handler = attempt %d, want 1", n)
 	}
-	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 1 {
+	if got := f.get(id); got.LeaseOwner != testWorkerID("A") || got.LeaseEpoch != 1 {
 		t.Fatalf("owner=%q epoch=%d, want A at epoch 1", got.LeaseOwner, got.LeaseEpoch)
 	}
 
@@ -363,8 +365,8 @@ func TestAStaleAttemptOnTheSameWorkerIsRefusedByTheEpochAlone(t *testing.T) {
 	if got := f.get(id); got.State != "pending" {
 		t.Fatalf("state = %q after the lease expired, want pending", got.State)
 	}
-	// The renew tells A the lease is gone, so its ledger frees the capacity and
-	// the same worker can take the task again.
+	// The renew tells A the lease is gone. Its authority is withdrawn, while its
+	// physical reservation remains until the stubborn handler exits.
 	a.w.RenewAll(f.ctx, f.clk.Now())
 
 	f.clk.Advance(2 * time.Second)
@@ -374,7 +376,7 @@ func TestAStaleAttemptOnTheSameWorkerIsRefusedByTheEpochAlone(t *testing.T) {
 		t.Fatalf("second handler = attempt %d, want 2", n)
 	}
 	got := f.get(id)
-	if got.LeaseOwner != "A" || got.LeaseEpoch != 2 {
+	if got.LeaseOwner != testWorkerID("A") || got.LeaseEpoch != 2 {
 		t.Fatalf("owner=%q epoch=%d, want A again at epoch 2 — this test is only "+
 			"about the epoch, so the owner has to be the same", got.LeaseOwner, got.LeaseEpoch)
 	}
@@ -424,11 +426,16 @@ type stubbornWorker struct {
 }
 
 func newStubbornWorker(f *fx, id string) *stubbornWorker {
+	return newStubbornWorkerWithTotal(f, id, oneCPU)
+}
+
+func newStubbornWorkerWithTotal(f *fx, id string, total map[string]int64) *stubbornWorker {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	s := &stubbornWorker{f: f, gates: map[int]chan struct{}{},
 		entered: make(chan int, 4), done: make(chan error, 4)}
 	s.w = worker.New(worker.Config{
-		Bus: f.bus, Cell: "home", ID: id, Node: id, BootID: "boot", Total: oneCPU,
+		Bus: f.bus, Cell: "home", ID: workerID, Node: id, BootID: "boot", Total: total,
 		MaxConcurrency: 4, Now: f.clk.Now, Log: quiet(),
 		OnDone: func(task string, err error) { s.done <- err },
 	})
@@ -527,7 +534,7 @@ func TestTheLeaseRunsFromTheGrantNotTheTopOfTheCycle(t *testing.T) {
 	a.waitRan("job")
 
 	got := f.get(id)
-	if got.LeaseOwner != "A" {
+	if got.LeaseOwner != testWorkerID("A") {
 		t.Fatalf("lease owner = %q, want A: SLOW refuses everything", got.LeaseOwner)
 	}
 	want := start.Add(3 * time.Second).Add(sched.LeaseTTL)
@@ -543,8 +550,9 @@ func TestTheLeaseRunsFromTheGrantNotTheTopOfTheCycle(t *testing.T) {
 // is the slow, over-subscribed peer §8's candidate walk exists for.
 func (f *fx) refuses(id string, attrs map[string]string, d time.Duration, code string) {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	ad := &fabricv0.Advert{
-		WorkerId: id, Node: id, BootId: "boot", MaxConcurrency: 4,
+		WorkerId: workerID, Node: id, BootId: "boot", MaxConcurrency: 4,
 		Total: &fabricv0.Resources{Units: oneCPU},
 		Caps: []*fabricv0.Capability{{
 			Name: "test.echo", Attrs: attrs, Requires: &fabricv0.Resources{Units: oneCPU},
@@ -554,7 +562,7 @@ func (f *fx) refuses(id string, attrs map[string]string, d time.Duration, code s
 	if err := f.st.UpsertWorker(f.clk.Now(), ad); err != nil {
 		f.t.Fatalf("upsert %s: %v", id, err)
 	}
-	sub, err := f.bus.Subscribe(bus.SubjAssign("home", id), "", func(m bus.Msg) {
+	sub, err := f.bus.Subscribe(bus.SubjAssign("home", workerID), "", func(m bus.Msg) {
 		var a fabricv0.Assign
 		if err := proto.Unmarshal(m.Data, &a); err != nil {
 			f.t.Errorf("assign: %v", err)
@@ -591,7 +599,7 @@ func TestResidencyPicksTheWorkerAnUnscoredPlacementWouldNot(t *testing.T) {
 	f.cycle()
 	z.waitRan("job")
 
-	if got := f.get(id).LeaseOwner; got != "Z" {
+	if got := f.get(id).LeaseOwner; got != testWorkerID("Z") {
 		t.Errorf("lease owner = %q, want Z: the only thing separating the two workers is "+
 			"§8's residency term, and Z is last in every other order", got)
 	}
@@ -682,8 +690,9 @@ func TestAStartReportedTheInstantTheAssignIsAckedIsNotFencedOut(t *testing.T) {
 // START before it does anything else, forwarding the coordinator's answer.
 func (f *fx) racesStart(id string, out chan<- error) {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	ad := &fabricv0.Advert{
-		WorkerId: id, Node: id, BootId: "boot", MaxConcurrency: 4,
+		WorkerId: workerID, Node: id, BootId: "boot", MaxConcurrency: 4,
 		Total: &fabricv0.Resources{Units: oneCPU},
 		Caps: []*fabricv0.Capability{{
 			Name: "test.echo", Requires: &fabricv0.Resources{Units: oneCPU},
@@ -693,7 +702,7 @@ func (f *fx) racesStart(id string, out chan<- error) {
 	if err := f.st.UpsertWorker(f.clk.Now(), ad); err != nil {
 		f.t.Fatalf("upsert %s: %v", id, err)
 	}
-	sub, err := f.bus.Subscribe(bus.SubjAssign("home", id), "", func(m bus.Msg) {
+	sub, err := f.bus.Subscribe(bus.SubjAssign("home", workerID), "", func(m bus.Msg) {
 		var a fabricv0.Assign
 		if err := proto.Unmarshal(m.Data, &a); err != nil {
 			f.t.Errorf("assign: %v", err)
@@ -720,13 +729,13 @@ func (f *fx) racesStart(id string, out chan<- error) {
 		}
 		m.Reply(ack)
 		start, err := proto.Marshal(&fabricv0.Start{
-			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), WorkerId: id,
+			TaskId: a.GetTaskId(), Epoch: a.GetEpoch(), WorkerId: workerID,
 		})
 		if err != nil {
 			f.t.Errorf("start: %v", err)
 			return
 		}
-		rep, err := f.bus.Request(f.ctx, bus.SubjStart("home", id), start, 5*time.Second)
+		rep, err := f.bus.Request(f.ctx, bus.SubjStart("home", workerID), start, 5*time.Second)
 		if err != nil {
 			out <- err
 			return
@@ -838,14 +847,15 @@ func TestTheReservationIsTheScoredInstancesNotTheSubmitSnapshot(t *testing.T) {
 // the file sizes made explicit. `big` is the resident one.
 func (f *fx) addTwoModelWorker(id string, total, small, big int64) *tw {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	w := &tw{
-		f: f, id: id, ran: make(chan string, 8), done: make(chan doneMsg, 8),
+		f: f, id: workerID, ran: make(chan string, 8), done: make(chan doneMsg, 8),
 		ctxs: map[string]context.Context{}, starts: map[string]int{},
 		placed:  map[string]map[string]string{},
 		release: make(chan struct{}), blocking: true,
 	}
 	w.w = worker.New(worker.Config{
-		Bus: f.bus, Cell: "home", ID: id, Node: id, BootID: "boot",
+		Bus: f.bus, Cell: "home", ID: workerID, Node: id, BootID: "boot",
 		Total: map[string]int64{"vram_bytes": total}, MaxConcurrency: 4,
 		Now: f.clk.Now, Log: quiet(),
 		OnDone: func(task string, err error) { w.done <- doneMsg{task, err} },

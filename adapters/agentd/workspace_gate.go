@@ -23,26 +23,19 @@
 // attempt ctx) and only it can materialize (the resume handler runs under the
 // survivor's lease) — no unfenced writer exists.
 //
-// ponytail (v0): the mirror walks and content-addresses the whole workspace
-// after every successful tool call and appends a row only when something
-// changed; deletes are not represented (a file removed by a tool stays in the
-// manifest until a future version adds tombstones); `.agentscope` (agentd's
-// own backup dir) and `.git` are skipped; the manifest value is carried
-// inline in the row rather than as a separate CAS object, which is fine while
-// manifests stay small and keeps replay independent of object-store state.
+// The mirror walks and content-addresses the whole workspace after every
+// successful tool call and appends a full file set when anything changes;
+// therefore a later materialization can remove stale deleted files exactly.
+// `.agentscope` (agentd's own backup dir) and `.git` are intentionally not
+// part of the durable tool workspace.
 package agentd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -96,11 +89,14 @@ type workspaceSync struct {
 	f      *fabric.Fabric
 	taskID string
 	root   string
+	gate   *secureWorkspace
 	log    *slog.Logger
 
-	mu    sync.Mutex
-	files map[string]manifestFile // last durable state (journal-seeded)
-	seq   uint64                  // ledger seq the seeded state was written at
+	mu      sync.Mutex
+	files   map[string]manifestFile // last durable state (journal-seeded)
+	seq     uint64                  // ledger seq the seeded state was written at
+	cursor  uint64                  // last raw journal row already scanned
+	lastSeq func(context.Context, uint64) (uint64, error)
 }
 
 // newWorkspaceSync builds the sync for one attempt and seeds its state from
@@ -112,17 +108,32 @@ func newWorkspaceSync(ctx context.Context, f *fabric.Fabric, taskID, root string
 	if log == nil {
 		log = slog.Default()
 	}
-	m := &workspaceSync{f: f, taskID: taskID, root: root, log: log}
-	row, found, err := latestManifestRow(ctx, taskID)
+	isolated, err := taskWorkspaceRoot(root, taskID)
 	if err != nil {
+		return nil, fmt.Errorf("workspace sync: task workspace: %w", err)
+	}
+	gate, err := openSecureWorkspace(isolated)
+	if err != nil {
+		return nil, fmt.Errorf("workspace sync: open isolated workspace: %w", err)
+	}
+	m := &workspaceSync{f: f, taskID: taskID, root: isolated, gate: gate, log: log}
+	m.lastSeq = func(ctx context.Context, afterSeq uint64) (uint64, error) {
+		return rawJournalLastSeq(ctx, taskID, afterSeq)
+	}
+	row, rowSeq, found, err := latestManifestRow(ctx, taskID)
+	if err != nil {
+		_ = gate.close()
 		return nil, fmt.Errorf("workspace sync: read manifest: %w", err)
 	}
 	if found {
 		m.files = row.Manifest.Files
 		m.seq = row.Manifest.Seq
 	}
+	m.cursor = rowSeq
 	return m, nil
 }
+
+func (m *workspaceSync) close() error { return m.gate.close() }
 
 // sync walks the workspace and journals a MANIFEST row when anything changed
 // since the last durable state. It is the loop's WorkspaceSync hook: called
@@ -139,7 +150,7 @@ func (m *workspaceSync) sync(ctx context.Context) error {
 	changed := len(walked) != len(m.files)
 	if !changed {
 		for rel, f := range walked {
-			if m.files[rel] != f {
+			if m.files[rel] != f.manifestFile {
 				changed = true
 				break
 			}
@@ -153,33 +164,44 @@ func (m *workspaceSync) sync(ctx context.Context) error {
 	// store) BEFORE the manifest row that names them, so the row is never
 	// durable ahead of its leaves.
 	for rel, f := range walked {
-		if prev, ok := m.files[rel]; ok && prev == f {
+		if prev, ok := m.files[rel]; ok && prev == f.manifestFile {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(m.root, rel))
+		r, err := m.gate.openRegular(rel, f.Size)
 		if err != nil {
-			return fmt.Errorf("workspace sync: read %s: %w", rel, err)
+			return fmt.Errorf("workspace sync: open %s: %w", rel, err)
 		}
-		if got := object.Address(b); got != f.Addr {
-			return fmt.Errorf("workspace sync: %s changed between walk and put (%s != %s)", rel, got, f.Addr)
+		ref, putErr := fabric.Put(ctx, m.f, io.LimitReader(r, int64(f.Size)), "")
+		closeErr := r.Close()
+		if putErr != nil {
+			return fmt.Errorf("workspace sync: put %s: %w", rel, putErr)
 		}
-		ref, err := fabric.Put(ctx, m.f, bytes.NewReader(b), "")
-		if err != nil {
-			return fmt.Errorf("workspace sync: put %s: %w", rel, err)
+		if closeErr != nil {
+			return fmt.Errorf("workspace sync: close %s: %w", rel, closeErr)
+		}
+		if ref.Size != f.Size {
+			return fmt.Errorf("workspace sync: %s changed size between walk and put (%d != %d)", rel, ref.Size, f.Size)
 		}
 		if ref.Hash != f.Addr {
-			return fmt.Errorf("workspace sync: CAS returned %s for %s, want %s", ref.Hash, rel, f.Addr)
+			return fmt.Errorf("workspace sync: %s changed between walk and put (%s != %s)", rel, ref.Hash, f.Addr)
 		}
 	}
 
 	// The manifest's seq is the ledger's last raw row seq at write time; the
 	// row itself lands at seq+1. One round trip only when a row is being
 	// written (file writes are rare next to model turns).
-	seq, err := rawJournalLastSeq(ctx, m.taskID)
+	seq, err := m.lastSeq(ctx, m.cursor)
 	if err != nil {
 		return fmt.Errorf("workspace sync: read journal seq: %w", err)
 	}
-	man := workspaceManifest{Version: 1, RunID: m.taskID, Seq: seq, Files: walked}
+	if seq < m.cursor {
+		return fmt.Errorf("workspace sync: journal cursor regressed from %d to %d", m.cursor, seq)
+	}
+	files := make(map[string]manifestFile, len(walked))
+	for rel, f := range walked {
+		files[rel] = f.manifestFile
+	}
+	man := workspaceManifest{Version: 1, RunID: m.taskID, Seq: seq, Files: files}
 	canon, err := store.CanonJSON(man)
 	if err != nil {
 		return fmt.Errorf("workspace sync: canon manifest: %w", err)
@@ -192,11 +214,18 @@ func (m *workspaceSync) sync(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("workspace sync: canon row: %w", err)
 	}
+	if len(payload) > maxJournalEventPayloadBytes {
+		return fmt.Errorf("%w: manifest is %d bytes (max %d)", ErrJournalLimit, len(payload), maxJournalEventPayloadBytes)
+	}
 	if err := fabric.JournalRunEvent(ctx, ManifestType, payload, digest); err != nil {
 		return fmt.Errorf("workspace sync: journal manifest: %w", err)
 	}
-	m.files = walked
+	m.files = files
 	m.seq = seq
+	// task_events seq is gapless and the successful append above added exactly
+	// one MANIFEST row. The next sync starts after it and scans only events
+	// written since this durable state.
+	m.cursor = seq + 1
 	return nil
 }
 
@@ -209,56 +238,43 @@ func (m *workspaceSync) sync(ctx context.Context) error {
 // with no MANIFEST row (never wrote a file, or nothing durable yet) leaves
 // the workspace alone.
 func (m *workspaceSync) materialize(ctx context.Context) error {
-	row, found, err := latestManifestRow(ctx, m.taskID)
+	row, rowSeq, found, err := latestManifestRow(ctx, m.taskID)
 	if err != nil {
 		return fmt.Errorf("workspace materialize: %w", err)
 	}
 	if !found {
 		return nil
 	}
-	if err := os.MkdirAll(m.root, 0o755); err != nil {
-		return fmt.Errorf("workspace materialize: root: %w", err)
+	if err := validateManifest(row.Manifest, m.taskID); err != nil {
+		return fmt.Errorf("workspace materialize: invalid manifest: %w", err)
 	}
-	for rel, f := range row.Manifest.Files {
-		dest, err := materializePath(m.root, rel)
-		if err != nil {
-			return fmt.Errorf("workspace materialize: %s: %w", rel, err)
-		}
+	for _, rel := range sortedManifestPaths(row.Manifest.Files) {
+		f := row.Manifest.Files[rel]
 		rc, err := fabric.Get(ctx, m.f, fabric.ObjectRef{Hash: f.Addr})
 		if err != nil {
 			return fmt.Errorf("workspace materialize: fetch %s (%s): %w", rel, f.Addr, err)
 		}
-		// One byte past the manifest size, so "exactly Size" reads clean and
-		// a lying manifest (or a served blob larger than the entry claims) is
-		// caught here rather than trusted downstream.
-		b, rerr := io.ReadAll(io.LimitReader(rc, int64(f.Size)+1))
-		cerr := rc.Close()
-		if rerr != nil {
-			return fmt.Errorf("workspace materialize: read %s: %w", rel, rerr)
-		}
-		if cerr != nil {
-			return fmt.Errorf("workspace materialize: close %s: %w", rel, cerr)
-		}
-		if uint64(len(b)) != f.Size {
-			return fmt.Errorf("workspace materialize: %s is %d bytes, manifest says %d", rel, len(b), f.Size)
-		}
-		// Fingerprint verify: the bytes must BE what the manifest's address
-		// names (fabric.Get already verified content-vs-address on read; this
-		// is the manifest-plane check the gate asserts).
-		if got := object.Address(b); got != f.Addr {
-			return fmt.Errorf("workspace materialize: %s hashes to %s, manifest says %s (corrupt or wrong blob)",
-				rel, got, f.Addr)
-		}
-		if err := writeFileAtomic(dest, b, f.Mode); err != nil {
+		if err := m.gate.writeAtomicFrom(rel, rc, f.Size, f.Mode, f.Addr); err != nil {
+			_ = rc.Close()
 			return fmt.Errorf("workspace materialize: write %s: %w", rel, err)
 		}
+		if err := rc.Close(); err != nil {
+			return fmt.Errorf("workspace materialize: close %s: %w", rel, err)
+		}
 		m.log.Info("workspace materialized", "task", m.taskID, "file", rel, "addr", f.Addr, "size", f.Size)
+	}
+	// A manifest is the exact durable file set. Reconciliation after all
+	// writes makes deleted files stay deleted on a resumed attempt, while a
+	// transient fetch failure leaves the pre-existing workspace intact.
+	if err := m.gate.reconcile(row.Manifest.Files); err != nil {
+		return fmt.Errorf("workspace materialize: reconcile stale files: %w", err)
 	}
 	// The materialized state is now the durable state this attempt started
 	// from; mirrors diff against it from here on.
 	m.mu.Lock()
 	m.files = row.Manifest.Files
 	m.seq = row.Manifest.Seq
+	m.cursor = rowSeq
 	m.mu.Unlock()
 	return nil
 }
@@ -268,198 +284,116 @@ func (m *workspaceSync) materialize(ctx context.Context) error {
 // sizes. Directories, symlinks (never followed out of the root) and agentd's
 // own state (.agentscope backups, .git) are skipped. The root itself must
 // exist or the walk is empty.
-func (m *workspaceSync) walk() (map[string]manifestFile, error) {
-	out := map[string]manifestFile{}
-	err := filepath.WalkDir(m.root, func(path string, d fs.DirEntry, err error) error {
+func (m *workspaceSync) walk() (map[string]workspaceFile, error) { return m.gate.walk() }
+
+const (
+	// Workspace bounds are checked for the complete tree before any object is
+	// uploaded or fetched. They prevent a tool-controlled directory from
+	// turning a sync or resume into unbounded descriptor, disk, or network use.
+	maxWorkspaceFiles     = 1024
+	maxWorkspaceEntries   = 4096
+	maxWorkspaceDepth     = 64
+	maxWorkspacePathBytes = 4096
+	maxWorkspaceFileBytes = uint64(256 << 20)
+	maxWorkspaceBytes     = uint64(1 << 30)
+)
+
+func validateManifest(man workspaceManifest, taskID string) error {
+	if man.RunID != taskID {
+		return fmt.Errorf("run id %q does not match task %q", man.RunID, taskID)
+	}
+	if len(man.Files) > maxWorkspaceFiles {
+		return fmt.Errorf("%d files exceeds manifest limit %d", len(man.Files), maxWorkspaceFiles)
+	}
+	var total uint64
+	for path, f := range man.Files {
+		parts, err := secureParts(path)
 		if err != nil {
 			return err
 		}
-		if path == m.root {
-			return nil
+		if len(path) > maxWorkspacePathBytes || len(parts) > maxWorkspaceDepth {
+			return fmt.Errorf("workspace path %q exceeds path budget", path)
 		}
-		base := d.Name()
-		if d.IsDir() {
-			if base == ".agentscope" || base == ".git" {
-				return filepath.SkipDir
+		if !object.Valid(f.Addr) {
+			return fmt.Errorf("%s has invalid object address %q", path, f.Addr)
+		}
+		if f.Size > maxWorkspaceFileBytes {
+			return fmt.Errorf("%s exceeds %d byte safety limit", path, maxWorkspaceFileBytes)
+		}
+		if f.Size > maxWorkspaceBytes-total {
+			return fmt.Errorf("manifest exceeds %d aggregate bytes", maxWorkspaceBytes)
+		}
+		total += f.Size
+		for parent := path; ; {
+			idx := strings.LastIndex(parent, "/")
+			if idx < 0 {
+				break
 			}
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil // never hash through a symlink
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(m.root, path)
-		if err != nil {
-			return err
-		}
-		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("walk escaped root: %s", rel)
-		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		out[filepath.ToSlash(rel)] = manifestFile{
-			Addr: object.Address(b),
-			Mode: uint32(info.Mode().Perm()),
-			Size: uint64(len(b)),
-		}
-		return nil
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return out, nil
-	}
-	return out, err
-}
-
-// materializePath is the containment check for a manifest relpath (agentd
-// SafePath semantics, mirrored here because agentd's jail lives in
-// internal/core and is not importable from fabric): the cleaned joined path
-// must stay under root, no NUL bytes, no symlink component anywhere in the
-// existing tree (a manifest from a compromised peer must not write through a
-// symlink the peer planted).
-func materializePath(root, rel string) (string, error) {
-	if rel == "" || filepath.IsAbs(rel) || strings.ContainsRune(rel, '\x00') {
-		return "", fmt.Errorf("unsafe manifest path %q", rel)
-	}
-	clean := filepath.Clean(filepath.FromSlash(rel))
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("manifest path escapes workspace: %q", rel)
-	}
-	dest := filepath.Join(root, clean)
-	if !isUnder(dest, root) {
-		return "", fmt.Errorf("manifest path escapes workspace: %q", rel)
-	}
-	// Symlink discipline: refuse if any existing component of dest is a
-	// symlink. The jail allows symlinks that stay inside the root; the
-	// materializer does not create symlinks at all, so refusing every one is
-	// the conservative equivalent — a symlinked component would let a
-	// manifest write land wherever the link points.
-	cur := root
-	for _, comp := range strings.Split(clean, string(filepath.Separator)) {
-		cur = filepath.Join(cur, comp)
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				break // rest of the path does not exist yet; safe to create
+			parent = parent[:idx]
+			if _, conflict := man.Files[parent]; conflict {
+				return fmt.Errorf("%q is both a file and a parent of %q", parent, path)
 			}
-			return "", err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("refusing to materialize through symlink %s", cur)
 		}
 	}
-	return dest, nil
-}
-
-// isUnder reports whether path is root or inside it (agentd's isPathUnder
-// rule: cleaned prefix with a separator boundary).
-func isUnder(path, root string) bool {
-	path = filepath.Clean(path)
-	root = filepath.Clean(root)
-	if path == root {
-		return true
-	}
-	if !strings.HasSuffix(root, string(filepath.Separator)) {
-		root += string(filepath.Separator)
-	}
-	return strings.HasPrefix(path, root)
-}
-
-// writeFileAtomic writes b to dest via a temp file + rename (the agentd
-// WriteText discipline) and applies mode.
-func writeFileAtomic(dest string, b []byte, mode uint32) error {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".materialize-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(fs.FileMode(mode)); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), dest)
+	return nil
 }
 
 // rawJournalLastSeq reads the task journal's last raw row seq (any row type —
 // fabric lifecycle, agentd events, MANIFEST alike) over the bus read lane.
-func rawJournalLastSeq(ctx context.Context, taskID string) (uint64, error) {
-	eventsJSON, _, _, err := fabric.ReadRunJournal(ctx, taskID, 0)
-	if err != nil {
-		return 0, err
-	}
-	if eventsJSON == "" {
-		return 0, nil
-	}
-	var rows []journalRow
-	if err := json.Unmarshal([]byte(eventsJSON), &rows); err != nil {
-		return 0, fmt.Errorf("decode journal rows: %w", err)
-	}
-	var last uint64
-	for _, r := range rows {
-		if r.Seq > last {
+func rawJournalLastSeq(ctx context.Context, taskID string, afterSeq uint64) (uint64, error) {
+	last := afterSeq
+	_, _, cursor, err := scanJournalRows(ctx, taskID, afterSeq, 0, func(rows []journalRow) error {
+		for _, r := range rows {
 			last = r.Seq
 		}
+		return nil
+	})
+	if err == nil && cursor > last {
+		last = cursor
 	}
-	return last, nil
+	return last, err
 }
 
 // latestManifestRow reads the task journal and returns the run's latest
 // MANIFEST row, digest-verified. found is false when the run has none.
-func latestManifestRow(ctx context.Context, taskID string) (manifestRowPayload, bool, error) {
-	eventsJSON, _, _, err := fabric.ReadRunJournal(ctx, taskID, 0)
-	if err != nil {
-		return manifestRowPayload{}, false, err
-	}
-	if eventsJSON == "" {
-		return manifestRowPayload{}, false, nil
-	}
-	var rows []journalRow
-	if err := json.Unmarshal([]byte(eventsJSON), &rows); err != nil {
-		return manifestRowPayload{}, false, fmt.Errorf("decode journal rows: %w", err)
-	}
-	var last *journalRow
-	for i := range rows {
-		if rows[i].Type == ManifestType {
-			last = &rows[i]
+func latestManifestRow(ctx context.Context, taskID string) (manifestRowPayload, uint64, bool, error) {
+	var last journalRow
+	found := false
+	_, _, cursor, err := scanJournalRows(ctx, taskID, 0, 0, func(rows []journalRow) error {
+		for i := range rows {
+			if rows[i].Type == ManifestType {
+				last = rows[i]
+				found = true
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return manifestRowPayload{}, 0, false, err
 	}
-	if last == nil {
-		return manifestRowPayload{}, false, nil
+	if !found {
+		return manifestRowPayload{}, cursor, false, nil
 	}
 	var p manifestRowPayload
 	if err := json.Unmarshal([]byte(last.Payload), &p); err != nil {
-		return manifestRowPayload{}, false, fmt.Errorf("decode %s row at seq %d: %w", ManifestType, last.Seq, err)
+		return manifestRowPayload{}, 0, false, fmt.Errorf("decode %s row at seq %d: %w", ManifestType, last.Seq, err)
 	}
 	canon, err := store.CanonJSON(p.Manifest)
 	if err != nil {
-		return manifestRowPayload{}, false, fmt.Errorf("canon manifest: %w", err)
+		return manifestRowPayload{}, 0, false, fmt.Errorf("canon manifest: %w", err)
 	}
 	digest, err := identity.ValueHash([]byte(canon))
 	if err != nil {
-		return manifestRowPayload{}, false, fmt.Errorf("digest manifest: %w", err)
+		return manifestRowPayload{}, 0, false, fmt.Errorf("digest manifest: %w", err)
 	}
 	if digest != p.Digest {
-		return manifestRowPayload{}, false, fmt.Errorf("manifest digest mismatch: row says %s, canonical manifest is %s", p.Digest, digest)
+		return manifestRowPayload{}, 0, false, fmt.Errorf("manifest digest mismatch: row says %s, canonical manifest is %s", p.Digest, digest)
 	}
 	if p.Manifest.Version != 1 {
-		return manifestRowPayload{}, false, fmt.Errorf("manifest version %d, want 1", p.Manifest.Version)
+		return manifestRowPayload{}, 0, false, fmt.Errorf("manifest version %d, want 1", p.Manifest.Version)
 	}
-	return p, true, nil
+	if err := validateManifest(p.Manifest, taskID); err != nil {
+		return manifestRowPayload{}, 0, false, err
+	}
+	return p, cursor, true, nil
 }

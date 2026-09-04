@@ -4,10 +4,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"strconv"
 	"time"
 
+	"github.com/zeebo/blake3"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/phenomenon0/fabric/internal/identity"
@@ -16,37 +18,43 @@ import (
 
 // Task is one row of §5.2's tasks table.
 type Task struct {
-	ID             string
-	Queue          string
-	Capability     string
-	Scope          string
-	Attrs          map[string]string
-	Requires       map[string]int64
-	RequestFP      []byte
-	Request        []byte
-	RequestRef     string
-	Inputs         []string
-	IdempotencyKey string
-	Idempotent     bool
-	Priority       int64
-	EstCostMicro   int64
-	CostMicro      *int64
-	State          string
-	BlockReason    string
-	Attempt        int64
-	MaxAttempts    int64
-	LeaseOwner     string
-	LeaseEpoch     uint64
-	LeaseUntil     time.Time
-	Reserved       map[string]int64
-	NotBefore      time.Time
-	Deadline       time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	FinalizedAt    time.Time
-	Result         []byte
-	ResultRef      string
-	Error          *fabricv0.Error
+	ID                  string
+	Queue               string
+	Capability          string
+	Scope               string
+	Attrs               map[string]string
+	Requires            map[string]int64
+	RequestFP           []byte
+	RequestType         string
+	ReplyFP             []byte
+	ReplyType           string
+	ContractFP          []byte
+	CapabilityTimeoutMS uint32
+	Request             []byte
+	RequestRef          string
+	Inputs              []string
+	IdempotencyKey      string
+	Idempotent          bool
+	Priority            int64
+	EstCostMicro        int64
+	CostMicro           *int64
+	State               string
+	BlockReason         string
+	Attempt             int64
+	MaxAttempts         int64
+	LeaseOwner          string
+	LeaseNode           string
+	LeaseEpoch          uint64
+	LeaseUntil          time.Time
+	Reserved            map[string]int64
+	NotBefore           time.Time
+	Deadline            time.Time
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	FinalizedAt         time.Time
+	Result              []byte
+	ResultRef           string
+	Error               *fabricv0.Error
 	// Trace is §10's OTel carrier as the submitter left it. It rides the row
 	// rather than the wire because Submit and Assign are minutes apart: the
 	// caller's span context has to survive in the ledger for placement to put
@@ -66,22 +74,27 @@ type Task struct {
 // Submission is what Submit inserts. The coordinator fills Requires, Idempotent
 // and EstCostMicro from the capability's advert before calling.
 type Submission struct {
-	Queue          string
-	Capability     string
-	Scope          string
-	Attrs          map[string]string
-	Requires       map[string]int64
-	RequestFP      []byte
-	Request        []byte
-	RequestRef     string
-	Inputs         []string
-	IdempotencyKey string
-	Idempotent     bool
-	Priority       int64
-	EstCostMicro   int64
-	MaxAttempts    int64
-	NotBefore      time.Time
-	Deadline       time.Time
+	Queue               string
+	Capability          string
+	Scope               string
+	Attrs               map[string]string
+	Requires            map[string]int64
+	RequestFP           []byte
+	RequestType         string
+	ReplyFP             []byte
+	ReplyType           string
+	ContractFP          []byte
+	CapabilityTimeoutMS uint32
+	Request             []byte
+	RequestRef          string
+	Inputs              []string
+	IdempotencyKey      string
+	Idempotent          bool
+	Priority            int64
+	EstCostMicro        int64
+	MaxAttempts         int64
+	NotBefore           time.Time
+	Deadline            time.Time
 	// Trace is the caller's OTel carrier at Submit (§10), nil when untraced.
 	Trace map[string]string
 	// SubmitterPrincipal is §B.3.2's submitter identity: the coordinator's own
@@ -104,6 +117,19 @@ type Submission struct {
 	// caused this one to be minted, set by the relay handler on a cross-cell
 	// delegate and left empty by every local Submit.
 	Parent string
+}
+
+// MaxPendingError is an atomic Submit refusal. The count and INSERT are read
+// under the same BEGIN IMMEDIATE transaction, so concurrent callers cannot all
+// observe the last free slot and then overfill it.
+type MaxPendingError struct {
+	Queue   string
+	Pending int64
+	Max     int64
+}
+
+func (e *MaxPendingError) Error() string {
+	return fmt.Sprintf("fabric/store: queue %s already has %d pending (max_pending %d)", e.Queue, e.Pending, e.Max)
 }
 
 // PrincipalCoordinator is §B.3.2's default submitter identity and §B.3.3's v0
@@ -163,9 +189,10 @@ func (sub Submission) claimOf(id string, now time.Time) RunClaim {
 	}
 }
 
-const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request,
-	request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
-	block_reason, attempt, max_attempts, lease_owner, lease_epoch, lease_until, reserved_json, not_before,
+const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request_type,
+		reply_fp, reply_type, contract_fp, capability_timeout_ms, request,
+		request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
+	block_reason, attempt, max_attempts, lease_owner, lease_node, lease_epoch, lease_until, reserved_json, not_before,
 	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json, principal, run_token, parent`
 
 type scanner interface{ Scan(...any) error }
@@ -173,17 +200,23 @@ type scanner interface{ Scan(...any) error }
 func scanTask(row scanner) (*Task, error) {
 	var t Task
 	var attrs, requires, inputs, trace string
-	var reqRef, idem, block, owner, resRef, reserved, errJSON, principal, runToken, parent sql.NullString
+	var reqRef, idem, block, owner, leaseNode, resRef, reserved, errJSON, principal, runToken, parent sql.NullString
 	var leaseUntil, notBefore, deadline, finalized sql.NullInt64
 	var created, updated int64
+	var capabilityTimeoutMS int64
 	var idempotent int
-	err := row.Scan(&t.ID, &t.Queue, &t.Capability, &t.Scope, &attrs, &requires, &t.RequestFP, &t.Request,
+	err := row.Scan(&t.ID, &t.Queue, &t.Capability, &t.Scope, &attrs, &requires, &t.RequestFP, &t.RequestType,
+		&t.ReplyFP, &t.ReplyType, &t.ContractFP, &capabilityTimeoutMS, &t.Request,
 		&reqRef, &inputs, &idem, &idempotent, &t.Priority, &t.EstCostMicro, &t.CostMicro, &t.State,
-		&block, &t.Attempt, &t.MaxAttempts, &owner, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
+		&block, &t.Attempt, &t.MaxAttempts, &owner, &leaseNode, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
 		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace, &principal, &runToken, &parent)
 	if err != nil {
 		return nil, err
 	}
+	if capabilityTimeoutMS < 0 || capabilityTimeoutMS > int64(^uint32(0)) {
+		return nil, fmt.Errorf("fabric/store: invalid capability timeout %d for task %s", capabilityTimeoutMS, t.ID)
+	}
+	t.CapabilityTimeoutMS = uint32(capabilityTimeoutMS)
 	if err := json.Unmarshal([]byte(attrs), &t.Attrs); err != nil {
 		return nil, err
 	}
@@ -211,7 +244,7 @@ func scanTask(row scanner) (*Task, error) {
 		}
 	}
 	t.RequestRef, t.IdempotencyKey, t.BlockReason = reqRef.String, idem.String, block.String
-	t.LeaseOwner, t.ResultRef, t.Idempotent = owner.String, resRef.String, idempotent == 1
+	t.LeaseOwner, t.LeaseNode, t.ResultRef, t.Idempotent = owner.String, leaseNode.String, resRef.String, idempotent == 1
 	t.Principal, t.RunToken = principal.String, runToken.String
 	t.Parent = parent.String
 	t.LeaseUntil, t.NotBefore = tm(leaseUntil), tm(notBefore)
@@ -241,6 +274,13 @@ func strOrNil(s string) any {
 	return s
 }
 
+func bytesOrEmpty(b []byte) []byte {
+	if b == nil {
+		return []byte{}
+	}
+	return b
+}
+
 // Get reads one task. It uses the read pool, so Await and the HTTP surface
 // never wait on the scheduler's write transaction.
 func (s *Store) Get(id string) (*Task, error) {
@@ -261,6 +301,9 @@ func (s *Store) Get(id string) (*Task, error) {
 // it before the INSERT is what makes "had no work" true — after, the queue is
 // its own evidence of activity.
 func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool, err error) {
+	if sub.Queue == "" || sub.Capability == "" || sub.EstCostMicro < 0 || sub.MaxAttempts < 0 {
+		return "", false, errors.New("fabric/store: submission has an invalid queue, capability, cost, or attempts")
+	}
 	attrs, err := json.Marshal(orEmptyAttrs(sub.Attrs))
 	if err != nil {
 		return "", false, err
@@ -308,6 +351,40 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 	}
 	defer tx.Rollback()
 
+	// Idempotency is resolved before capacity. Retrying work that already exists
+	// consumes no pending slot and must keep returning its stable id even while
+	// the queue is full.
+	if sub.IdempotencyKey != "" {
+		err = tx.QueryRow(`SELECT task_id FROM tasks WHERE queue_id=? AND idempotency_key=?`,
+			sub.Queue, sub.IdempotencyKey).Scan(&id)
+		switch {
+		case err == nil:
+			if err = tx.Commit(); err != nil {
+				return "", false, err
+			}
+			return id, true, nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return "", false, err
+		}
+	}
+
+	var maxPending sql.NullInt64
+	if err = tx.QueryRow(`SELECT max_pending FROM queues WHERE queue_id=?`, sub.Queue).Scan(&maxPending); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, ErrNotFound
+		}
+		return "", false, err
+	}
+	if maxPending.Valid {
+		var pending int64
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM tasks WHERE queue_id=? AND state IN ('pending','eligible','blocked')`, sub.Queue).Scan(&pending); err != nil {
+			return "", false, err
+		}
+		if pending >= maxPending.Int64 {
+			return "", false, &MaxPendingError{Queue: sub.Queue, Pending: pending, Max: maxPending.Int64}
+		}
+	}
+
 	if _, err = tx.Exec(`UPDATE queues SET pass = MAX(pass, COALESCE((SELECT MIN(pass) FROM queues q2
 		  WHERE EXISTS (SELECT 1 FROM tasks WHERE queue_id=q2.queue_id AND state IN ('pending','eligible'))), pass))
 		WHERE queue_id=? AND NOT EXISTS (SELECT 1 FROM tasks WHERE queue_id=? AND state IN ('pending','eligible'))`,
@@ -320,13 +397,15 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 		state = "blocked"
 	}
 	row := tx.QueryRow(`INSERT INTO tasks
-		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request, request_ref,
+		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request_type,
+		   reply_fp, reply_type, contract_fp, capability_timeout_ms, request, request_ref,
 		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, block_reason, attempt,
 		   max_attempts, not_before, deadline, created_at, updated_at, trace_json, principal, run_token, parent)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING task_id`,
-		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, sub.RequestFP, sub.Request,
+		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, bytesOrEmpty(sub.RequestFP), sub.RequestType,
+		bytesOrEmpty(sub.ReplyFP), sub.ReplyType, bytesOrEmpty(sub.ContractFP), sub.CapabilityTimeoutMS, sub.Request,
 		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
 		sub.EstCostMicro, state, strOrNil(sub.BlockReason), maxAttempts,
 		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now), trace,
@@ -426,6 +505,18 @@ func (s *Store) Admit(now time.Time, id string) (bool, error) {
 // after the worker ACKed the reservation (§8): the ACK is the reservation, and
 // the epoch returned here is the one the worker was told.
 func (s *Store) Lease(now time.Time, id, worker string, until time.Time, reserved map[string]int64) (uint64, error) {
+	return s.LeaseAt(now, id, worker, worker, until, reserved)
+}
+
+// LeaseAt is Lease with the physical node persisted separately from the worker
+// identity. Worker ids are boot-scoped and can disappear while a lease remains
+// active; retaining the node lets quota accounting continue to charge the
+// correct physical host during that interval. An empty node falls back to the
+// worker id for old callers and deterministic diagnostics.
+func (s *Store) LeaseAt(now time.Time, id, worker, node string, until time.Time, reserved map[string]int64) (uint64, error) {
+	if node == "" {
+		node = worker
+	}
 	res, err := marshalRes(reserved)
 	if err != nil {
 		return 0, err
@@ -437,10 +528,10 @@ func (s *Store) Lease(now time.Time, id, worker string, until time.Time, reserve
 	defer tx.Rollback()
 	var epoch uint64
 	err = tx.QueryRow(`UPDATE tasks
-		SET state='leased', lease_owner=?, lease_epoch=lease_epoch+1, lease_until=?,
+		SET state='leased', lease_owner=?, lease_node=?, lease_epoch=lease_epoch+1, lease_until=?, error_json=NULL,
 		    attempt=attempt+1, reserved_json=?, updated_at=?
 		WHERE task_id=? AND state='eligible'
-		RETURNING lease_epoch`, worker, ms(until), res, ms(now), id).Scan(&epoch)
+		RETURNING lease_epoch`, worker, node, ms(until), res, ms(now), id).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrLeaseLost
 	}
@@ -462,8 +553,8 @@ func (s *Store) Lease(now time.Time, id, worker string, until time.Time, reserve
 func (s *Store) Start(now time.Time, id string, epoch uint64, worker string) error {
 	return s.fenced(now, id, epoch, "STARTED", "", "", func(tx *sql.Tx) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks SET state='running', updated_at=?
-			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state='leased'`,
-			ms(now), id, epoch, worker)
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state='leased' AND lease_until>?`,
+			ms(now), id, epoch, worker, ms(now))
 	})
 }
 
@@ -500,8 +591,8 @@ func (s *Store) Renew(now time.Time, worker string, leases []LeaseRef, until tim
 	var lost []string
 	for _, l := range leases {
 		r, err := tx.Exec(`UPDATE tasks SET lease_until=?, updated_at=?
-			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
-			ms(until), ms(now), l.TaskID, l.Epoch, worker)
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running') AND lease_until>?`,
+			ms(until), ms(now), l.TaskID, l.Epoch, worker, ms(now))
 		if err != nil {
 			return nil, err
 		}
@@ -530,8 +621,8 @@ func (s *Store) Renew(now time.Time, worker string, leases []LeaseRef, until tim
 func (s *Store) Progress(now time.Time, id string, epoch uint64, worker string, payload string) error {
 	return s.fenced(now, id, epoch, "PROGRESS", payload, "", func(tx *sql.Tx) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks SET updated_at=?
-			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
-			ms(now), id, epoch, worker)
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running') AND lease_until>?`,
+			ms(now), id, epoch, worker, ms(now))
 	})
 }
 
@@ -544,9 +635,9 @@ func (s *Store) Commit(now time.Time, id string, epoch uint64, worker string, re
 	return s.fenced(now, id, epoch, "COMPLETED", "", dedupe("complete", id, epoch), func(tx *sql.Tx) (sql.Result, error) {
 		r, err := tx.Exec(`UPDATE tasks
 			SET state='succeeded', finalized_at=?, result=?, result_ref=?, cost_micro=?,
-			    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?
-			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
-			ms(now), result, strOrNil(ref), cost, ms(now), id, epoch, worker)
+			    lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL, updated_at=?
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running') AND lease_until>?`,
+			ms(now), result, strOrNil(ref), cost, ms(now), id, epoch, worker, ms(now))
 		if err != nil {
 			return nil, err
 		}
@@ -556,19 +647,10 @@ func (s *Store) Commit(now time.Time, id string, epoch uint64, worker string, re
 		}
 		if n == 1 && cost != nil {
 			// Correct the window counter from the actual (§8.5). The estimate
-			// was added at admission; only the difference moves.
-			//
-			// ponytail: the correction lands on whatever window is current,
-			// which is not always the one that was charged — a task that
-			// outlives its budget window credits the estimate back to the next
-			// one. MAX(0,…) keeps that from going negative and the error is
-			// bounded by one estimate per long task; fixing it properly means a
-			// charged_window_at column and a migration, and §8.5's windows are
-			// minutes while tasks are seconds. Do it when a queue's window is
-			// shorter than its tasks.
-			if _, err := tx.Exec(`UPDATE queues SET spent_micro = MAX(0, spent_micro + ? -
-				  (SELECT est_cost_micro FROM tasks WHERE task_id=?))
-				WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?)`, *cost, id, id); err != nil {
+			// was added at admission; only the difference moves, and only while
+			// that exact charged window is still current. A task that outlives
+			// its window must not credit or debit the next window.
+			if err := correctCostTx(tx, id, *cost); err != nil {
 				return nil, err
 			}
 		}
@@ -590,9 +672,9 @@ func (s *Store) Fail(now time.Time, id string, epoch uint64, worker string, werr
 			SET state        = CASE WHEN ?1 AND attempt < max_attempts THEN 'pending' ELSE 'failed' END,
 			    not_before   = CASE WHEN ?1 AND attempt < max_attempts THEN ?2 + ?3 END,
 			    finalized_at = CASE WHEN ?1 AND attempt < max_attempts THEN NULL ELSE ?2 END,
-			    error_json=?4, lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?2
-			WHERE task_id=?5 AND lease_epoch=?6 AND lease_owner=?7 AND state IN ('leased','running')`,
-			retry, ms(now), backoff.Milliseconds(), js, id, epoch, worker)
+			    error_json=?4, lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL, updated_at=?2
+			WHERE task_id=?5 AND lease_epoch=?6 AND lease_owner=?7 AND state IN ('leased','running') AND lease_until>?8`,
+			retry, ms(now), backoff.Milliseconds(), js, id, epoch, worker, ms(now))
 	})
 }
 
@@ -612,20 +694,24 @@ type Reaped struct {
 	Epoch   uint64
 	State   string
 	Attempt int64
-	// Owner is the worker that held the lease when it expired, read before the
-	// statement below cleared it. Empty only for a row whose lease_owner was
-	// already NULL, which the predicate should make impossible. It is the only
-	// place in the fabric where an expiry is attributable: everything else the
-	// reaper writes is about the task, and "this worker stopped answering" is a
-	// fact about the node.
-	Owner string
+	// Node is the machine that held the lease when it expired, read before the
+	// statement below cleared it. It comes off tasks.lease_node — the physical
+	// node frozen on the row at lease time — rather than off the worker id,
+	// because that column is the fabric's authoritative answer to "where did
+	// this run" and survives the worker row being pruned. Empty only for a row
+	// leased before the column existed.
+	//
+	// It is the only expiry the fabric can attribute: everything else the
+	// reaper writes is about the task, and "this machine stopped answering" is
+	// a fact about the node.
+	Node string
 }
 
 // expiredLeases is the reaper's predicate, written once because Reap needs it
 // twice: the UPDATE that acts on those rows, and the SELECT that has to read
 // lease_owner before the UPDATE nulls it. Two copies of a WHERE that must agree
 // is a WHERE that will not.
-const expiredLeases = `state IN ('leased','running') AND lease_until < ?1`
+const expiredLeases = `state IN ('leased','running') AND lease_until <= ?1`
 
 // Reap is §5.3's set-based expiry, run every 5 s. The epoch is NOT reset, so a
 // late COMMIT from the dead owner still fails the fence — that is the whole
@@ -644,23 +730,23 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 	// and two copies of a rule that must agree is a rule that will not: a fix
 	// to one is silently a bug in the other, and the Go copy is what the caller
 	// is told happened.
-	// Who held each of these leases, asked before the UPDATE below answers
-	// "nobody". SQLite's RETURNING yields the row as it exists *after* the
-	// statement and lease_owner is one of the columns the statement clears, so
-	// reading it first is the only way to attribute the expiry. Same
+	// Which machine held each of these leases, asked before the UPDATE below
+	// answers "none". SQLite's RETURNING yields the row as it exists *after*
+	// the statement and lease_node is one of the columns the statement clears,
+	// so reading it first is the only way to attribute the expiry. Same
 	// transaction and the same predicate, so the two see the same set.
-	owners := map[string]string{}
-	orows, err := tx.Query(`SELECT task_id, COALESCE(lease_owner,'') FROM tasks WHERE `+expiredLeases, ms(now))
+	nodes := map[string]string{}
+	orows, err := tx.Query(`SELECT task_id, lease_node FROM tasks WHERE `+expiredLeases, ms(now))
 	if err != nil {
 		return nil, err
 	}
 	for orows.Next() {
-		var id, owner string
-		if err := orows.Scan(&id, &owner); err != nil {
+		var id, node string
+		if err := orows.Scan(&id, &node); err != nil {
 			orows.Close()
 			return nil, err
 		}
-		owners[id] = owner
+		nodes[id] = node
 	}
 	orows.Close()
 	if err := orows.Err(); err != nil {
@@ -689,7 +775,7 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 		    error_json   = CASE WHEN idempotent=1 AND attempt >= max_attempts
 		                        THEN json_object('code','WORKER_LOST','retryable',json('false'),'message','lease expired after max attempts')
 		                        END,
-		    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?1
+		    lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL, updated_at=?1
 		WHERE `+expiredLeases+`
 		RETURNING task_id, lease_epoch, state, attempt`, ms(now))
 	if err != nil {
@@ -702,7 +788,7 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 			rows.Close()
 			return nil, err
 		}
-		r.Owner = owners[r.ID]
+		r.Node = nodes[r.ID]
 		expired = append(expired, r)
 	}
 	rows.Close()
@@ -773,13 +859,16 @@ func (s *Store) Cancel(now time.Time, id, reason string) (owner string, epoch ui
 	// task was never charged, and attempt>0 means a worker did run it.
 	if _, err = tx.Exec(`UPDATE queues
 		SET spent_micro = MAX(0, spent_micro - (SELECT est_cost_micro FROM tasks WHERE task_id=?1))
-		WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?1 AND state='eligible' AND attempt=0)`,
+		WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?1
+		                  AND state IN ('pending','eligible') AND attempt=0)
+		  AND window_started_at = (SELECT charged_window_at FROM tasks WHERE task_id=?1)
+		  AND (SELECT charged_window_at FROM tasks WHERE task_id=?1) IS NOT NULL`,
 		id); err != nil {
 		return "", 0, err
 	}
 	err = tx.QueryRow(`UPDATE tasks
-		SET state='cancelled', finalized_at=?, error_json=?, lease_owner=NULL, lease_until=NULL,
-		    reserved_json=NULL, updated_at=?
+		SET state='cancelled', finalized_at=?, error_json=?, lease_owner=NULL, lease_node='', lease_until=NULL,
+		    reserved_json=NULL, charged_window_at=NULL, updated_at=?
 		WHERE task_id=? AND state NOT IN ('succeeded','failed','cancelled')
 		RETURNING lease_epoch`, ms(now), js, ms(now), id).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -812,8 +901,8 @@ func (s *Store) Cancel(now time.Time, id, reason string) (owner string, epoch ui
 //
 // The HELD event is what makes §7's "the refusal is visible in Watch" true: a
 // caller blocked on Await for a task held by the budget got no journal row at
-// all and had nothing to wake on. It is deduped per code per attempt, so a
-// refusal that persists is one event and not one per cycle.
+// all and had nothing to wake on. It is deduped per complete reason per
+// attempt, so a refusal that persists is one event and not one per cycle.
 func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 	js, err := errJSON(werr)
 	if err != nil {
@@ -835,10 +924,8 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 	// predicate replaced.
 	err = tx.QueryRow(`UPDATE tasks SET error_json=?1, updated_at=?2
 		WHERE task_id=?3 AND state='pending'
-		  AND (error_json IS NULL
-		       OR json_extract(error_json,'$.code') IS NOT ?4
-		       OR json_extract(error_json,'$.message') IS NOT ?5)
-		RETURNING attempt`, js, ms(now), id, werr.GetCode(), werr.GetMessage()).Scan(&attempt)
+		  AND (error_json IS NULL OR error_json IS NOT ?1)
+		RETURNING attempt`, js, ms(now), id).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Not pending any more, or already carrying this exact refusal.
 		return nil
@@ -847,7 +934,43 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 		return err
 	}
 	if err := appendEvent(tx, id, now, 0, "HELD", canonObj("code", werr.GetCode()),
-		"hold:"+id+":"+werr.GetCode()+":"+strconv.FormatInt(attempt, 10)); err != nil {
+		holdDedupe("hold", id, attempt, js)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
+}
+
+// HoldEligible records a placement-time refusal without moving an admitted
+// task backwards. Admission and placement both use a per-node quota view, but
+// the world can change between their snapshots. Lease clears the reason when a
+// candidate later fits.
+func (s *Store) HoldEligible(now time.Time, id string, werr *fabricv0.Error) error {
+	js, err := errJSON(werr)
+	if err != nil {
+		return err
+	}
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var attempt int64
+	err = tx.QueryRow(`UPDATE tasks SET error_json=?1, updated_at=?2
+		WHERE task_id=?3 AND state='eligible'
+		  AND (error_json IS NULL OR error_json IS NOT ?1)
+		RETURNING attempt`, js, ms(now), id).Scan(&attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := appendEvent(tx, id, now, 0, "HELD", canonObj("code", werr.GetCode()),
+		holdDedupe("place-hold", id, attempt, js)); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -873,8 +996,8 @@ func (s *Store) Hold(now time.Time, id string, werr *fabricv0.Error) error {
 func (s *Store) AppendRunEvent(now time.Time, id string, epoch uint64, worker, typ, payload, dedupeKey string) error {
 	return s.fenced(now, id, epoch, typ, payload, dedupeKey, func(tx *sql.Tx) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks SET updated_at=?
-			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running')`,
-			ms(now), id, epoch, worker)
+			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running') AND lease_until>?`,
+			ms(now), id, epoch, worker, ms(now))
 	})
 }
 
@@ -908,9 +1031,9 @@ func (s *Store) Block(now time.Time, id string, epoch uint64, worker, reason str
 	var attempt int64
 	err = tx.QueryRow(`UPDATE tasks
 		SET state='blocked', block_reason=?4,
-		    lease_owner=NULL, lease_until=NULL, reserved_json=NULL, updated_at=?1
+		    lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL, updated_at=?1
 		WHERE task_id=?2 AND lease_epoch=?3 AND lease_owner=?5
-		  AND state IN ('leased','running')
+		  AND state IN ('leased','running') AND lease_until>?1
 		RETURNING attempt`, ms(now), id, epoch, reason, worker).Scan(&attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrLeaseLost
@@ -1161,13 +1284,9 @@ func (s *Store) RunningByWorker() (map[string]int64, error) {
 // "assumed" reservation with its own expiry is the Kubernetes bug (#106361)
 // that double-booked nodes.
 //
-// Fleet-wide because that is what §7's quota keys name. `vram_bytes: 24 GB` on
-// `batch` is a statement about one physical card that all four queues draw
-// from, so a per-queue sum made §17 row 4's criterion — batch waits while
-// interactive holds VRAM — unreachable by construction: interactive's 20 GiB
-// contributed nothing to batch's quota, batch was admitted, and the refusal
-// happened later at the worker's ledger with a different state and no
-// ADMISSION_REJECTED anywhere.
+// This aggregate remains useful for diagnostics. Scheduling quotas are checked
+// per candidate node via ReservedByWorker: `vram_bytes: 24 GB` describes one
+// physical card, not an imaginary 24 GB shared across every card in the cell.
 func (s *Store) Reserved() (map[string]int64, error) {
 	return s.sum("reserved_json", `WHERE state IN ('leased','running') AND reserved_json IS NOT NULL`)
 }
@@ -1176,8 +1295,9 @@ func (s *Store) Reserved() (map[string]int64, error) {
 // charged against admitted-but-unplaced work too — an eligible task is a
 // dispatch already committed to — and summing only the page admission happens
 // to read would let a backlog longer than one batch admit past the quota,
-// silently, on exactly the queues busy enough to have one. Fleet-wide for the
-// same reason Reserved is.
+// silently, on exactly the queues busy enough to have one. Scheduling now
+// seeds bounded eligible rows into a per-node view; this aggregate remains a
+// diagnostic compatibility helper.
 func (s *Store) EligibleRequires() (map[string]int64, error) {
 	return s.sum("requires_json", `WHERE state='eligible'`)
 }
@@ -1207,7 +1327,46 @@ func (s *Store) ReservedByWorker() (map[string]map[string]int64, error) {
 			out[owner] = map[string]int64{}
 		}
 		for k, v := range r {
+			if out[owner][k] < 0 || v < 0 || v > int64(^uint64(0)>>1)-out[owner][k] {
+				return nil, fmt.Errorf("fabric/store: reserved resource %q overflows int64", k)
+			}
 			out[owner][k] += v
+		}
+	}
+	return out, rows.Err()
+}
+
+// ReservedByNode is the physical-host view of active reservations. Prefer the
+// node frozen at lease time; if an older row has no lease_node, use the live
+// worker advert, and finally the worker id as a conservative diagnostic key.
+// The first term is what keeps a worker-row deletion from making a live lease
+// disappear from node quota accounting.
+func (s *Store) ReservedByNode() (map[string]map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT COALESCE(NULLIF(t.lease_node,''), NULLIF(w.node,''), t.lease_owner), t.reserved_json
+		FROM tasks t LEFT JOIN workers w ON w.worker_id=t.lease_owner
+		WHERE t.state IN ('leased','running') AND t.lease_owner IS NOT NULL AND t.reserved_json IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[string]int64{}
+	for rows.Next() {
+		var node, js string
+		if err := rows.Scan(&node, &js); err != nil {
+			return nil, err
+		}
+		r, err := unmarshalRes(js)
+		if err != nil {
+			return nil, err
+		}
+		if out[node] == nil {
+			out[node] = map[string]int64{}
+		}
+		for k, v := range r {
+			if out[node][k] < 0 || v < 0 || v > int64(^uint64(0)>>1)-out[node][k] {
+				return nil, fmt.Errorf("fabric/store: reserved resource %q overflows int64", k)
+			}
+			out[node][k] += v
 		}
 	}
 	return out, rows.Err()
@@ -1232,6 +1391,9 @@ func (s *Store) sum(col, where string, args ...any) (map[string]int64, error) {
 			return nil, err
 		}
 		for k, v := range r {
+			if out[k] < 0 || v < 0 || v > int64(^uint64(0)>>1)-out[k] {
+				return nil, fmt.Errorf("fabric/store: resource sum %q overflows int64", k)
+			}
 			out[k] += v
 		}
 	}
@@ -1243,58 +1405,175 @@ func (s *Store) sum(col, where string, args ...any) (map[string]int64, error) {
 // reports how long until the window resets, which is BUDGET_EXCEEDED's
 // RetryAfter.
 func (s *Store) Spend(now time.Time, queue string, micro int64) (ok bool, retryAfter time.Duration, err error) {
-	// Unbounded queues are the default (§7's table gives none of them a
-	// budget), and they are answered off the read pool: taking BEGIN IMMEDIATE
-	// on the single writer connection for a queue that can never refuse puts
-	// one exclusive-lock round trip per admitted task in front of every other
-	// writer in the process for nothing.
-	var has int
-	if err = s.r.QueryRow(`SELECT budget_micro IS NOT NULL FROM queues WHERE queue_id=?`, queue).Scan(&has); err != nil {
-		return false, 0, err
-	}
-	if has == 0 {
-		return true, 0, nil
+	if micro < 0 {
+		return false, 0, errors.New("fabric/store: budget spend cannot be negative")
 	}
 	tx, err := s.begin()
 	if err != nil {
 		return false, 0, err
 	}
 	defer tx.Rollback()
+	ok, retryAfter, _, err = spendTx(tx, now, queue, micro)
+	if err != nil {
+		return false, 0, err
+	}
+	return ok, retryAfter, tx.Commit()
+}
+
+// SpendTask atomically charges the exact budget window a pending task enters.
+// Repeated calls are idempotent, and a task that has already moved is treated
+// as uncharged so the following Admit can simply observe that it lost the race.
+func (s *Store) SpendTask(now time.Time, id string) (ok bool, retryAfter time.Duration, err error) {
+	tx, err := s.begin()
+	if err != nil {
+		return false, 0, err
+	}
+	defer tx.Rollback()
+	var queue, state string
+	var estimate, attempt int64
+	var charged sql.NullInt64
+	if err = tx.QueryRow(`SELECT queue_id, state, est_cost_micro, attempt, charged_window_at
+		FROM tasks WHERE task_id=?`, id).Scan(&queue, &state, &estimate, &attempt, &charged); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, ErrNotFound
+		}
+		return false, 0, err
+	}
+	if state != "pending" || attempt != 0 || charged.Valid {
+		return true, 0, tx.Commit()
+	}
+	ok, retryAfter, windowStart, err := spendTx(tx, now, queue, estimate)
+	if err != nil || !ok {
+		if err != nil {
+			return false, 0, err
+		}
+		return false, retryAfter, tx.Commit()
+	}
+	if windowStart.Valid {
+		if _, err = tx.Exec(`UPDATE tasks SET charged_window_at=? WHERE task_id=? AND state='pending' AND attempt=0`,
+			windowStart.Int64, id); err != nil {
+			return false, 0, err
+		}
+	}
+	return true, 0, tx.Commit()
+}
+
+// spendTx updates one queue inside the caller's write transaction and returns
+// the identity of the budget window that received the charge. A queue without
+// a budget has no window identity and is always accepted.
+func spendTx(tx *sql.Tx, now time.Time, queue string, micro int64) (ok bool, retryAfter time.Duration, windowStart sql.NullInt64, err error) {
+	if micro < 0 {
+		return false, 0, windowStart, errors.New("fabric/store: budget spend cannot be negative")
+	}
 	var budget, window, started sql.NullInt64
 	var spent int64
 	if err = tx.QueryRow(`SELECT budget_micro, budget_window_ms, spent_micro, window_started_at
 		FROM queues WHERE queue_id=?`, queue).Scan(&budget, &window, &spent, &started); err != nil {
-		return false, 0, err
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, windowStart, ErrNotFound
+		}
+		return false, 0, windowStart, err
 	}
 	if !budget.Valid {
-		return true, 0, tx.Commit() // set to NULL between the two reads
+		return true, 0, windowStart, nil
 	}
 	// Roll the window. ponytail: one counter per queue, reset when the window
 	// elapses. A sliding window is for the day a burst at the window edge shows
 	// up in the bill.
-	if window.Valid && (!started.Valid || ms(now)-started.Int64 >= window.Int64) {
+	nowMS := ms(now)
+	if window.Valid && (!started.Valid || budgetWindowElapsed(nowMS, started.Int64, window.Int64)) {
 		spent, started = 0, sql.NullInt64{Int64: ms(now), Valid: true}
 	}
-	if spent+micro > budget.Int64 {
+	if !started.Valid {
+		started = sql.NullInt64{Int64: ms(now), Valid: true}
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if spent < 0 || budget.Int64 < 0 || micro > maxInt64-spent {
+		return false, 0, windowStart, errors.New("fabric/store: budget counter is negative or overflows int64")
+	}
+	next := spent + micro
+	if next > budget.Int64 {
 		if window.Valid && started.Valid {
-			retryAfter = time.Duration(started.Int64+window.Int64-ms(now)) * time.Millisecond
-			if retryAfter < 0 {
-				retryAfter = 0
-			}
+			retryAfter = budgetRetryAfter(nowMS, started.Int64, window.Int64)
 		}
 		// The roll still commits: the window moved even though this task did
 		// not fit, and losing that would restart the window on the next call.
 		if _, err = tx.Exec(`UPDATE queues SET spent_micro=?, window_started_at=? WHERE queue_id=?`,
 			spent, started, queue); err != nil {
-			return false, 0, err
+			return false, 0, windowStart, err
 		}
-		return false, retryAfter, tx.Commit()
+		return false, retryAfter, started, nil
 	}
 	if _, err = tx.Exec(`UPDATE queues SET spent_micro=?, window_started_at=? WHERE queue_id=?`,
-		spent+micro, started, queue); err != nil {
-		return false, 0, err
+		next, started, queue); err != nil {
+		return false, 0, windowStart, err
 	}
-	return true, 0, tx.Commit()
+	return true, 0, started, nil
+}
+
+func budgetWindowElapsed(nowMS, startedMS, windowMS int64) bool {
+	if windowMS <= 0 || nowMS < startedMS {
+		return false
+	}
+	// Unsigned subtraction is exact for ordered int64 operands even when the
+	// mathematical difference is larger than MaxInt64.
+	return uint64(nowMS)-uint64(startedMS) >= uint64(windowMS)
+}
+
+func budgetRetryAfter(nowMS, startedMS, windowMS int64) time.Duration {
+	if windowMS <= 0 || budgetWindowElapsed(nowMS, startedMS, windowMS) {
+		return 0
+	}
+	remaining := uint64(windowMS)
+	if nowMS >= startedMS {
+		remaining -= uint64(nowMS) - uint64(startedMS)
+	}
+	if remaining > uint64(MaxBudgetWindowMS) {
+		remaining = uint64(MaxBudgetWindowMS)
+	}
+	return time.Duration(remaining) * time.Millisecond
+}
+
+// correctCostTx replaces one task's estimate with the reported actual in the
+// same budget window. The CASE orders subtraction before addition and checks
+// the remaining headroom, so two valid int64 operands cannot make SQLite
+// promote an overflowing sum to REAL and poison the integer counter.
+func correctCostTx(tx *sql.Tx, id string, cost int64) error {
+	if cost < 0 {
+		return errors.New("fabric/store: actual task cost cannot be negative")
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	_, err := tx.Exec(`UPDATE queues SET spent_micro = CASE
+		WHEN spent_micro <= (SELECT est_cost_micro FROM tasks WHERE task_id=?2) THEN ?1
+		WHEN ?1 > ?3 - (spent_micro - (SELECT est_cost_micro FROM tasks WHERE task_id=?2)) THEN ?3
+		ELSE spent_micro - (SELECT est_cost_micro FROM tasks WHERE task_id=?2) + ?1 END
+		WHERE queue_id = (SELECT queue_id FROM tasks WHERE task_id=?2)
+		  AND window_started_at = (SELECT charged_window_at FROM tasks WHERE task_id=?2)
+		  AND (SELECT charged_window_at FROM tasks WHERE task_id=?2) IS NOT NULL`,
+		cost, id, maxInt64)
+	return err
+}
+
+// RefundTask returns a never-started task's estimate only to the same budget
+// window that was charged. If that window has already rolled, the old charge
+// has already disappeared and the current window must not receive a credit.
+func (s *Store) RefundTask(id string) error {
+	tx, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE queues SET spent_micro=MAX(0, spent_micro-
+		(SELECT est_cost_micro FROM tasks WHERE task_id=?1))
+		WHERE queue_id=(SELECT queue_id FROM tasks WHERE task_id=?1 AND attempt=0)
+		  AND window_started_at=(SELECT charged_window_at FROM tasks WHERE task_id=?1)
+		  AND (SELECT charged_window_at FROM tasks WHERE task_id=?1) IS NOT NULL`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE tasks SET charged_window_at=NULL WHERE task_id=? AND attempt=0`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Refund gives an estimate back to the window. Spend is charged before ADMIT
@@ -1303,7 +1582,10 @@ func (s *Store) Spend(now time.Time, queue string, micro int64) (ok bool, retryA
 // queue is billed for work that never ran, and after enough of them the window
 // refuses tasks it has the money for.
 func (s *Store) Refund(queue string, micro int64) error {
-	if micro <= 0 {
+	if micro < 0 {
+		return errors.New("fabric/store: budget refund cannot be negative")
+	}
+	if micro == 0 {
 		return nil
 	}
 	_, err := s.w.Exec(`UPDATE queues SET spent_micro=MAX(0, spent_micro-?) WHERE queue_id=?`, micro, queue)
@@ -1343,13 +1625,14 @@ func (s *Store) ExpireDeadlines(now time.Time) ([]string, error) {
 	// at admission and will not run.
 	if _, err = tx.Exec(`UPDATE queues SET spent_micro = MAX(0, spent_micro - COALESCE(
 		  (SELECT SUM(est_cost_micro) FROM tasks WHERE queue_id=queues.queue_id
-		   AND deadline IS NOT NULL AND deadline < ?1 AND state='eligible' AND attempt=0), 0))`,
+		   AND deadline IS NOT NULL AND deadline < ?1 AND state IN ('pending','eligible') AND attempt=0
+		   AND charged_window_at=queues.window_started_at), 0))`,
 		ms(now)); err != nil {
 		return nil, err
 	}
 	rows, err := tx.Query(`UPDATE tasks
-		SET state='cancelled', finalized_at=?1, error_json=?2, lease_owner=NULL, lease_until=NULL,
-		    reserved_json=NULL, updated_at=?1
+		SET state='cancelled', finalized_at=?1, error_json=?2, lease_owner=NULL, lease_node='', lease_until=NULL,
+		    reserved_json=NULL, charged_window_at=NULL, updated_at=?1
 		WHERE deadline IS NOT NULL AND deadline < ?1 AND state IN ('pending','eligible','blocked')
 		RETURNING task_id, lease_epoch`, ms(now), js)
 	if err != nil {
@@ -1476,4 +1759,15 @@ func errJSON(e *fabricv0.Error) (any, error) {
 
 func dedupe(kind, id string, epoch uint64) string {
 	return kind + ":" + id + ":" + strconv.FormatUint(epoch, 10)
+}
+
+// holdDedupe keys one refusal by a bounded digest of its complete persisted
+// error, not just its code. Error messages carry the changing admission fact
+// (for example the node and reservation that made a quota unavailable), while
+// the fixed-size digest keeps untrusted reason text from overflowing the event
+// metadata bound.
+func holdDedupe(kind, id string, attempt int64, reason any) string {
+	text, _ := reason.(string)
+	sum := blake3.Sum256([]byte(text))
+	return kind + ":" + id + ":" + strconv.FormatInt(attempt, 10) + ":" + fmt.Sprintf("%x", sum[:16])
 }

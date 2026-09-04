@@ -8,6 +8,7 @@
 package sched
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/protocol"
+	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
 )
@@ -51,6 +54,9 @@ const (
 	// around the calls. Whatever is left unplaced is placed next cycle — the
 	// pass is idempotent by construction, since it reads the queue fresh.
 	placeBudget = 2500 * time.Millisecond
+	// A cycle may yield to a bounded batch of already-waiting worker writes,
+	// but an unbounded drain lets a noisy worker starve reap and placement.
+	maxInboundBeforeCycle = 128
 
 	// workerRetention is how long a silent advert stays in the table after it
 	// has stopped counting for placement. It is a multiple of WorkerDeadAfter
@@ -93,12 +99,28 @@ type Coordinator struct {
 	// goroutine. It is what makes "the worker's START cannot overtake the
 	// LEASE it is fenced against" an ordering rather than a race: a message
 	// that arrives while a cycle is running is run after it, not during.
-	inbound chan func()
-	cycles  chan chan error
-	stopped chan struct{}
+	inbound  chan func()
+	cycles   chan chan error
+	nudges   chan struct{}
+	stopped  chan struct{}
+	stopOnce sync.Once
 
-	subs []bus.Sub
-	wg   sync.WaitGroup
+	subs             []bus.Sub
+	wg               sync.WaitGroup
+	callbacks        sync.WaitGroup
+	callbackMu       sync.Mutex
+	callbacksClosing bool
+
+	// cancel stops this coordinator independently of the process that hosts it.
+	// A Fabric may remain a healthy worker after losing the coordinator lease,
+	// so cancelling the parent context would tear down too much; merely waiting
+	// here would deadlock because run only exits when its context is cancelled.
+	lifecycleMu sync.Mutex
+	cancelRun   context.CancelFunc
+	started     bool
+	closed      bool
+	closeOnce   sync.Once
+	closeDone   chan struct{}
 
 	// bytesIn counts every byte of task data this coordinator has accepted,
 	// over the bus and through the local Submit path alike. It exists because
@@ -142,10 +164,12 @@ func New(cfg Config) *Coordinator {
 	return &Coordinator{
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
 		every: cfg.Interval, epoch: cfg.CoordEpoch, keep: cfg.EventRetention, log: cfg.Log,
-		sick:    map[string]*health{},
-		inbound: make(chan func()),
-		cycles:  make(chan chan error),
-		stopped: make(chan struct{}),
+		sick:      map[string]*health{},
+		inbound:   make(chan func()),
+		cycles:    make(chan chan error),
+		nudges:    make(chan struct{}, 1),
+		stopped:   make(chan struct{}),
+		closeDone: make(chan struct{}),
 	}
 }
 
@@ -154,14 +178,48 @@ func New(cfg Config) *Coordinator {
 // worker started after Start cannot heartbeat into a coordinator that is not
 // listening yet.
 func (c *Coordinator) Start(ctx context.Context) error {
-	if err := c.subscribe(ctx); err != nil {
+	c.lifecycleMu.Lock()
+	if c.closed {
+		c.lifecycleMu.Unlock()
+		return errors.New("fabric/sched: coordinator is closed")
+	}
+	if c.started {
+		c.lifecycleMu.Unlock()
+		return errors.New("fabric/sched: coordinator already started")
+	}
+	if err := ctx.Err(); err != nil {
+		c.lifecycleMu.Unlock()
 		return err
 	}
+	c.started = true
+	runCtx, cancel := context.WithCancel(ctx)
+	c.cancelRun = cancel
+	if err := c.subscribe(runCtx); err != nil {
+		cancel()
+		c.closeCallbackGate()
+		for _, s := range c.subs {
+			_ = s.Unsubscribe()
+		}
+		c.subs = nil
+		// No run goroutine exists to close stopped. Closing it here releases a
+		// callback from an earlier successful binding that raced the later
+		// subscription failure. A failed Start is terminal for this instance;
+		// callers construct a fresh coordinator to retry.
+		c.closed = true
+		c.stopOnce.Do(func() { close(c.stopped) })
+		c.lifecycleMu.Unlock()
+		c.callbacks.Wait()
+		return err
+	}
+	// Add while lifecycleMu is still held. Otherwise Close can observe cancelRun,
+	// cancel it, and enter Wait while Start is about to Add its first goroutine;
+	// sync.WaitGroup explicitly forbids a positive Add racing a zero-count Wait.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		c.run(ctx)
+		c.run(runCtx)
 	}()
+	c.lifecycleMu.Unlock()
 	return nil
 }
 
@@ -171,16 +229,40 @@ func (c *Coordinator) Start(ctx context.Context) error {
 // has already been replaced.
 func (c *Coordinator) Epoch() uint64 { return c.epoch }
 
-// Close waits for the cycle goroutine to stop. The context passed to Start is
-// what stops it.
-func (c *Coordinator) Close() { c.wg.Wait() }
+// Close first revokes this coordinator's local authority and then waits for
+// every subscription and the cycle goroutine to stop. It is safe to call more
+// than once and concurrently with a lease-renewal failure.
+func (c *Coordinator) Close() {
+	c.closeOnce.Do(func() {
+		c.lifecycleMu.Lock()
+		c.closed = true
+		started := c.started
+		cancel := c.cancelRun
+		c.closeCallbackGate()
+		if !started {
+			c.stopOnce.Do(func() { close(c.stopped) })
+		}
+		c.lifecycleMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		c.wg.Wait()
+		// Unsubscribe may race a callback the transport already selected. The
+		// callback gate rejects new entries and this wait makes Close a store-use
+		// quiescence barrier for Fabric.Close.
+		c.callbacks.Wait()
+		close(c.closeDone)
+	})
+	<-c.closeDone
+}
 
 func (c *Coordinator) run(ctx context.Context) {
 	defer func() {
 		for _, s := range c.subs {
-			s.Unsubscribe()
+			_ = s.Unsubscribe()
 		}
-		close(c.stopped)
+		c.closeCallbackGate()
+		c.stopOnce.Do(func() { close(c.stopped) })
 	}()
 
 	var tick <-chan time.Time
@@ -196,7 +278,11 @@ func (c *Coordinator) run(ctx context.Context) {
 		case f := <-c.inbound:
 			f()
 		case done := <-c.cycles:
+			c.drainInbound()
 			done <- c.cycle(ctx)
+		case <-c.nudges:
+			c.drainInbound()
+			_ = c.cycle(ctx)
 		case <-tick:
 			// Anything a worker is already blocked on goes first. Under load
 			// the tick and the inbound queue are both ready every time round,
@@ -215,13 +301,29 @@ func (c *Coordinator) run(ctx context.Context) {
 
 // drainInbound runs everything already queued by serial, without blocking.
 func (c *Coordinator) drainInbound() {
-	for {
+	for range maxInboundBeforeCycle {
 		select {
 		case f := <-c.inbound:
 			f()
 		default:
 			return
 		}
+	}
+}
+
+// Nudge coalesces fire-and-forget scheduling demand. Submit may be called in a
+// burst; one pending cycle is sufficient because a cycle reads the durable
+// queue, while one goroutine/CycleNow per task is unbounded duplicate work.
+func (c *Coordinator) Nudge() {
+	c.lifecycleMu.Lock()
+	running := c.started && !c.closed
+	c.lifecycleMu.Unlock()
+	if !running {
+		return
+	}
+	select {
+	case c.nudges <- struct{}{}:
+	default:
 	}
 }
 
@@ -233,6 +335,12 @@ func (c *Coordinator) drainInbound() {
 // failed on, and a nudge has nobody to report to — the caller of Submit already
 // has its task id and its answer comes through Watch.
 func (c *Coordinator) CycleNow(ctx context.Context) error {
+	c.lifecycleMu.Lock()
+	running := c.started && !c.closed
+	c.lifecycleMu.Unlock()
+	if !running {
+		return errStopped
+	}
 	done := make(chan error, 1)
 	select {
 	case c.cycles <- done:
@@ -244,9 +352,29 @@ func (c *Coordinator) CycleNow(ctx context.Context) error {
 	select {
 	case err := <-done:
 		return err
+	case <-c.stopped:
+		return context.Canceled
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (c *Coordinator) beginCallback() bool {
+	c.callbackMu.Lock()
+	defer c.callbackMu.Unlock()
+	if c.callbacksClosing {
+		return false
+	}
+	c.callbacks.Add(1)
+	return true
+}
+
+func (c *Coordinator) endCallback() { c.callbacks.Done() }
+
+func (c *Coordinator) closeCallbackGate() {
+	c.callbackMu.Lock()
+	c.callbacksClosing = true
+	c.callbackMu.Unlock()
 }
 
 // cycle is the whole scheduler: expire, admit, place. Reaping runs first
@@ -351,6 +479,10 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	} {
 		h := b.h
 		s, err := c.bus.Subscribe(b.subject, "coordinator", func(m bus.Msg) {
+			if !c.beginCallback() {
+				return
+			}
+			defer c.endCallback()
 			c.Ingest(len(m.Data))
 			c.reply(m, c.serial(func() error { return h(m) }))
 		})
@@ -363,6 +495,10 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// other three use, so it gets its own binding rather than a branch inside
 	// reply().
 	s0, err := c.bus.Subscribe(bus.SubjRenew(c.cell, ">"), "coordinator", func(m bus.Msg) {
+		if !c.beginCallback() {
+			return
+		}
+		defer c.endCallback()
 		c.Ingest(len(m.Data))
 		c.onRenew(m)
 	})
@@ -371,6 +507,10 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	}
 	c.subs = append(c.subs, s0)
 	s0b, err := c.bus.Subscribe(bus.SubjRunRead(c.cell, ">"), "coordinator", func(m bus.Msg) {
+		if !c.beginCallback() {
+			return
+		}
+		defer c.endCallback()
 		c.Ingest(len(m.Data))
 		c.onRunRead(m)
 	})
@@ -383,6 +523,10 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 	// running cycle would stall a worker for the length of a placement round
 	// trip to gain nothing: SQLite has one writer either way.
 	s, err := c.bus.Watch(bus.KeyWorkers(c.cell), func(key string, val []byte, gone bool) {
+		if !c.beginCallback() {
+			return
+		}
+		defer c.endCallback()
 		// Not Ingested. BytesIn is Invariant III's meter — "the coordinator is
 		// never a bulk-data pipe" — and an advert is liveness, not task data:
 		// counting it made the number a function of uptime and worker count,
@@ -416,6 +560,10 @@ func (c *Coordinator) subscribe(ctx context.Context) error {
 		if want := bus.KeyWorker(c.cell, ad.GetWorkerId()); want != key {
 			c.log.Error("fabric/sched: advert worker_id does not match its key",
 				"key", key, "worker", ad.GetWorkerId())
+			return
+		}
+		if err := store.ValidateWorkerIdentity(ad.GetWorkerId(), ad.GetNode(), ad.GetBootId()); err != nil {
+			c.log.Error("fabric/sched: advert worker identity is invalid", "key", key, "err", err)
 			return
 		}
 		if err := c.st.UpsertWorker(c.now(), &ad); err != nil {
@@ -513,8 +661,10 @@ func (c *Coordinator) leaseHolder(op, id string, epoch uint64, worker string) (*
 		return nil, err
 	}
 	switch {
-	case t.LeaseOwner == worker && t.LeaseEpoch == epoch:
+	case t.LeaseOwner == worker && t.LeaseEpoch == epoch && t.LeaseUntil.After(c.now()):
 		return t, nil
+	case t.LeaseOwner == worker && t.LeaseEpoch == epoch:
+		return nil, store.ErrLeaseLost
 	case t.LeaseOwner == worker:
 		return nil, store.ErrLeaseLost
 	}
@@ -528,15 +678,21 @@ func (c *Coordinator) leaseHolder(op, id string, epoch uint64, worker string) (*
 
 // serial runs fn on the cycle goroutine and returns its error.
 func (c *Coordinator) serial(fn func() error) error {
-	var err error
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	select {
-	case c.inbound <- func() { err = fn(); close(done) }:
+	case c.inbound <- func() { done <- fn() }:
 	case <-c.stopped:
 		return errStopped
 	}
-	<-done
-	return err
+	// Cancellation can win after the closure was handed to the unbuffered
+	// inbound channel but before the run loop invokes it. Waiting only on done
+	// leaks this bus callback forever once run has exited.
+	select {
+	case err := <-done:
+		return err
+	case <-c.stopped:
+		return errStopped
+	}
 }
 
 // reply encodes the answer to a fenced statement: empty means it landed,
@@ -667,12 +823,20 @@ func (c *Coordinator) onRunRead(m bus.Msg) {
 			if err != nil {
 				return err
 			}
-			evs, err := c.st.Events(msg.GetTaskId(), msg.GetAfterSeq())
+			// Bound both dimensions of a journal response. The row limit is part
+			// of the wire contract; the byte limit also protects us from a small
+			// number of near-maximum payloads (and leaves headroom for JSON
+			// escaping plus protobuf framing).
+			limit := int(msg.GetLimit())
+			if limit <= 0 || limit > store.DefaultEventPageLimit {
+				limit = store.DefaultEventPageLimit
+			}
+			page, err := c.st.EventsPage(msg.GetTaskId(), msg.GetAfterSeq(), limit, 512<<10)
 			if err != nil {
 				return err
 			}
-			rows := make([]map[string]any, 0, len(evs))
-			for _, e := range evs {
+			rows := make([]map[string]any, 0, len(page.Events))
+			for _, e := range page.Events {
 				rows = append(rows, map[string]any{
 					"seq": e.Seq, "ts_ms": e.At.UnixMilli(), "type": e.Type,
 					"payload": e.Payload, "key": e.DedupeKey,
@@ -684,6 +848,11 @@ func (c *Coordinator) onRunRead(m bus.Msg) {
 			}
 			reply.EventsJson = string(b)
 			reply.TaskState, reply.BlockReason = t.State, t.BlockReason
+			reply.NextSeq = page.NextSeq
+			if len(page.Events) == 0 {
+				reply.NextSeq = msg.GetAfterSeq()
+			}
+			reply.HasMore = page.More
 			return nil
 		})
 	}
@@ -717,6 +886,24 @@ func (c *Coordinator) onRenew(m bus.Msg) {
 		c.log.Error("fabric/sched: renew decode", "err", err)
 		return
 	}
+	if len(msg.GetLeases()) > protocol.MaxRenewLeases {
+		c.log.Error("fabric/sched: renew batch exceeds protocol bound",
+			"worker", msg.GetWorkerId(), "leases", len(msg.GetLeases()), "max", protocol.MaxRenewLeases)
+		return
+	}
+	seen := make(map[string]struct{}, len(msg.GetLeases()))
+	for _, lease := range msg.GetLeases() {
+		if lease.GetTaskId() == "" {
+			c.log.Error("fabric/sched: renew contains an empty task id", "worker", msg.GetWorkerId())
+			return
+		}
+		if _, duplicate := seen[lease.GetTaskId()]; duplicate {
+			c.log.Error("fabric/sched: renew contains a duplicate task id",
+				"worker", msg.GetWorkerId(), "task", lease.GetTaskId())
+			return
+		}
+		seen[lease.GetTaskId()] = struct{}{}
+	}
 	// RENEW carries no task-level epoch of its own (its epochs are per lease),
 	// so a denied renew journals one UNAUTHORIZED row per lease the message
 	// names, under that lease's task and epoch. RenewAck has no error field;
@@ -729,9 +916,12 @@ func (c *Coordinator) onRenew(m bus.Msg) {
 		}
 		c.log.Error("fabric/sched: renew identity mismatch; denied and journaled",
 			"subject", m.Subject, "subject_worker", sw, "body_worker", msg.GetWorkerId())
-		for _, l := range msg.GetLeases() {
-			if err := c.journalUnauthorized(l.GetTaskId(), l.GetEpoch(),
-				sw, msg.GetWorkerId(), "renew"); err != nil {
+		// One bounded audit record is enough for one denied message. Writing one
+		// transaction per attacker-supplied LeaseRef lets a single packet
+		// monopolize the writer; the first existing task provides the audit home.
+		if len(msg.GetLeases()) > 0 {
+			l := msg.GetLeases()[0]
+			if err := c.journalUnauthorized(l.GetTaskId(), l.GetEpoch(), sw, msg.GetWorkerId(), "renew"); err != nil && !errors.Is(err, store.ErrNotFound) {
 				c.log.Error("fabric/sched: journaling the denial", "err", err)
 			}
 		}
@@ -833,6 +1023,24 @@ func (c *Coordinator) onComplete(m bus.Msg) error {
 		// node absolve itself of every expiry simply by finishing afterwards.
 		c.completed(msg.GetWorkerId())
 		return nil
+	}
+	if len(msg.GetResult()) > object.MaxInline {
+		return fmt.Errorf("fabric/sched: complete for %s carries %d inline result bytes (max %d)",
+			msg.GetTaskId(), len(msg.GetResult()), object.MaxInline)
+	}
+	if ref := msg.GetResultRef(); ref != "" && !object.Valid(ref) {
+		return fmt.Errorf("fabric/sched: complete for %s carries invalid result_ref %q", msg.GetTaskId(), ref)
+	}
+	t, err := c.st.Get(msg.GetTaskId())
+	if err != nil {
+		return err
+	}
+	if len(t.ReplyFP) > 0 && (!bytes.Equal(msg.GetSchemaFp(), t.ReplyFP) || msg.GetTypeName() != t.ReplyType) {
+		return fmt.Errorf("fabric/sched: complete for %s carries reply %s (%x), want %s (%x)",
+			msg.GetTaskId(), msg.GetTypeName(), msg.GetSchemaFp(), t.ReplyType, t.ReplyFP)
+	}
+	if msg.CostMicro != nil && msg.GetCostMicro() < 0 {
+		return fmt.Errorf("fabric/sched: complete for %s reports negative cost %d", msg.GetTaskId(), msg.GetCostMicro())
 	}
 	// CostMicro is read as a pointer, not through GetCostMicro: explicit
 	// presence (§8.5) is the whole point of the field, and an adapter that

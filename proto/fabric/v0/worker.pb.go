@@ -144,9 +144,13 @@ type Capability struct {
 	// Not a hash of the one file: it is the sorted, length-prefixed closure,
 	// with google/protobuf/* entering by path only and the Go-codegen
 	// api_level (and its go_features.proto import) excluded.
-	RequestFp     []byte `protobuf:"bytes,8,opt,name=request_fp,json=requestFp" json:"request_fp,omitempty"`
-	ReplyFp       []byte `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp" json:"reply_fp,omitempty"`
-	Cost          *Cost  `protobuf:"bytes,10,opt,name=cost" json:"cost,omitempty"` // absent = free
+	RequestFp []byte `protobuf:"bytes,8,opt,name=request_fp,json=requestFp" json:"request_fp,omitempty"`
+	ReplyFp   []byte `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp" json:"reply_fp,omitempty"`
+	Cost      *Cost  `protobuf:"bytes,10,opt,name=cost" json:"cost,omitempty"` // absent = free
+	// Full names accompany the fingerprints so a refusal can identify the two
+	// types that disagree. The fingerprint remains the routing authority.
+	RequestType   string `protobuf:"bytes,11,opt,name=request_type,json=requestType" json:"request_type,omitempty"`
+	ReplyType     string `protobuf:"bytes,12,opt,name=reply_type,json=replyType" json:"reply_type,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -249,6 +253,20 @@ func (x *Capability) GetCost() *Cost {
 		return x.Cost
 	}
 	return nil
+}
+
+func (x *Capability) GetRequestType() string {
+	if x != nil {
+		return x.RequestType
+	}
+	return ""
+}
+
+func (x *Capability) GetReplyType() string {
+	if x != nil {
+		return x.ReplyType
+	}
+	return ""
 }
 
 type Advert struct {
@@ -388,7 +406,7 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\x04Cost\x12$\n" +
 	"\x0eper_call_micro\x18\x01 \x01(\x03R\fperCallMicro\x12$\n" +
 	"\x0eper_unit_micro\x18\x02 \x01(\x03R\fperUnitMicro\x12\x12\n" +
-	"\x04unit\x18\x03 \x01(\tR\x04unit\"\x97\x03\n" +
+	"\x04unit\x18\x03 \x01(\tR\x04unit\"\xd9\x03\n" +
 	"\n" +
 	"Capability\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x126\n" +
@@ -406,7 +424,10 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"request_fp\x18\b \x01(\fR\trequestFp\x12\x19\n" +
 	"\breply_fp\x18\t \x01(\fR\areplyFp\x12#\n" +
 	"\x04cost\x18\n" +
-	" \x01(\v2\x0f.fabric.v0.CostR\x04cost\x1a8\n" +
+	" \x01(\v2\x0f.fabric.v0.CostR\x04cost\x12!\n" +
+	"\frequest_type\x18\v \x01(\tR\vrequestType\x12\x1d\n" +
+	"\n" +
+	"reply_type\x18\f \x01(\tR\treplyType\x1a8\n" +
 	"\n" +
 	"AttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +44,50 @@ func dial(t *testing.T, url string) *natsbus.Bus {
 	}
 	t.Cleanup(func() { b.Close() })
 	return b
+}
+
+func TestEmbeddedListenerDefaultsClosedToLoopback(t *testing.T) {
+	b, err := natsbus.Open(t.Context(), natsbus.Config{Cell: "home", Port: -1, StoreDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("blank embedded host: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+	u, err := url.Parse(b.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host := u.Hostname(); host != "127.0.0.1" && host != "::1" {
+		t.Fatalf("blank embedded host bound %q, want loopback", host)
+	}
+
+	if _, err := natsbus.Open(t.Context(), natsbus.Config{
+		Cell: "home", Host: "0.0.0.0", Port: -1, StoreDir: t.TempDir(),
+	}); err == nil {
+		t.Fatal("unauthenticated non-loopback embedded listener started without explicit opt-in")
+	}
+
+	// The opt-in is intentionally visible in Config rather than an accidental
+	// consequence of a blank/default host.
+	public, err := natsbus.Open(t.Context(), natsbus.Config{
+		Cell: "home", Host: "0.0.0.0", Port: -1, StoreDir: t.TempDir(), AllowNonLoopback: true,
+	})
+	if err != nil {
+		t.Fatalf("explicit unauthenticated non-loopback opt-in: %v", err)
+	}
+	public.Close()
+}
+
+func TestConnectErrorRedactsURLUserinfo(t *testing.T) {
+	const user, password = "fabric-secret-user", "fabric-secret-password"
+	_, err := natsbus.Open(t.Context(), natsbus.Config{
+		Cell: "home", URL: "nats://" + user + ":" + password + "@127.0.0.1:1",
+	})
+	if err == nil {
+		t.Fatal("dial to closed port unexpectedly succeeded")
+	}
+	if text := err.Error(); strings.Contains(text, user) || strings.Contains(text, password) {
+		t.Fatalf("connect error leaked URL userinfo: %v", err)
+	}
 }
 
 // TestRequestReply is §9.2's assign lane: the coordinator must get the worker's
@@ -347,6 +392,44 @@ func TestAStreamBoundBelongsToTheFlow(t *testing.T) {
 	// with its own bound.
 	if err := srv.LimitStream(t.Context(), subj, 64); err != nil {
 		t.Fatalf("re-declaring a removed stream: %v", err)
+	}
+}
+
+// A fresh process has an empty stream-handle cache. Looking up an existing
+// bounded lane from that process must bind without rewriting the stream: the
+// old CreateOrUpdate path reset MaxMsgs, retention and discard on every restart.
+func TestStreamCacheMissPreservesExistingBoundedConfig(t *testing.T) {
+	producer := open(t)
+	subj := bus.SubjStream("home", "preserve-bound")
+	if err := producer.LimitStream(t.Context(), subj, 8); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := dial(t, producer.URL())
+	if _, err := fresh.StreamReaders(t.Context(), subj); err != nil {
+		t.Fatalf("fresh process binding existing stream: %v", err)
+	}
+	js, err := jetstream.New(natsbus.TestingConn(producer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := js.StreamNameBySubject(t.Context(), subj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.Stream(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := stream.Info(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := info.Config
+	if cfg.MaxMsgs != 8 || cfg.Retention != jetstream.InterestPolicy || cfg.Discard != jetstream.DiscardNew ||
+		len(cfg.Subjects) != 1 || cfg.Subjects[0] != subj {
+		t.Fatalf("stream config after cache-miss bind = max=%d retention=%v discard=%v subjects=%v; want original bounded Reliable lane",
+			cfg.MaxMsgs, cfg.Retention, cfg.Discard, cfg.Subjects)
 	}
 }
 

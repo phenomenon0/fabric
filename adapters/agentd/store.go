@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/phenomenon0/agentd/facade"
@@ -44,18 +45,27 @@ type runEventEnvelope struct {
 // is C5. Without a reader the read methods fail loudly rather than pretend,
 // so a resume path that needs them cannot silently run against an empty view.
 type LedgerStore struct {
-	taskID string
+	taskID  string
+	bindErr error
 	// append journals one event through the fence (fabric.JournalRunEvent
 	// bound to this attempt's ctx).
 	append func(eventType, payload, dedupeKey string) error
-	// read decodes the task's agentd-vocab journal rows after seq.
-	read func(afterSeq uint64) ([]*facade.RunEvent, error)
+	// read decodes a bounded page of agentd-vocab journal rows after seq.
+	read func(afterSeq uint64, limit int) ([]*facade.RunEvent, error)
 	// readInfo reads the run's projection for resume.
 	readInfo func() (*facade.RunInfo, error)
 	// progress reports that the run advanced (fabric.ReportProgress bound to
 	// this attempt's ctx). Nil outside a fabric attempt, where there is no
 	// lease for a progress report to be fenced on.
 	progress func(fraction float32, note string)
+	// refreshIndex scans raw rows strictly after a cursor. The shared cache
+	// turns repeated last-seq and dedupe lookups into O(new events), rather
+	// than replaying the full run once per model/tool step.
+	refreshIndex func(uint64, func(journalRow) error) (uint64, error)
+	cacheMu      sync.Mutex
+	cacheCursor  uint64
+	cacheLastSeq uint64
+	cacheDedupe  map[string]journalRow
 }
 
 // NewLedgerStore binds a ledger-backed run store to the attempt ctx carries.
@@ -65,7 +75,8 @@ type LedgerStore struct {
 // until a reader is injected (NewLedgerStoreWithReader).
 func NewLedgerStore(ctx context.Context, taskID string) *LedgerStore {
 	ls := &LedgerStore{
-		taskID: taskID,
+		taskID:      taskID,
+		cacheDedupe: make(map[string]journalRow),
 		append: func(typ, payload, key string) error {
 			return fabric.JournalRunEvent(ctx, typ, payload, key)
 		},
@@ -73,30 +84,45 @@ func NewLedgerStore(ctx context.Context, taskID string) *LedgerStore {
 			fabric.ReportProgress(ctx, fraction, note)
 		},
 	}
+	if taskID == "" {
+		ls.bindErr = fmt.Errorf("agentd.LedgerStore: task id is empty")
+	} else if callID := fabric.CallID(ctx); callID != "" && callID != taskID {
+		ls.bindErr = fmt.Errorf("agentd.LedgerStore: task %q does not match attempt %q", taskID, callID)
+	}
 	// Reads go over the bus to the coordinator (the read lane, live now): a
 	// resume on any node replays what the previous attempt wrote. One round
 	// trip fetches the events and the task row's coordination state together.
-	readAll := func(afterSeq uint64) ([]*facade.RunEvent, string, string, error) {
-		eventsJSON, taskState, blockReason, err := fabric.ReadRunJournal(ctx, taskID, afterSeq)
-		if err != nil {
-			return nil, "", "", err
-		}
-		evs, err := decodeRunEventRows(eventsJSON)
-		if err != nil {
-			return nil, "", "", err
-		}
-		return evs, taskState, blockReason, nil
-	}
-	ls.read = func(afterSeq uint64) ([]*facade.RunEvent, error) {
-		evs, _, _, err := readAll(afterSeq)
-		return evs, err
+	ls.read = func(afterSeq uint64, limit int) ([]*facade.RunEvent, error) {
+		events := make([]*facade.RunEvent, 0, min(limit, journalWirePageLimit))
+		_, _, err := scanRunEvents(ctx, taskID, afterSeq, limit, func(event *facade.RunEvent) error {
+			events = append(events, event)
+			return nil
+		})
+		return events, err
 	}
 	ls.readInfo = func() (*facade.RunInfo, error) {
-		evs, taskState, blockReason, err := readAll(0)
+		info := newRunInfo()
+		started := false
+		_, blockReason, err := scanRunEvents(ctx, taskID, 0, 0, func(event *facade.RunEvent) error {
+			applyRunInfoEvent(info, &started, event)
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		return deriveRunInfo(evs, taskState, blockReason), nil
+		finishRunInfo(info, started, blockReason)
+		return info, nil
+	}
+	ls.refreshIndex = func(afterSeq uint64, visit func(journalRow) error) (uint64, error) {
+		_, _, cursor, err := scanJournalRows(ctx, taskID, afterSeq, 0, func(rows []journalRow) error {
+			for _, row := range rows {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		return cursor, err
 	}
 	return ls
 }
@@ -108,12 +134,19 @@ func NewLedgerStore(ctx context.Context, taskID string) *LedgerStore {
 // per-run keys (llm:<step>, tool:<step>:<id>, approval:<requestID>) — so a
 // re-delivered append after a node change dedupes instead of doubling the
 // journal.
-//
-// ponytail: agentd's own redaction runs inside its SQLite store's Append; the
-// ledger path does not redact yet. Same exposure surface as agentd's SSE tail
-// had before M3 — add redaction at this write path when the run's tool outputs
-// can carry secrets (fabric BLUEPRINT §21, phase 5).
 func (s *LedgerStore) Append(event *facade.RunEvent) error {
+	if s.bindErr != nil {
+		return s.bindErr
+	}
+	if event == nil {
+		return fmt.Errorf("agentd.LedgerStore: append nil event")
+	}
+	if event.RunID != "" && string(event.RunID) != s.taskID {
+		return fmt.Errorf("agentd.LedgerStore: event run %q does not match task %q", event.RunID, s.taskID)
+	}
+	if err := validateDedupeKey(event.DedupeKey); err != nil {
+		return err
+	}
 	payloadJSON, err := json.Marshal(event.Payload)
 	if err != nil {
 		return fmt.Errorf("marshal run event payload: %w", err)
@@ -129,6 +162,13 @@ func (s *LedgerStore) Append(event *facade.RunEvent) error {
 	if err != nil {
 		return fmt.Errorf("marshal run event envelope: %w", err)
 	}
+	// The event payload, metadata and every tool/LLM string nested in them are
+	// all inside wire. Redact after marshaling, just as agentd's SQLite store
+	// does, so the in-memory RunEvent cannot bypass this durable choke point.
+	wire = string(redactJournalJSON([]byte(wire)))
+	if len(wire) > maxJournalEventPayloadBytes {
+		return fmt.Errorf("%w: event %s is %d bytes (max %d)", ErrJournalLimit, event.Type, len(wire), maxJournalEventPayloadBytes)
+	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
 	}
@@ -139,6 +179,9 @@ func (s *LedgerStore) Append(event *facade.RunEvent) error {
 // yes, because the run's lease IS the task's lease, which this worker holds
 // for the whole attempt (fabric's fence guarantees single-worker-per-run).
 func (s *LedgerStore) TryAcquireLease(ctx context.Context, runID facade.RunID, owner string, duration time.Duration) (bool, error) {
+	if err := s.validateRunID(runID); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -146,10 +189,10 @@ func (s *LedgerStore) TryAcquireLease(ctx context.Context, runID facade.RunID, o
 // the task lease itself, on its own clock; there is nothing for the loop to
 // extend or release.
 func (s *LedgerStore) ExtendLease(ctx context.Context, runID facade.RunID, owner string, duration time.Duration) error {
-	return nil
+	return s.validateRunID(runID)
 }
 func (s *LedgerStore) ReleaseLease(ctx context.Context, runID facade.RunID, owner string) error {
-	return nil
+	return s.validateRunID(runID)
 }
 
 // FindRecoverableRuns is the reaper's job in fabric mode, not agentd's: a run
@@ -161,12 +204,15 @@ func (s *LedgerStore) FindRecoverableRuns(ctx context.Context) ([]facade.RunID, 
 // SaveSnapshot is advisory under the single-truth decision; replay from the
 // ledger covers [afterSeq+1..], so a dropped snapshot loses nothing.
 func (s *LedgerStore) SaveSnapshot(ctx context.Context, runID facade.RunID, seq uint64, schemaVersion int, codec string, blob []byte) error {
-	return nil
+	return s.validateRunID(runID)
 }
 
 // LoadLatestSnapshot says "none": recovery replays from the ledger. The C7
 // fast path restores snapshots as ObjectRefs.
 func (s *LedgerStore) LoadLatestSnapshot(ctx context.Context, runID facade.RunID) (seq uint64, schemaVersion int, codec string, blob []byte, err error) {
+	if err := s.validateRunID(runID); err != nil {
+		return 0, 0, "", nil, err
+	}
 	return 0, 0, "", nil, nil
 }
 
@@ -175,10 +221,16 @@ func (s *LedgerStore) LoadLatestSnapshot(ctx context.Context, runID facade.RunID
 // share the task's seq stream but are not agentd events; they are filtered
 // out here, which is what leaves seq gaps agentd treats as monotone.
 func (s *LedgerStore) Query(runID facade.RunID, fromSeq uint64, limit int) ([]*facade.RunEvent, error) {
+	if err := s.validateRunID(runID); err != nil {
+		return nil, err
+	}
+	if limit < 0 {
+		return nil, fmt.Errorf("agentd.LedgerStore: Query limit must not be negative")
+	}
 	if s.read == nil {
 		return nil, s.unreadable("Query")
 	}
-	return s.read(fromSeq)
+	return s.read(fromSeq, journalQueryLimit(limit))
 }
 
 func (s *LedgerStore) QueryByType(runID facade.RunID, eventType facade.RunEventType) ([]*facade.RunEvent, error) {
@@ -200,27 +252,40 @@ func (s *LedgerStore) QueryByCorrelation(correlation facade.MsgID) ([]*facade.Ru
 }
 
 func (s *LedgerStore) GetLastSeqNum(runID facade.RunID) (uint64, error) {
-	evs, err := s.Query(runID, 0, 0)
-	if err != nil {
+	if err := s.validateRunID(runID); err != nil {
 		return 0, err
 	}
-	if len(evs) == 0 {
-		return 0, nil
+	if s.refreshIndex == nil {
+		return 0, s.unreadable("GetLastSeqNum")
 	}
-	return evs[len(evs)-1].SeqNum, nil
+	if err := s.refreshReadIndex(); err != nil {
+		return 0, err
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return s.cacheLastSeq, nil
 }
 
 func (s *LedgerStore) GetEventByDedupeKey(ctx context.Context, runID facade.RunID, dedupeKey string) (*facade.RunEvent, error) {
-	evs, err := s.Query(runID, 0, 0)
-	if err != nil {
+	if err := validateDedupeKey(dedupeKey); err != nil {
 		return nil, err
 	}
-	for _, e := range evs {
-		if e.DedupeKey == dedupeKey {
-			return e, nil
-		}
+	if err := s.validateRunID(runID); err != nil {
+		return nil, err
 	}
-	return nil, nil
+	if s.refreshIndex == nil {
+		return nil, s.unreadable("GetEventByDedupeKey")
+	}
+	if err := s.refreshReadIndex(); err != nil {
+		return nil, err
+	}
+	s.cacheMu.Lock()
+	row, found := s.cacheDedupe[dedupeKey]
+	s.cacheMu.Unlock()
+	if !found {
+		return nil, nil
+	}
+	return decodeRunEvent(row.Type, row.Payload, row.Key, row.Seq, time.UnixMilli(row.TSMs))
 }
 
 func (s *LedgerStore) GetRunStatus(runID facade.RunID) (string, error) {
@@ -249,6 +314,9 @@ func (s *LedgerStore) TailChannel(ctx context.Context, runID facade.RunID, fromS
 // GetRunInfo reads the run's projection: the latest status the run journaled
 // itself, the task row's coordination state, and the last journal seq.
 func (s *LedgerStore) GetRunInfo(ctx context.Context, runID facade.RunID) (*facade.RunInfo, error) {
+	if err := s.validateRunID(runID); err != nil {
+		return nil, err
+	}
 	if s.readInfo == nil {
 		return nil, s.unreadable("GetRunInfo")
 	}
@@ -267,9 +335,16 @@ func (s *LedgerStore) GetRunInfo(ctx context.Context, runID facade.RunID) (*faca
 // the house rule forbids. What this adds is the *liveness* statement, which
 // replay cannot reconstruct because it is about now.
 //
-// It returns nil rather than an error: agentd ignores this call's result at its
-// one call site, and a run must not fail because its commentary did not land.
+// Outside a mismatched run id it returns nil rather than an error: agentd
+// ignores this call's result at its one call site, and a run must not fail
+// because its commentary did not land.
 func (s *LedgerStore) UpdateRunProgress(ctx context.Context, runID facade.RunID, step int, status *facade.RunStatus, waitingReason, lastError *string) error {
+	// A run id that is not this attempt's task is not this attempt's liveness
+	// to report: the progress lane is fenced on the task lease, so a foreign
+	// id here would tick a lease this store does not hold.
+	if err := s.validateRunID(runID); err != nil {
+		return err
+	}
 	if s.progress == nil {
 		return nil // Not running under a fabric attempt: no lease, nothing to report against.
 	}
@@ -296,6 +371,9 @@ func (s *LedgerStore) UpdateRunProgress(ctx context.Context, runID facade.RunID,
 // parking therefore lands in the journal here; mapping it onto the task's
 // blocked state (the human's view, §14) is the C4 approval lane.
 func (s *LedgerStore) SetRunStatus(ctx context.Context, runID facade.RunID, status facade.RunStatus, waitingReason, lastError string) error {
+	if err := s.validateRunID(runID); err != nil {
+		return err
+	}
 	meta := map[string]any{"status": string(status), "waiting_reason": waitingReason}
 	if lastError != "" {
 		meta["last_error"] = lastError
@@ -305,11 +383,51 @@ func (s *LedgerStore) SetRunStatus(ctx context.Context, runID facade.RunID, stat
 	if err != nil {
 		return err
 	}
-	return s.append("RUN_STATUS", string(wire), "")
+	sanitized := redactJournalText(string(wire))
+	if len(sanitized) > maxJournalEventPayloadBytes {
+		return fmt.Errorf("%w: RUN_STATUS is %d bytes (max %d)", ErrJournalLimit, len(sanitized), maxJournalEventPayloadBytes)
+	}
+	return s.append("RUN_STATUS", sanitized, "")
 }
 
 func (s *LedgerStore) Close() error { return nil }
 
 func (s *LedgerStore) unreadable(op string) error {
 	return fmt.Errorf("agentd.LedgerStore: %s needs the read lane (in-process reader or C5 bus reads)", op)
+}
+
+func (s *LedgerStore) validateRunID(runID facade.RunID) error {
+	if s.bindErr != nil {
+		return s.bindErr
+	}
+	if string(runID) != s.taskID {
+		return fmt.Errorf("agentd.LedgerStore: run %q does not match task %q", runID, s.taskID)
+	}
+	return nil
+}
+
+func (s *LedgerStore) refreshReadIndex() error {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	cursor, err := s.refreshIndex(s.cacheCursor, func(row journalRow) error {
+		if fabricLifecycle[row.Type] {
+			return nil
+		}
+		if _, err := decodeRunEvent(row.Type, row.Payload, row.Key, row.Seq, time.UnixMilli(row.TSMs)); err != nil {
+			return fmt.Errorf("decode %s at seq %d: %w", row.Type, row.Seq, err)
+		}
+		s.cacheLastSeq = row.Seq
+		if row.Key != "" {
+			s.cacheDedupe[row.Key] = row
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if cursor < s.cacheCursor {
+		return fmt.Errorf("%w: cache cursor regressed from %d to %d", ErrJournalLimit, s.cacheCursor, cursor)
+	}
+	s.cacheCursor = cursor
+	return nil
 }

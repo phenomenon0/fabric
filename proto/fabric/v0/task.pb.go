@@ -54,7 +54,19 @@ type Assign struct {
 	// its first renew tick. The renew path already re-dates the
 	// deadline as now+ttl on one clock (§8.3); this makes the first grant do the
 	// same.
-	LeaseMs       uint64 `protobuf:"varint,8,opt,name=lease_ms,json=leaseMs" json:"lease_ms,omitempty"`
+	LeaseMs uint64 `protobuf:"varint,8,opt,name=lease_ms,json=leaseMs" json:"lease_ms,omitempty"`
+	// The rest of the capability contract placement selected. The worker checks
+	// these against the exact advertised instance before accepting the grant;
+	// otherwise a provider update between Submit and placement could silently
+	// change retry, timeout, or reply semantics.
+	ReplyFp             []byte `protobuf:"bytes,9,opt,name=reply_fp,json=replyFp" json:"reply_fp,omitempty"`
+	RequestType         string `protobuf:"bytes,10,opt,name=request_type,json=requestType" json:"request_type,omitempty"`
+	ReplyType           string `protobuf:"bytes,11,opt,name=reply_type,json=replyType" json:"reply_type,omitempty"`
+	CapabilityTimeoutMs uint32 `protobuf:"varint,12,opt,name=capability_timeout_ms,json=capabilityTimeoutMs" json:"capability_timeout_ms,omitempty"`
+	// Fingerprint of the complete non-instance Capability contract (attrs and
+	// requires excluded). It closes the re-registration gap between placement
+	// selecting an instance and the worker accepting its grant.
+	ContractFp    []byte `protobuf:"bytes,13,opt,name=contract_fp,json=contractFp" json:"contract_fp,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -143,6 +155,41 @@ func (x *Assign) GetLeaseMs() uint64 {
 		return x.LeaseMs
 	}
 	return 0
+}
+
+func (x *Assign) GetReplyFp() []byte {
+	if x != nil {
+		return x.ReplyFp
+	}
+	return nil
+}
+
+func (x *Assign) GetRequestType() string {
+	if x != nil {
+		return x.RequestType
+	}
+	return ""
+}
+
+func (x *Assign) GetReplyType() string {
+	if x != nil {
+		return x.ReplyType
+	}
+	return ""
+}
+
+func (x *Assign) GetCapabilityTimeoutMs() uint32 {
+	if x != nil {
+		return x.CapabilityTimeoutMs
+	}
+	return 0
+}
+
+func (x *Assign) GetContractFp() []byte {
+	if x != nil {
+		return x.ContractFp
+	}
+	return nil
 }
 
 type AssignAck struct {
@@ -548,7 +595,11 @@ type Complete struct {
 	// a fence that reads clean. Start and Renew already carry it; §5.3's COMMIT,
 	// FAIL and PROGRESS predicates read it too, which is also what Invariant XIV's
 	// principal binding (§9.4) needs on this path.
-	WorkerId      string `protobuf:"bytes,7,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	WorkerId string `protobuf:"bytes,7,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	// The schema of the success outcome. The coordinator checks it against the
+	// task row before committing, and a Command caller checks it before decode.
+	SchemaFp      []byte `protobuf:"bytes,8,opt,name=schema_fp,json=schemaFp" json:"schema_fp,omitempty"`
+	TypeName      string `protobuf:"bytes,9,opt,name=type_name,json=typeName" json:"type_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -641,6 +692,20 @@ func (x *Complete) GetCostMicro() int64 {
 func (x *Complete) GetWorkerId() string {
 	if x != nil {
 		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *Complete) GetSchemaFp() []byte {
+	if x != nil {
+		return x.SchemaFp
+	}
+	return nil
+}
+
+func (x *Complete) GetTypeName() string {
+	if x != nil {
+		return x.TypeName
 	}
 	return ""
 }
@@ -848,11 +913,14 @@ func (x *RunAppend) GetDedupeKey() string {
 // mutating ops there is no fenced statement here to answer it. The coordinator
 // checks the triple itself: a worker reads only a task it currently holds.
 type RunRead struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
-	AfterSeq      uint64                 `protobuf:"varint,2,opt,name=after_seq,json=afterSeq" json:"after_seq,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch" json:"epoch,omitempty"`
-	WorkerId      string                 `protobuf:"bytes,4,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	TaskId   string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	AfterSeq uint64                 `protobuf:"varint,2,opt,name=after_seq,json=afterSeq" json:"after_seq,omitempty"`
+	Epoch    uint64                 `protobuf:"varint,3,opt,name=epoch" json:"epoch,omitempty"`
+	WorkerId string                 `protobuf:"bytes,4,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	// Zero asks for the server default. Implementations clamp larger values so
+	// one request can never materialize an unbounded transcript.
+	Limit         uint32 `protobuf:"varint,5,opt,name=limit" json:"limit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -915,12 +983,21 @@ func (x *RunRead) GetWorkerId() string {
 	return ""
 }
 
+func (x *RunRead) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
 type RunReadReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	EventsJson    string                 `protobuf:"bytes,1,opt,name=events_json,json=eventsJson" json:"events_json,omitempty"` // JSON array of {seq, ts_ms, type, payload} rows
 	Error         string                 `protobuf:"bytes,2,opt,name=error" json:"error,omitempty"`                             // protojson of fabricv0.Error; empty = ok
 	TaskState     string                 `protobuf:"bytes,3,opt,name=task_state,json=taskState" json:"task_state,omitempty"`    // the task row's coordination state, for the run projection
 	BlockReason   string                 `protobuf:"bytes,4,opt,name=block_reason,json=blockReason" json:"block_reason,omitempty"`
+	NextSeq       uint64                 `protobuf:"varint,5,opt,name=next_seq,json=nextSeq" json:"next_seq,omitempty"` // last returned seq, or after_seq when empty
+	HasMore       bool                   `protobuf:"varint,6,opt,name=has_more,json=hasMore" json:"has_more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -981,6 +1058,20 @@ func (x *RunReadReply) GetBlockReason() string {
 		return x.BlockReason
 	}
 	return ""
+}
+
+func (x *RunReadReply) GetNextSeq() uint64 {
+	if x != nil {
+		return x.NextSeq
+	}
+	return 0
+}
+
+func (x *RunReadReply) GetHasMore() bool {
+	if x != nil {
+		return x.HasMore
+	}
+	return false
 }
 
 // Block is §14's approval gate at handler level: the fenced worker→coordinator
@@ -1067,7 +1158,7 @@ var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
 	"\n" +
-	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x84\x03\n" +
+	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb6\x04\n" +
 	"\x06Assign\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12;\n" +
@@ -1078,7 +1169,15 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\vcoord_epoch\x18\x06 \x01(\x04R\n" +
 	"coordEpoch\x12<\n" +
 	"\tcap_attrs\x18\a \x03(\v2\x1f.fabric.v0.Assign.CapAttrsEntryR\bcapAttrs\x12\x19\n" +
-	"\blease_ms\x18\b \x01(\x04R\aleaseMs\x1a;\n" +
+	"\blease_ms\x18\b \x01(\x04R\aleaseMs\x12\x19\n" +
+	"\breply_fp\x18\t \x01(\fR\areplyFp\x12!\n" +
+	"\frequest_type\x18\n" +
+	" \x01(\tR\vrequestType\x12\x1d\n" +
+	"\n" +
+	"reply_type\x18\v \x01(\tR\treplyType\x122\n" +
+	"\x15capability_timeout_ms\x18\f \x01(\rR\x13capabilityTimeoutMs\x12\x1f\n" +
+	"\vcontract_fp\x18\r \x01(\fR\n" +
+	"contractFp\x1a;\n" +
 	"\rCapAttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc0\x01\n" +
@@ -1106,7 +1205,7 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12+\n" +
 	"\x06leases\x18\x02 \x03(\v2\x13.fabric.v0.LeaseRefR\x06leases\"\x1e\n" +
 	"\bRenewAck\x12\x12\n" +
-	"\x04lost\x18\x01 \x03(\tR\x04lost\"\xec\x01\n" +
+	"\x04lost\x18\x01 \x03(\tR\x04lost\"\xa6\x02\n" +
 	"\bComplete\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x18\n" +
@@ -1116,7 +1215,9 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x05error\x18\x05 \x01(\v2\x10.fabric.v0.ErrorH\x00R\x05error\x12$\n" +
 	"\n" +
 	"cost_micro\x18\x06 \x01(\x03B\x05\xaa\x01\x02\b\x01R\tcostMicro\x12\x1b\n" +
-	"\tworker_id\x18\a \x01(\tR\bworkerIdB\t\n" +
+	"\tworker_id\x18\a \x01(\tR\bworkerId\x12\x1b\n" +
+	"\tschema_fp\x18\b \x01(\fR\bschemaFp\x12\x1b\n" +
+	"\ttype_name\x18\t \x01(\tR\btypeNameB\t\n" +
 	"\aoutcome\"\x86\x01\n" +
 	"\bProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
@@ -1131,19 +1232,22 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x04type\x18\x04 \x01(\tR\x04type\x12\x18\n" +
 	"\apayload\x18\x05 \x01(\tR\apayload\x12\x1d\n" +
 	"\n" +
-	"dedupe_key\x18\x06 \x01(\tR\tdedupeKey\"r\n" +
+	"dedupe_key\x18\x06 \x01(\tR\tdedupeKey\"\x88\x01\n" +
 	"\aRunRead\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1b\n" +
 	"\tafter_seq\x18\x02 \x01(\x04R\bafterSeq\x12\x14\n" +
 	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12\x1b\n" +
-	"\tworker_id\x18\x04 \x01(\tR\bworkerId\"\x87\x01\n" +
+	"\tworker_id\x18\x04 \x01(\tR\bworkerId\x12\x14\n" +
+	"\x05limit\x18\x05 \x01(\rR\x05limit\"\xbd\x01\n" +
 	"\fRunReadReply\x12\x1f\n" +
 	"\vevents_json\x18\x01 \x01(\tR\n" +
 	"eventsJson\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x1d\n" +
 	"\n" +
 	"task_state\x18\x03 \x01(\tR\ttaskState\x12!\n" +
-	"\fblock_reason\x18\x04 \x01(\tR\vblockReason\"k\n" +
+	"\fblock_reason\x18\x04 \x01(\tR\vblockReason\x12\x19\n" +
+	"\bnext_seq\x18\x05 \x01(\x04R\anextSeq\x12\x19\n" +
+	"\bhas_more\x18\x06 \x01(\bR\ahasMore\"k\n" +
 	"\x05Block\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +

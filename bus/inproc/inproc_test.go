@@ -108,6 +108,185 @@ func TestRequestRotatesAcrossProviders(t *testing.T) {
 	}
 }
 
+// NATS queue groups do not turn a subject into one global queue. Every plain
+// subscriber receives the request, and one member of each distinct queue group
+// receives it; the requester keeps the first reply. The in-process transport
+// must preserve that fan-out or adding a plain observer locally steals work
+// that it would only observe on the network transport.
+func TestRequestFansOutToPlainSubscribersAndOnePerQueueGroup(t *testing.T) {
+	b := New()
+	called := make(chan string, 8)
+	add := func(name, group string) {
+		t.Helper()
+		if _, err := b.Subscribe("cmd", group, func(m bus.Msg) {
+			called <- name
+			m.Reply([]byte(name))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("plain-a", "")
+	add("plain-b", "")
+	add("red-a", "red")
+	add("red-b", "red")
+	add("blue-a", "blue")
+	add("blue-b", "blue")
+
+	if _, err := b.Request(context.Background(), "cmd", nil, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for range 4 { // two plain + one red + one blue
+		select {
+		case name := <-called:
+			got[name] = true
+		case <-time.After(time.Second):
+			t.Fatalf("only saw %v; want two plain subscribers and one member of each queue group", got)
+		}
+	}
+	if !got["plain-a"] || !got["plain-b"] {
+		t.Fatalf("plain subscriber fan-out = %v, want both plain subscribers", got)
+	}
+	if got["red-a"] == got["red-b"] || got["blue-a"] == got["blue-b"] {
+		t.Fatalf("queue-group selection = %v, want exactly one red and one blue", got)
+	}
+	select {
+	case extra := <-called:
+		t.Fatalf("extra subscriber %q ran; a queue group received more than one copy", extra)
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
+// A fast observer that deliberately does not reply must not make Request return
+// ErrNoReply while another NATS recipient is still computing a valid answer.
+func TestRequestWaitsForEveryRecipientBeforeNoReply(t *testing.T) {
+	b := New()
+	if _, err := b.Subscribe("cmd", "", func(bus.Msg) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Subscribe("cmd", "providers", func(m bus.Msg) {
+		time.Sleep(20 * time.Millisecond)
+		m.Reply([]byte("provider"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.Request(context.Background(), "cmd", nil, time.Second)
+	if err != nil || string(got) != "provider" {
+		t.Fatalf("Request = %q, %v; want the slower provider's reply", got, err)
+	}
+}
+
+// Queue selection applies to Publish as well as Request in NATS. DurablePublish
+// is Publish on this transport, so delivering to every member would duplicate a
+// durable event whenever two local consumers used the same durable name.
+func TestPublishDeliversOncePerQueueGroup(t *testing.T) {
+	b := New()
+	hits := make(chan string, 4)
+	for _, name := range []string{"a", "b"} {
+		name := name
+		if _, err := b.Subscribe("events", "workers", func(bus.Msg) { hits <- name }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.Subscribe("events", "", func(bus.Msg) { hits <- "observer" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish(context.Background(), "events", nil); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{<-hits: true, <-hits: true}
+	if !got["observer"] || got["a"] == got["b"] {
+		t.Fatalf("Publish recipients = %v, want observer plus one worker", got)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("Publish delivered %d extra copies", len(hits))
+	}
+}
+
+func TestKVValuesDoNotAliasCallersOrWatchers(t *testing.T) {
+	b := New()
+	key := bus.KeyCell("home", "alias")
+	in := []byte("original")
+	if err := b.Announce(context.Background(), key, in, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	in[0] = 'X'
+	entry, err := b.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(entry.Value) != "original" {
+		t.Fatalf("mutating Announce input changed stored value to %q", entry.Value)
+	}
+	entry.Value[0] = 'Y'
+	entry, err = b.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(entry.Value) != "original" {
+		t.Fatalf("mutating Get result changed stored value to %q", entry.Value)
+	}
+	if _, err := b.Watch(bus.KeyCells("home"), func(_ string, val []byte, _ bool) { val[0] = 'Z' }); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = b.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(entry.Value) != "original" {
+		t.Fatalf("mutating Watch value changed stored value to %q", entry.Value)
+	}
+}
+
+func TestWatchFinishesReplayBeforeDeliveringLiveWrites(t *testing.T) {
+	b := New()
+	key := bus.KeyCell("home", "ordered")
+	if err := b.Announce(context.Background(), key, []byte("replay"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	seen := make(chan string, 2)
+	watchDone := make(chan error, 1)
+	go func() {
+		_, err := b.Watch(bus.KeyCells("home"), func(_ string, val []byte, _ bool) {
+			if string(val) == "replay" {
+				close(entered)
+				<-release
+			}
+			seen <- string(val)
+		})
+		watchDone <- err
+	}()
+	<-entered
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- b.Announce(context.Background(), key, []byte("live"), time.Minute)
+	}()
+	select {
+	case got := <-seen:
+		t.Fatalf("callback %q ran while replay was blocked; live delivery overtook replay", got)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-watchDone; err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"replay", "live"} {
+		select {
+		case got := <-seen:
+			if got != want {
+				t.Fatalf("Watch order got %q, want %q", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("Watch never delivered %q", want)
+		}
+	}
+}
+
 // Subjects are exact: a subscriber on one must never see another's traffic.
 // Routing is the one thing a bus cannot get approximately right.
 func TestSubjectsAreExactAndUnsubscribeStops(t *testing.T) {

@@ -34,6 +34,8 @@ var t0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 // decide placement instead of the coordinator's stale view of it.
 var oneCPU = map[string]int64{"cpu_milli": 1000}
 
+func testWorkerID(node string) string { return node + ".boot" }
+
 // clock is the injectable now of §5.3.
 type clock struct {
 	mu  sync.Mutex
@@ -203,8 +205,9 @@ type doneMsg struct {
 // a worker is "stalled past its lease" without stopping a real process.
 func (f *fx) addWorker(id string, total map[string]int64, attrs map[string]string, idempotent, blocking bool) *tw {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	w := &tw{
-		f: f, id: id, ran: make(chan string, 8), done: make(chan doneMsg, 8),
+		f: f, id: workerID, ran: make(chan string, 8), done: make(chan doneMsg, 8),
 		ctxs: map[string]context.Context{}, starts: map[string]int{},
 		release: make(chan struct{}), blocking: blocking,
 	}
@@ -212,7 +215,7 @@ func (f *fx) addWorker(id string, total map[string]int64, attrs map[string]strin
 		close(w.release)
 	}
 	w.w = worker.New(worker.Config{
-		Bus: f.bus, Cell: "home", ID: id, Node: id, BootID: "boot", Total: total,
+		Bus: f.bus, Cell: "home", ID: workerID, Node: id, BootID: "boot", Total: total,
 		MaxConcurrency: 4, Now: f.clk.Now, Log: quiet(),
 		OnDone: func(task string, err error) { w.done <- doneMsg{task, err} },
 	})
@@ -345,7 +348,7 @@ func TestStalledWorkerLosesTheRaceAndItsCommit(t *testing.T) {
 	id := f.submit("job", true, 3)
 	f.cycle()
 	a.waitRan("job")
-	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 1 {
+	if got := f.get(id); got.LeaseOwner != testWorkerID("A") || got.LeaseEpoch != 1 {
 		t.Fatalf("after placement owner=%q epoch=%d, want A at epoch 1", got.LeaseOwner, got.LeaseEpoch)
 	}
 
@@ -496,7 +499,7 @@ func TestBatchedRenewLosesOnlyTheReassignedLease(t *testing.T) {
 	second := f.submit("second", true, 3)
 	f.cycle()
 	a.waitRan("second")
-	if got := f.get(second); got.LeaseOwner != "A" {
+	if got := f.get(second); got.LeaseOwner != testWorkerID("A") {
 		t.Fatalf("second landed on %q, want A", got.LeaseOwner)
 	}
 
@@ -510,7 +513,7 @@ func TestBatchedRenewLosesOnlyTheReassignedLease(t *testing.T) {
 	b.heartbeat()
 	f.cycle() // admit and re-lease it to B (A's ledger still holds both)
 	b.waitRan("first")
-	if got := f.get(first); got.LeaseOwner != "B" || got.LeaseEpoch != 2 {
+	if got := f.get(first); got.LeaseOwner != testWorkerID("B") || got.LeaseEpoch != 2 {
 		t.Fatalf("first re-leased to %q at epoch %d, want B at epoch 2", got.LeaseOwner, got.LeaseEpoch)
 	}
 
@@ -532,7 +535,7 @@ func TestBatchedRenewLosesOnlyTheReassignedLease(t *testing.T) {
 		t.Errorf("second lease_until = %v, want %v (renewed in the same transaction)",
 			f.get(second).LeaseUntil, want)
 	}
-	if f.get(first).LeaseOwner != "B" {
+	if f.get(first).LeaseOwner != testWorkerID("B") {
 		t.Error("A's renew moved a lease it no longer owns")
 	}
 
@@ -632,7 +635,7 @@ func TestALateCommitCannotLandOnALiveAttempt(t *testing.T) {
 	}
 
 	got := f.get(id)
-	if got.LeaseOwner != "B" || got.LeaseEpoch != 2 {
+	if got.LeaseOwner != testWorkerID("B") || got.LeaseEpoch != 2 {
 		t.Errorf("owner/epoch = %s/%d, want B/2: A's commit moved the lease", got.LeaseOwner, got.LeaseEpoch)
 	}
 	if got.State == "succeeded" || !got.FinalizedAt.IsZero() {
@@ -684,6 +687,7 @@ func TestProgressIsFencedLikeEveryOtherWorkerWrite(t *testing.T) {
 // the coordinator refused it with, or "" if it landed.
 func (f *fx) progress(id, worker string, epoch uint64, note string) string {
 	f.t.Helper()
+	worker = testWorkerID(worker)
 	b, err := proto.Marshal(&fabricv0.Progress{
 		TaskId: id, Epoch: epoch, WorkerId: worker, Note: note,
 	})
@@ -710,6 +714,7 @@ func (f *fx) progress(id, worker string, epoch uint64, note string) string {
 // only drive it through worker.Worker can never present two of the three.
 func (f *fx) complete(id, worker string, epoch uint64, result string) string {
 	f.t.Helper()
+	worker = testWorkerID(worker)
 	b, err := proto.Marshal(&fabricv0.Complete{
 		TaskId: id, Epoch: epoch, WorkerId: worker,
 		Outcome: &fabricv0.Complete_Result{Result: []byte(result)},
@@ -747,7 +752,7 @@ func TestACommitFromTheSameWorkerAtAStaleEpochIsRefused(t *testing.T) {
 	id := f.submit("job", true, 3)
 	f.cycle()
 	a.waitRan("job")
-	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 1 {
+	if got := f.get(id); got.LeaseOwner != testWorkerID("A") || got.LeaseEpoch != 1 {
 		t.Fatalf("after placement owner=%q epoch=%d, want A at epoch 1", got.LeaseOwner, got.LeaseEpoch)
 	}
 
@@ -774,7 +779,7 @@ func TestACommitFromTheSameWorkerAtAStaleEpochIsRefused(t *testing.T) {
 	f.cycle()
 	a.waitRan("job")
 	f.waitState(id, "running")
-	if got := f.get(id); got.LeaseOwner != "A" || got.LeaseEpoch != 2 {
+	if got := f.get(id); got.LeaseOwner != testWorkerID("A") || got.LeaseEpoch != 2 {
 		t.Fatalf("after the reap owner=%q epoch=%d, want A at epoch 2", got.LeaseOwner, got.LeaseEpoch)
 	}
 

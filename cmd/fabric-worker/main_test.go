@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,6 +27,10 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 		{"whitespace and a trailing comma", " probe , ", 1, ""},
 		{"the pair omen runs", "probe,llamaswap", 2, ""},
 		{"the pair depths-mac runs", "probe,openai", 2, ""},
+		// halgw claims three names of its own, so it composes with anything.
+		// It is paired with probe on purpose: with the fleet off the network
+		// halgw provides nothing, and probe is what keeps the node visible.
+		{"the pair omen runs for the fleet", "probe,halgw", 2, ""},
 		// Both names are in the registry, and both provide llm.generate:
 		// worker.RegisterAll replaces every capability of a name and its
 		// handler, so this list would advertise only openai's models while
@@ -187,5 +193,40 @@ func TestResourcesFlagParsesTheUnitsAnOperatorWillType(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// -halgw.attrs is the Invariant VI seam reaching the command line: a fact about
+// the hardware ("ipad-e's media clock runs 533ms early") belongs in the advert,
+// not in every caller's request body. Unset has to mean "no attrs" rather than
+// an error, because the common fleet has nothing to declare — but a path that
+// was typed and cannot be read has to be fatal, since the silent version is a
+// worker advertising a fleet with the calibration quietly missing.
+func TestHalgwAttrsIsOptionalButNotForgiving(t *testing.T) {
+	got, err := halgwAttrs("")
+	if err != nil || got != nil {
+		t.Fatalf(`halgwAttrs("") = %v, %v; want nil, nil`, got, err)
+	}
+	if _, err := halgwAttrs(filepath.Join(t.TempDir(), "absent.json")); err == nil {
+		t.Fatal("a named file that does not exist was accepted")
+	}
+
+	path := filepath.Join(t.TempDir(), "attrs.json")
+	if err := os.WriteFile(path, []byte(`{"ipad-e":{"bias.media":"-533ms"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = halgwAttrs(path)
+	if err != nil {
+		t.Fatalf("halgwAttrs(%s) = %v", path, err)
+	}
+	if got["ipad-e"]["bias.media"] != "-533ms" {
+		t.Fatalf("attrs = %v, want ipad-e's bias.media", got)
+	}
+
+	if err := os.WriteFile(path, []byte("ipad-e: bias"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := halgwAttrs(path); err == nil {
+		t.Fatal("a YAML-shaped file was accepted as JSON")
 	}
 }

@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/phenomenon0/fabric/bus/inproc"
 	"github.com/phenomenon0/fabric/object"
@@ -79,6 +81,210 @@ func TestPutGetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestOpenSecuresOwnedRootAndRejectsSymlinkRoot(t *testing.T) {
+	insecure := filepath.Join(t.TempDir(), "insecure")
+	if err := os.Mkdir(insecure, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(insecure, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := object.Open(insecure, nil); err != nil {
+		t.Fatalf("Open could not tighten an owned CAS root: %v", err)
+	}
+	info, err := os.Lstat(insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("Open left CAS root permissions at %04o, want 0700", got)
+	}
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "objects")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := object.Open(link, nil); err == nil {
+		t.Fatal("Open followed a symlink CAS root")
+	}
+}
+
+func TestReplacedRootFailsClosedWithoutTouchingReplacement(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "objects")
+	s, err := object.Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(parent, "objects-old")
+	if err := os.Rename(root, old); err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(parent, "replacement")
+	if err := os.Mkdir(replacement, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(replacement, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PutBytes(t.Context(), []byte("must stay out of replacement")); err == nil {
+		t.Fatal("Put accepted a root whose configured pathname was replaced")
+	}
+	entries, err := os.ReadDir(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("CAS wrote %v through a replaced root", entries)
+	}
+}
+
+func TestOpenCleansOnlySafeOrphanedPutTemps(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("safe live-writer detection uses Linux flock")
+	}
+	root := t.TempDir()
+	orphan := filepath.Join(root, "put-0123456789abcdef0123456789abcdef")
+	legacy := filepath.Join(root, "put-1234567890")
+	keep := filepath.Join(root, "put-not-a-generated-temp")
+	poisoned := filepath.Join(root, "put-fedcba9876543210fedcba9876543210")
+	for _, path := range []string{orphan, legacy, keep} {
+		if err := os.WriteFile(path, []byte("staging"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(target, []byte("do not follow"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, poisoned); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := object.Open(root, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{orphan, legacy} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Open did not clean orphan %s: %v", filepath.Base(path), err)
+		}
+	}
+	if _, err := os.Lstat(keep); err != nil {
+		t.Fatalf("Open removed non-temp file: %v", err)
+	}
+	if info, err := os.Lstat(poisoned); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("Open followed or removed a temp-shaped symlink: %v, %v", info, err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "do not follow" {
+		t.Fatalf("temp cleanup changed symlink target to %q, %v", got, err)
+	}
+}
+
+func TestSymlinkShardCannotRedirectObjectIO(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	s, err := object.Open(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("do not redirect")
+	addr := object.Address(payload)
+	shard := filepath.Join(root, addr[4:6])
+	if err := os.Symlink(outside, shard); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PutBytes(t.Context(), payload); err == nil {
+		t.Fatal("Put followed a symlink shard")
+	}
+	outsideObject := filepath.Join(outside, addr)
+	if err := os.WriteFile(outsideObject, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s.Has(addr) {
+		t.Fatal("Has trusted an object reached through a symlink shard")
+	}
+	if _, err := s.GetBytes(t.Context(), addr); err == nil {
+		t.Fatal("Get followed a symlink shard")
+	}
+}
+
+func TestPruneRequiresAnExplicitPolicyAndHonorsKeep(t *testing.T) {
+	dir := t.TempDir()
+	s, err := object.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAddr, _, err := s.PutBytes(t.Context(), []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepAddr, _, err := s.PutBytes(t.Context(), []byte("keep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, _, err := s.Prune(object.RetentionPolicy{}); err != nil || removed != 0 {
+		t.Fatalf("zero policy pruned %d, %v; want no-op", removed, err)
+	}
+	if removed, _, err := s.Prune(object.RetentionPolicy{
+		Before: time.Now().Add(time.Minute),
+		Keep:   func(addr string) bool { return addr == keepAddr },
+	}); err != nil || removed != 1 {
+		t.Fatalf("explicit prune = %d, %v; want one removable object", removed, err)
+	}
+	if s.Has(oldAddr) {
+		t.Fatal("expired unprotected object remains")
+	}
+	if !s.Has(keepAddr) {
+		t.Fatal("retention policy evicted protected object")
+	}
+}
+
+func TestPruneDoesNotHoldTheStoreLockWhileCallingKeep(t *testing.T) {
+	s, err := object.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _, err := s.PutBytes(t.Context(), []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		removed uint64
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		inserted := false
+		var callbackErr error
+		removed, _, pruneErr := s.Prune(object.RetentionPolicy{
+			Before: time.Now().Add(time.Minute),
+			Keep: func(string) bool {
+				if !inserted {
+					inserted = true
+					_, _, callbackErr = s.PutBytes(t.Context(), []byte("root discovered by policy"))
+				}
+				return false
+			},
+		})
+		if pruneErr == nil {
+			pruneErr = callbackErr
+		}
+		done <- result{removed: removed, err: pruneErr}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil || got.removed != 1 {
+			t.Fatalf("Prune = %d, %v; want the snapshotted object removed", got.removed, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prune deadlocked when Keep called PutBytes")
+	}
+	if s.Has(old) {
+		t.Fatal("old unprotected object remains")
+	}
+	if !s.Has(object.Address([]byte("root discovered by policy"))) {
+		t.Fatal("object created by Keep was included in an older prune snapshot")
+	}
+}
+
 // TestGetOfATamperedFileFails is §17 row 3's integrity criterion. A CAS whose
 // Get returns whatever is on disk is not content-addressed, it is a cache with
 // a long filename: the whole reason a task's 4 GB input can travel as 68 bytes
@@ -121,6 +327,54 @@ func TestGetOfATamperedFileFails(t *testing.T) {
 	}
 	if _, err := s.GetBytes(t.Context(), addr); !errors.Is(err, object.ErrMismatch) {
 		t.Fatalf("GetBytes of a tampered object = %v, want ErrMismatch", err)
+	}
+}
+
+// Verification happens at EOF, so another writer can repair a name between
+// opening the corrupt inode and discovering that it is corrupt. Forgetting by
+// pathname in that window would unlink the new good object instead of the fd
+// we actually verified.
+func TestCorruptVerificationNeverUnlinksAReplacement(t *testing.T) {
+	dir := t.TempDir()
+	s, err := object.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := []byte("the good replacement")
+	addr, _, err := s.PutBytes(t.Context(), good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, addr[4:6], addr)
+	if err := os.WriteFile(path, []byte("corrupt bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := s.Get(t.Context(), addr) // captures the corrupt inode
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := path + ".replacement"
+	if err := os.WriteFile(tmp, good, 0o600); err != nil {
+		rc.Close()
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		rc.Close()
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(rc); !errors.Is(err, object.ErrMismatch) {
+		rc.Close()
+		t.Fatalf("read stale corrupt fd = %v, want ErrMismatch", err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetBytes(t.Context(), addr)
+	if err != nil {
+		t.Fatalf("replacement was removed by corrupt verification: %v", err)
+	}
+	if !bytes.Equal(got, good) {
+		t.Fatalf("replacement = %q, want %q", got, good)
 	}
 }
 

@@ -25,6 +25,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync"
+	"time"
 
 	"github.com/phenomenon0/fabric/bus"
 )
@@ -88,8 +91,116 @@ func Valid(s string) bool {
 // on a node that is its own whole fabric; Get then answers only out of the
 // local directory.
 type Store struct {
-	dir string
-	bus bus.Bus
+	dir     string
+	bus     bus.Bus
+	mu      sync.Mutex  // serializes local publication and corruption quarantine
+	root    os.FileInfo // identity of the private directory validated by Open
+	rootDir *os.File    // stays pinned to the opened directory, never its path
+}
+
+// RetentionPolicy is an explicit local-CAS eviction policy. Keep identifies
+// addresses still rooted by durable task/manifests; callers must provide it
+// when evicting a store that is not backed by a durable bus object store.
+// Zero values retain everything.
+type RetentionPolicy struct {
+	Before   time.Time
+	MaxBytes uint64
+	Keep     func(addr string) bool
+}
+
+// Prune evicts only unprotected local objects selected by an explicit policy.
+// It is never invoked by Put/Get, so CAS retention cannot silently invalidate
+// an in-flight task or redefine the public store behavior.
+func (s *Store) Prune(policy RetentionPolicy) (removed, freed uint64, err error) {
+	if policy.Before.IsZero() && policy.MaxBytes == 0 {
+		return 0, 0, nil
+	}
+	if err := s.checkRoot(); err != nil {
+		return 0, 0, err
+	}
+	type candidate struct {
+		shard string
+		addr  string
+		info  os.FileInfo
+	}
+	var all []candidate
+	err = s.forEachObject(func(shard, addr string, info os.FileInfo) error {
+		all = append(all, candidate{shard: shard, addr: addr, info: info})
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	var total uint64
+	for _, c := range all {
+		if c.info.Size() > 0 {
+			total += uint64(c.info.Size())
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].info.ModTime().Before(all[j].info.ModTime()) })
+	for _, c := range all {
+		if policy.Keep != nil && policy.Keep(c.addr) {
+			continue
+		}
+		expired := !policy.Before.IsZero() && c.info.ModTime().Before(policy.Before)
+		overCap := policy.MaxBytes > 0 && total > policy.MaxBytes
+		if !expired && !overCap {
+			continue
+		}
+		// Keep is caller code and deliberately ran without s.mu held above: a
+		// policy often has to materialize or inspect another CAS object, and
+		// calling Put from it must not self-deadlock. Take the publication lock
+		// only for the identity check plus unlink. os.SameFile then prevents a
+		// concurrent atomic replacement from being evicted under the old
+		// candidate's retention decision.
+		s.mu.Lock()
+		if err := s.checkRoot(); err != nil {
+			s.mu.Unlock()
+			return removed, freed, err
+		}
+		shard, openErr := openPrivateDirAt(s.rootDir, c.shard)
+		if openErr != nil {
+			s.mu.Unlock()
+			if errors.Is(openErr, os.ErrNotExist) {
+				continue
+			}
+			return removed, freed, openErr
+		}
+		current, statErr := statAtNoFollow(shard, c.addr)
+		if statErr != nil || !os.SameFile(c.info, current) {
+			_ = shard.Close()
+			s.mu.Unlock()
+			continue
+		}
+		if removeErr := removeAt(shard, c.addr); removeErr != nil {
+			_ = shard.Close()
+			s.mu.Unlock()
+			if errors.Is(removeErr, os.ErrNotExist) {
+				continue
+			}
+			return removed, freed, removeErr
+		}
+		syncErr := syncDirFile(shard)
+		closeErr := shard.Close()
+		s.mu.Unlock()
+		removed++
+		if c.info.Size() > 0 {
+			sz := uint64(c.info.Size())
+			freed += sz
+			if total >= sz {
+				total -= sz
+			} else {
+				total = 0
+			}
+		}
+		if syncErr != nil {
+			return removed, freed, syncErr
+		}
+		if closeErr != nil {
+			return removed, freed, closeErr
+		}
+	}
+	return removed, freed, nil
 }
 
 // Open creates the CAS directory if it is not there.
@@ -105,7 +216,112 @@ func Open(dir string, b bus.Bus) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir, bus: b}, nil
+	rootDir, info, err := preparePrivateDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	// A Put that dies after creating its staging file must not accumulate a
+	// private-directory leak forever.  The cleanup only removes files for
+	// which it can acquire the writer lock (on platforms that have one), so it
+	// cannot remove another live Store's upload.
+	if err := cleanPutTemps(rootDir); err != nil {
+		_ = rootDir.Close()
+		return nil, err
+	}
+	return &Store{dir: dir, bus: b, root: info, rootDir: rootDir}, nil
+}
+
+// preparePrivateDir tightens an existing directory owned by this process. This
+// handles deploy tools (and test runners) that create the final path with 0755
+// before handing it to Fabric. Chmod is performed on the verified directory
+// descriptor, never on the path, so a parent-directory swap cannot redirect
+// it through a symlink or onto a directory owned by somebody else.
+func preparePrivateDir(dir string) (*os.File, os.FileInfo, error) {
+	f, err := openDirNoFollow(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	pathInfo, err := os.Lstat(dir)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !opened.IsDir() || !os.SameFile(opened, pathInfo) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("fabric/object: %s is not a real directory", dir)
+	}
+	if !ownedByCurrentUser(opened) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("fabric/object: %s is not owned by the current user", dir)
+	}
+	if opened.Mode().Perm() != 0o700 {
+		if err := f.Chmod(0o700); err != nil {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("fabric/object: securing %s: %w", dir, err)
+		}
+	}
+	after, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	pathInfo, err = os.Lstat(dir)
+	if err != nil || pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(after, pathInfo) {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("fabric/object: directory %s changed while it was secured", dir)
+	}
+	if after.Mode().Perm() != 0o700 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("fabric/object: %s remained at permissions %04o after securing it", dir, after.Mode().Perm())
+	}
+	return f, after, nil
+}
+
+func validatePrivateDir(dir string) (os.FileInfo, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("fabric/object: %s is not a real directory", dir)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("fabric/object: %s has permissions %04o; CAS directories must be private (0700)",
+			dir, info.Mode().Perm())
+	}
+	if !ownedByCurrentUser(info) {
+		return nil, fmt.Errorf("fabric/object: %s is not owned by the current user", dir)
+	}
+	return info, nil
+}
+
+func (s *Store) checkRoot() error {
+	if s.rootDir == nil {
+		return errors.New("fabric/object: CAS directory descriptor is unavailable")
+	}
+	opened, err := s.rootDir.Stat()
+	if err != nil {
+		return err
+	}
+	if !opened.IsDir() || opened.Mode().Perm()&0o077 != 0 || !ownedByCurrentUser(opened) {
+		return fmt.Errorf("fabric/object: CAS directory %s is no longer private", s.dir)
+	}
+	if s.root == nil || !os.SameFile(s.root, opened) {
+		return fmt.Errorf("fabric/object: CAS directory %s changed while it was open", s.dir)
+	}
+	info, err := validatePrivateDir(s.dir)
+	if err != nil {
+		return err
+	}
+	if s.root == nil || !os.SameFile(s.root, info) {
+		return fmt.Errorf("fabric/object: CAS directory %s was replaced after Open", s.dir)
+	}
+	return nil
 }
 
 func (s *Store) Dir() string { return s.dir }
@@ -118,6 +334,57 @@ func (s *Store) Dir() string { return s.dir }
 // stays the full address so a file found on disk still says what it is.
 func (s *Store) path(addr string) string {
 	return filepath.Join(s.dir, addr[4:6], addr)
+}
+
+// isPutTempName recognizes names generated by createTempAt plus the decimal
+// suffix Go's os.CreateTemp used before the descriptor-relative writer landed.
+// Do not clean arbitrary put-* files: the root can contain administrator
+// diagnostics, and accepting separators or unconstrained suffixes would turn
+// crash recovery into a broad delete primitive.
+func isPutTempName(name string) bool {
+	const prefix = "put-"
+	if len(name) <= len(prefix) || name[:len(prefix)] != prefix {
+		return false
+	}
+	suffix := name[len(prefix):]
+	if len(suffix) >= 1 && len(suffix) <= 10 {
+		decimal := true
+		for _, c := range suffix {
+			if c < '0' || c > '9' {
+				decimal = false
+				break
+			}
+		}
+		if decimal {
+			return true
+		}
+	}
+	if len(suffix) != 32 {
+		return false
+	}
+	for _, c := range suffix {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func openPrivateDirAt(parent *os.File, name string) (*os.File, error) {
+	dir, err := openDirAt(parent, name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := dir.Stat()
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 || !ownedByCurrentUser(info) {
+		_ = dir.Close()
+		return nil, fmt.Errorf("fabric/object: %s is not a private directory", name)
+	}
+	return dir, nil
 }
 
 // Put writes r into the CAS and returns its address and size. The bytes are
@@ -141,7 +408,7 @@ func (s *Store) Put(ctx context.Context, r io.Reader) (string, uint64, error) {
 		return "", 0, err
 	}
 	if s.bus != nil {
-		f, err := os.Open(s.path(addr))
+		f, _, err := s.openObject(addr)
 		if err != nil {
 			return "", 0, err
 		}
@@ -163,15 +430,22 @@ func (s *Store) putLocal(r io.Reader) (string, uint64, error) { return s.putExpe
 // own (correct) address before the caller compared, which cached junk a peer
 // sent and then advertised it to the cell from this node's bloom.
 func (s *Store) putExpecting(r io.Reader, want string) (string, uint64, error) {
-	tmp, err := os.CreateTemp(s.dir, "put-*")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkRoot(); err != nil {
+		return "", 0, err
+	}
+	tmp, tmpName, err := createTempAt(s.rootDir, "put-")
 	if err != nil {
 		return "", 0, err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() {
+		_ = tmp.Close()
+		_ = removeAt(s.rootDir, tmpName)
+	}()
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmp, h), r)
 	if err != nil {
-		tmp.Close()
 		return "", 0, err
 	}
 	// Flushed before the rename, not after it. The rename is what publishes the
@@ -179,23 +453,32 @@ func (s *Store) putExpecting(r io.Reader, want string) (string, uint64, error) {
 	// content the disk never received — which Has() then advertises and Get
 	// serves as ErrMismatch forever.
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return "", 0, err
-	}
-	if err := tmp.Close(); err != nil {
 		return "", 0, err
 	}
 	addr := addressOf(h.Sum(nil))
 	if want != "" && addr != want {
 		return addr, uint64(n), nil // the temp file is removed by the defer
 	}
-	dst := s.path(addr)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	shard, err := ensurePrivateDirAt(s.rootDir, addr[4:6])
+	if err != nil {
+		return "", 0, err
+	}
+	defer shard.Close()
+	// A newly created shard directory is itself metadata. Sync the parent
+	// before publishing into it, then both directories around the cross-dir
+	// rename below: temp lives in s.dir, destination in the shard.
+	if err := syncDirFile(s.rootDir); err != nil {
 		return "", 0, err
 	}
 	// Rename over an existing object is a no-op by content: the address is the
 	// hash, so the two files are the same bytes.
-	if err := os.Rename(tmp.Name(), dst); err != nil {
+	if err := renameAt(s.rootDir, tmpName, shard, addr); err != nil {
+		return "", 0, err
+	}
+	if err := syncDirFile(shard); err != nil {
+		return "", 0, err
+	}
+	if err := syncDirFile(s.rootDir); err != nil {
 		return "", 0, err
 	}
 	return addr, uint64(n), nil
@@ -213,8 +496,32 @@ func (s *Store) Has(addr string) bool {
 	if !Valid(addr) {
 		return false
 	}
-	_, err := os.Stat(s.path(addr))
-	return err == nil
+	if err := s.checkRoot(); err != nil {
+		return false
+	}
+	shard, err := openPrivateDirAt(s.rootDir, addr[4:6])
+	if err != nil {
+		return false
+	}
+	defer shard.Close()
+	info, err := statAtNoFollow(shard, addr)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// openObject rejects symlinks and verifies that the path still names the inode
+// opened. The CAS root and shard are private, but this also makes legacy or
+// accidentally poisoned directories fail closed instead of following an
+// object-shaped symlink to an arbitrary readable file.
+func (s *Store) openObject(addr string) (*os.File, os.FileInfo, error) {
+	if err := s.checkRoot(); err != nil {
+		return nil, nil, err
+	}
+	shard, err := openPrivateDirAt(s.rootDir, addr[4:6])
+	if err != nil {
+		return nil, nil, err
+	}
+	defer shard.Close()
+	return openRegularAt(shard, addr)
 }
 
 // Get opens the object, verifying as it is read. The verification is at EOF
@@ -232,9 +539,9 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	if !Valid(addr) {
 		return nil, fmt.Errorf("fabric/object: %q is not a content address", addr)
 	}
-	f, err := os.Open(s.path(addr))
+	f, info, err := s.openObject(addr)
 	if err == nil {
-		return &verifier{f: f, h: sha256.New(), want: addr, bad: s.forget}, nil
+		return &verifier{f: f, h: sha256.New(), want: addr, identity: info, bad: s.forget}, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -254,11 +561,11 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 	if got != addr {
 		return nil, fmt.Errorf("fabric/object: bus served %s under %s: %w", got, addr, ErrMismatch)
 	}
-	f, err = os.Open(s.path(addr))
+	f, info, err = s.openObject(addr)
 	if err != nil {
 		return nil, err
 	}
-	return &verifier{f: f, h: sha256.New(), want: addr, bad: s.forget}, nil
+	return &verifier{f: f, h: sha256.New(), want: addr, identity: info, bad: s.forget}, nil
 }
 
 // forget unlinks a local file that did not hash to its own name. A corrupt CAS
@@ -268,10 +575,56 @@ func (s *Store) Get(ctx context.Context, addr string) (io.ReadCloser, error) {
 // and §8's placement then *prefers* the one node that cannot serve it — with
 // ObjectFetchError making every one of those tasks a non-retryable
 // SCHEMA_MISMATCH. Removing it turns all of that into one failed read.
-func (s *Store) forget(addr string) {
-	if Valid(addr) {
-		_ = os.Remove(s.path(addr))
+func (s *Store) forget(addr string, verified os.FileInfo) {
+	if !Valid(addr) || verified == nil {
+		return
 	}
+	// The verifier holds an fd to the corrupt inode. A blind Remove(path)
+	// could erase a good object another writer atomically replaced while the
+	// caller streamed it. Compare identity, rename only that inode into a
+	// quarantine name, compare again, then unlink the quarantine.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.checkRoot() != nil {
+		return
+	}
+	shard, err := openPrivateDirAt(s.rootDir, addr[4:6])
+	if err != nil {
+		return
+	}
+	defer shard.Close()
+	current, err := statAtNoFollow(shard, addr)
+	if err != nil || !os.SameFile(verified, current) {
+		return
+	}
+	q, qname, err := createTempAt(shard, ".corrupt-")
+	if err != nil {
+		return
+	}
+	if q.Close() != nil || removeAt(shard, qname) != nil {
+		return
+	}
+	if err := renameAt(shard, addr, shard, qname); err != nil {
+		return
+	}
+	quarantined, err := statAtNoFollow(shard, qname)
+	if err != nil || !os.SameFile(verified, quarantined) {
+		// A replacement won the race before rename. Never unlink its inode.
+		// Restore it only if the address is still vacant; Link is no-replace.
+		if err == nil && statObjectAbsent(shard, addr) {
+			if err := renameAt(shard, qname, shard, addr); err == nil {
+				_ = syncDirFile(shard)
+			}
+		}
+		return
+	}
+	_ = removeAt(shard, qname)
+	_ = syncDirFile(shard)
+}
+
+func statObjectAbsent(dir *os.File, name string) bool {
+	_, err := statAtNoFollow(dir, name)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // maxBytes is the ceiling on GetBytes. An address proves what the bytes are,
@@ -329,13 +682,14 @@ func (s *Store) getBytes(ctx context.Context, addr string) ([]byte, error) {
 // passes through and refuses to report a clean EOF unless the digest is the
 // address the caller asked for.
 type verifier struct {
-	f    *os.File
-	h    hash.Hash
-	want string
-	done bool
+	f        *os.File
+	h        hash.Hash
+	want     string
+	identity os.FileInfo
+	done     bool
 	// bad is called once, with the address, when the bytes turn out not to be
 	// the ones the address names.
-	bad func(string)
+	bad func(string, os.FileInfo)
 }
 
 func (v *verifier) Read(p []byte) (int, error) {
@@ -347,7 +701,7 @@ func (v *verifier) Read(p []byte) (int, error) {
 		v.done = true
 		if got := addressOf(v.h.Sum(nil)); got != v.want {
 			if v.bad != nil {
-				v.bad(v.want)
+				v.bad(v.want, v.identity)
 			}
 			return n, fmt.Errorf("fabric/object: %s reads as %s: %w", v.want, got, ErrMismatch)
 		}
@@ -359,15 +713,82 @@ func (v *verifier) Close() error { return v.f.Close() }
 
 // Hashes lists what this node holds, for the advert summary.
 func (s *Store) Hashes() ([]string, error) {
+	if err := s.checkRoot(); err != nil {
+		return nil, err
+	}
 	var out []string
-	err := filepath.WalkDir(s.dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		if name := filepath.Base(p); Valid(name) {
-			out = append(out, name)
-		}
+	err := s.forEachObject(func(_ string, addr string, _ os.FileInfo) error {
+		out = append(out, addr)
 		return nil
 	})
 	return out, err
+}
+
+// forEachObject walks from the directory descriptor retained by Open, never
+// from Store.dir. A root or shard pathname can therefore be replaced while a
+// scan is in progress without turning Hashes or Prune into a walk of an
+// attacker-selected directory.
+func (s *Store) forEachObject(fn func(shard, addr string, info os.FileInfo) error) error {
+	if err := s.checkRoot(); err != nil {
+		return err
+	}
+	shards, err := listDir(s.rootDir)
+	if err != nil {
+		return err
+	}
+	for _, shardEntry := range shards {
+		shardName := shardEntry.Name()
+		if !validShardName(shardName) {
+			continue
+		}
+		shard, err := openPrivateDirAt(s.rootDir, shardName)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		entries, readErr := listDir(shard)
+		if readErr != nil {
+			_ = shard.Close()
+			return readErr
+		}
+		for _, entry := range entries {
+			addr := entry.Name()
+			if !Valid(addr) || addr[4:6] != shardName {
+				continue
+			}
+			info, statErr := statAtNoFollow(shard, addr)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				_ = shard.Close()
+				return statErr
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			if err := fn(shardName, addr, info); err != nil {
+				_ = shard.Close()
+				return err
+			}
+		}
+		if err := shard.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validShardName(name string) bool {
+	if len(name) != 2 {
+		return false
+	}
+	for _, c := range name {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

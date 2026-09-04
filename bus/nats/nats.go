@@ -15,6 +15,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	neturl "net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +72,11 @@ type Config struct {
 	// fails at connect, which is the honest error for an auth-enabled server
 	// nobody can get into.
 	ServerAuth *ServerAuth
+
+	// AllowNonLoopback permits an unauthenticated embedded server to bind a
+	// routable address. It is intentionally opt-in: without ServerAuth, every
+	// reachable client has the account's full JetStream authority.
+	AllowNonLoopback bool
 }
 
 // ServerAuth is what §9.4's fabricd hands embed(): the operator JWT that is
@@ -179,6 +187,12 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 		}),
 	}
 	if cfg.Creds != "" {
+		prefix, err := privateInboxPrefix(cfg.Creds)
+		if err != nil {
+			b.shutdown()
+			return nil, err
+		}
+		opts = append(opts, natsgo.CustomInboxPrefix(prefix))
 		opts = append(opts, natsgo.UserCredentials(cfg.Creds))
 	}
 	// `fabric enroll <node>` mints these credentials and their per-principal
@@ -189,7 +203,7 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	nc, err := natsgo.Connect(url, opts...)
 	if err != nil {
 		b.shutdown()
-		return nil, fmt.Errorf("fabric/bus/nats: connect %s: %w", url, err)
+		return nil, fmt.Errorf("fabric/bus/nats: connect %s: %w", redactedURL(url), err)
 	}
 	b.nc = nc
 
@@ -238,6 +252,47 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	return b, nil
 }
 
+// redactedURL is used only in diagnostics. Config.URL may use NATS' URL-form
+// credentials, and echoing it verbatim on a failed dial leaks both username and
+// password into service logs. Drop all userinfo (not only the password) and
+// fail closed for an unparsable URL, whose arbitrary text may also be secret.
+func redactedURL(raw string) string {
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		u, err := neturl.Parse(strings.TrimSpace(part))
+		if err != nil {
+			return "<invalid NATS URL>"
+		}
+		u.User = nil
+		parts[i] = u.String()
+	}
+	return strings.Join(parts, ",")
+}
+
+// privateInboxPrefix derives the client-side inbox prefix from the signed user
+// claim. The claim's subject is an nkey (a single safe NATS token), and the
+// matching permission is minted by enroll.MintUser. Parsing the credential is
+// necessary before Connect because nats.go creates request subscriptions from
+// its configured prefix.
+func privateInboxPrefix(credsPath string) (string, error) {
+	b, err := os.ReadFile(credsPath)
+	if err != nil {
+		return "", fmt.Errorf("fabric/bus/nats: read credentials: %w", err)
+	}
+	tok, err := jwt.ParseDecoratedJWT(b)
+	if err != nil {
+		return "", fmt.Errorf("fabric/bus/nats: parse user credentials: %w", err)
+	}
+	uc, err := jwt.DecodeUserClaims(tok)
+	if err != nil {
+		return "", fmt.Errorf("fabric/bus/nats: decode user credentials: %w", err)
+	}
+	if uc.Subject == "" || strings.ContainsAny(uc.Subject, ".*> \t\r\n") {
+		return "", errors.New("fabric/bus/nats: user credentials contain an unsafe inbox subject")
+	}
+	return "_INBOX." + uc.Subject, nil
+}
+
 // openKV creates the bucket when this process is the embedded server and binds
 // it otherwise.
 func (b *Bus) openKV(ctx context.Context, cfg jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
@@ -260,8 +315,15 @@ func embed(cfg Config) (*natsserver.Server, error) {
 	if dir == "" {
 		return nil, errors.New("fabric/bus/nats: embedded server needs Config.StoreDir for JetStream")
 	}
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if cfg.ServerAuth == nil && !cfg.AllowNonLoopback && !loopbackHost(host) {
+		return nil, fmt.Errorf("fabric/bus/nats: unauthenticated embedded server refuses non-loopback host %q; set ServerAuth or AllowNonLoopback", host)
+	}
 	o := &natsserver.Options{
-		Host: cfg.Host, Port: port, JetStream: true, StoreDir: dir,
+		Host: host, Port: port, JetStream: true, StoreDir: dir,
 		NoLog: true, NoSigs: true,
 	}
 	if cfg.ServerAuth != nil {
@@ -279,6 +341,18 @@ func embed(cfg Config) (*natsserver.Server, error) {
 		return nil, errors.New("fabric/bus/nats: embedded server did not start")
 	}
 	return srv, nil
+}
+
+// loopbackHost accepts the two names operators commonly use for local-only
+// NATS and literal loopback addresses. An unresolvable hostname is treated as
+// non-loopback: failing closed is the only safe choice for an unauthenticated
+// listener.
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // URL is where workers should dial. Useful mostly for the embedded case, where
@@ -470,6 +544,9 @@ func (b *Bus) LimitStream(ctx context.Context, subject string, maxMsgs int) erro
 		if err != nil {
 			return err
 		}
+		if err := compatibleReliableStream(ctx, s, subject); err != nil {
+			return err
+		}
 		switch got := s.CachedInfo().Config.MaxMsgs; {
 		case got == cfg.MaxMsgs:
 		case got <= 0:
@@ -524,6 +601,9 @@ func (b *Bus) BindStream(ctx context.Context, subject string) error {
 	s, err := b.js.CreateStream(ctx, cfg)
 	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
 		s, err = b.js.Stream(ctx, cfg.Name)
+		if err == nil {
+			err = compatibleReliableStream(ctx, s, subject)
+		}
 	}
 	if err != nil {
 		return err
@@ -552,6 +632,41 @@ func streamCfg(subject string) jetstream.StreamConfig {
 		Name: streamName(subject), Subjects: []string{subject},
 		Retention: jetstream.InterestPolicy, Discard: jetstream.DiscardNew,
 	}
+}
+
+// compatibleReliableStream verifies the invariants a Reliable-stream handle
+// obtained by name relies on. A stream name is derived from its subject, but
+// an administrator (or an older buggy binary) can still have created that name
+// with a different subject filter or retention policy. Binding to it would
+// either drop this subject's messages
+// or change Reliable broadcast into a work queue. MaxMsgs is deliberately not
+// checked here: binding must preserve an existing producer's limit.
+func compatibleReliableStream(ctx context.Context, s jetstream.Stream, subject string) error {
+	info, err := s.Info(ctx)
+	if err != nil {
+		return err
+	}
+	cfg := info.Config
+	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != subject ||
+		cfg.Retention != jetstream.InterestPolicy || cfg.Discard != jetstream.DiscardNew {
+		return fmt.Errorf("fabric/bus/nats: stream %s has incompatible subjects/retention/discard", cfg.Name)
+	}
+	return nil
+}
+
+// compatibleStreamSubject is the generic durable-lane check. Generic durable
+// topics use JetStream's default LimitsPolicy, while per-call Reliable streams
+// use InterestPolicy; stream() can bind either but must never bind a hash-name
+// collision or corrupted stream that does not actually carry this subject.
+func compatibleStreamSubject(ctx context.Context, s jetstream.Stream, subject string) error {
+	info, err := s.Info(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg := info.Config; len(cfg.Subjects) != 1 || cfg.Subjects[0] != subject {
+		return fmt.Errorf("fabric/bus/nats: stream %s does not carry subject %s", cfg.Name, subject)
+	}
+	return nil
 }
 
 // cacheStream stores the handle under the same key stream() uses, so a
@@ -689,9 +804,21 @@ func (b *Bus) stream(ctx context.Context, subject string) (jetstream.Stream, err
 	if s, ok := b.streams[subject]; ok {
 		return s, nil
 	}
-	s, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name: streamName(subject), Subjects: []string{subject},
-	})
+	// Create first and bind on a name conflict. CreateOrUpdate is unsafe here:
+	// this path runs on every cache miss (including a process restart), and its
+	// sparse config used to erase a producer's MaxMsgs, InterestPolicy and
+	// DiscardNew from an existing live lane.
+	// Generic durable topics retain messages even when their consumer is away;
+	// per-call Reliable streams establish InterestPolicy explicitly through
+	// BindStream/LimitStream before they reach this helper.
+	cfg := jetstream.StreamConfig{Name: streamName(subject), Subjects: []string{subject}}
+	s, err := b.js.CreateStream(ctx, cfg)
+	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
+		s, err = b.js.Stream(ctx, cfg.Name)
+		if err == nil {
+			err = compatibleStreamSubject(ctx, s, subject)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -21,10 +21,16 @@ const (
 	quarantineFor = 2 * time.Minute
 )
 
-// health is one node's standing with the coordinator. Keyed by node and never
-// by worker id: an id is per-process (<node>.<boot_id>), so a node that panics
-// and restarts presents a fresh id every time, and a counter kept per id would
-// reset on exactly the failure it exists to count.
+// health is one node's standing with the coordinator. Keyed by the physical
+// node and never by worker id: an id is per-process (<node>.<boot_id>), so a
+// machine that panics and restarts presents a fresh id every time, and a
+// counter kept per id would reset on exactly the failure it exists to count.
+//
+// The two sources of that key agree by construction. An expiry is attributed
+// from tasks.lease_node, which Lease froze off the advert; a Complete is
+// attributed with store.NodeOf over the same advert's worker id, because the
+// message carries the id and re-reading the row for its node would be an extra
+// SELECT on the completion path to learn something the id already says.
 //
 // Not persisted, and that is deliberate. A new leader starts with no grudges,
 // places once on the bad node, and re-learns within one cycle — which is the
@@ -42,10 +48,10 @@ type health struct {
 func (c *Coordinator) expired(now time.Time, reaped []store.Reaped) {
 	seen := make(map[string]bool, len(reaped))
 	for _, r := range reaped {
-		if r.Owner == "" {
-			continue
+		if r.Node == "" {
+			continue // leased before tasks.lease_node existed: nothing to charge
 		}
-		node := store.NodeOf(r.Owner)
+		node := r.Node
 		if seen[node] {
 			continue
 		}

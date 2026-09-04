@@ -2,6 +2,7 @@ package sched_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,35 @@ import (
 )
 
 const gib = int64(1) << 30
+
+// Admission deliberately seeds only one bounded page of eligible rows per
+// queue. Rows beyond that page still precede new pending work, so the safe
+// answer is to hold the pending head until the older page drains. Otherwise
+// the unseen 65th GiB below disappears from the quota calculation and a 66th
+// GiB is admitted against a 65 GiB ceiling.
+func TestADeepEligibleQueueCannotOverbookQuotaPastTheSeedPage(t *testing.T) {
+	f := newFx(t)
+	if err := f.st.SetQueue(store.Queue{
+		ID: "gpu", Weight: 1, Quota: map[string]int64{"vram_bytes": 65 * gib},
+	}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	for i := 0; i < 65; i++ {
+		id := f.submitGPU("older-"+strconv.Itoa(i), gib)
+		ok, err := f.st.Admit(f.clk.Now(), id)
+		if err != nil || !ok {
+			t.Fatalf("admit older task %d = %v, %v", i, ok, err)
+		}
+	}
+
+	newer := f.submitGPU("newer", gib)
+	f.cycle()
+	got := f.get(newer)
+	if got.State != "pending" || got.Error.GetCode() != "ADMISSION_REJECTED" {
+		t.Fatalf("newer task is %q with %v, want pending / ADMISSION_REJECTED: "+
+			"65 older eligible GiB already consume the 65 GiB quota", got.State, got.Error)
+	}
+}
 
 // §7's quota is a VRAM ceiling, and VRAM is the resource the whole fabric
 // exists to arbitrate (§8.2, Invariant XI). The existing quota test charges it
@@ -106,14 +136,23 @@ func (f *fx) submitGPUTo(queue, label string, vram int64) string {
 // capability advertises no requirement of its own: what a task needs is the
 // task's, and the worker's ledger is what it has (§8.3).
 func (f *fx) addGPUWorker(id string, vram int64) *tw {
+	return f.addGPUWorkerOnNode(id, id, vram)
+}
+
+func (f *fx) addGPUWorkerOnNode(id, node string, vram int64) *tw {
 	f.t.Helper()
+	bootID := "boot"
+	if id != node {
+		bootID = id
+	}
+	workerID := node + "." + bootID
 	w := &tw{
-		f: f, id: id, ran: make(chan string, 8), done: make(chan doneMsg, 8),
+		f: f, id: workerID, ran: make(chan string, 8), done: make(chan doneMsg, 8),
 		ctxs: map[string]context.Context{}, starts: map[string]int{},
 		release: make(chan struct{}), blocking: true,
 	}
 	w.w = worker.New(worker.Config{
-		Bus: f.bus, Cell: "home", ID: id, Node: id, BootID: "boot",
+		Bus: f.bus, Cell: "home", ID: workerID, Node: node, BootID: bootID,
 		Total: map[string]int64{"vram_bytes": vram}, MaxConcurrency: 4,
 		Now: f.clk.Now, Log: quiet(),
 		OnDone: func(task string, err error) { w.done <- doneMsg{task, err} },
@@ -129,6 +168,89 @@ func (f *fx) addGPUWorker(id string, vram int64) *tw {
 		w.w.Close()
 	})
 	return w
+}
+
+// A node may run several worker processes (for example one adapter per model),
+// but a queue's per-node quota still describes the one physical GPU they
+// share. Keying the quota ledger by worker ID gave every process a fresh 24
+// GiB allowance and admitted 20+9 GiB onto the same card.
+func TestAQuotaAggregatesMultipleWorkersOnTheSameNode(t *testing.T) {
+	f := newFx(t)
+	if err := f.st.SetQueue(store.Queue{
+		ID: "gpu", Weight: 1, Quota: map[string]int64{"vram_bytes": 24 * gib},
+	}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	firstWorker := f.addGPUWorkerOnNode("model-a", "gpu-host", 24*gib)
+
+	first := f.submitGPU("first", 20*gib)
+	f.cycle()
+	firstWorker.waitRan("first")
+	f.waitState(first, "running")
+
+	// A second backend can have free process-local capacity without creating a
+	// second physical quota domain.
+	f.addGPUWorkerOnNode("model-b", "gpu-host", 24*gib)
+	second := f.submitGPU("second", 9*gib)
+	f.cycle()
+
+	got := f.get(second)
+	if got.State != "pending" || got.Error.GetCode() != "ADMISSION_REJECTED" {
+		t.Fatalf("second task is %q with %v, want pending / ADMISSION_REJECTED: workers "+
+			"model-a and model-b share gpu-host, where 20+9 GiB exceeds 24 GiB", got.State, got.Error)
+	}
+}
+
+// Physical capacity is a property of Node even when the queue has no policy
+// quota. Starting a second adapter process on one host must not duplicate the
+// GPU total each process reports to the coordinator.
+func TestUnboundedQueueCannotDuplicateCapacityAcrossWorkersOnOneNode(t *testing.T) {
+	f := newFx(t)
+	if err := f.st.SetQueue(store.Queue{ID: "unbounded", Weight: 1}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	firstWorker := f.addGPUWorkerOnNode("model-a", "gpu-host", 24*gib)
+	first := f.submitGPUTo("unbounded", "first", 20*gib)
+	f.cycle()
+	firstWorker.waitRan("first")
+	f.waitState(first, "running")
+
+	f.addGPUWorkerOnNode("model-b", "gpu-host", 24*gib)
+	second := f.submitGPUTo("unbounded", "second", 9*gib)
+	f.cycle()
+	got := f.get(second)
+	if got.State != "eligible" || got.LeaseOwner != "" {
+		t.Fatalf("second task is %q on %q, want eligible and unplaced: model-a and model-b "+
+			"report one physical gpu-host, not two independent 24 GiB devices", got.State, got.LeaseOwner)
+	}
+}
+
+func TestStaleWorkerCannotInflateLiveNodeCapacity(t *testing.T) {
+	f := newFx(t)
+	if err := f.st.SetQueue(store.Queue{ID: "unbounded", Weight: 1}); err != nil {
+		t.Fatalf("set queue: %v", err)
+	}
+	if err := f.st.UpsertWorker(f.clk.Now(), &fabricv0.Advert{
+		WorkerId: "gpu-host.old", Node: "gpu-host", BootId: "old",
+		Total: &fabricv0.Resources{Units: map[string]int64{"vram_bytes": 48 * gib}},
+	}); err != nil {
+		t.Fatalf("insert stale worker: %v", err)
+	}
+	f.clk.Advance(sched.WorkerDeadAfter + time.Second)
+	firstWorker := f.addGPUWorkerOnNode("model-a", "gpu-host", 24*gib)
+	first := f.submitGPUTo("unbounded", "first", 20*gib)
+	f.cycle()
+	firstWorker.waitRan("first")
+	f.waitState(first, "running")
+
+	f.addGPUWorkerOnNode("model-b", "gpu-host", 24*gib)
+	second := f.submitGPUTo("unbounded", "second", 9*gib)
+	f.cycle()
+	got := f.get(second)
+	if got.State != "eligible" || got.LeaseOwner != "" {
+		t.Fatalf("second task is %q on %q: stale 48 GiB advert inflated a live 24 GiB node",
+			got.State, got.LeaseOwner)
+	}
 }
 
 // §17 row 4's own criterion: `batch` stays pending with ADMISSION_REJECTED
@@ -338,16 +460,10 @@ func TestAHeldHeadOfQueueIsNotOvertakenByTheTasksBehindIt(t *testing.T) {
 	}
 }
 
-// ponytail ceiling, pinned rather than fixed: the quota is summed fleet-wide and
-// compared against one queue's ceiling, because nothing in admission knows
-// which node a task would be placed on. On one GPU node that is exactly right —
-// every queue draws from the same card. On two it is conservative in the
-// direction that leaves hardware idle: gpu1 is empty and its 20 GiB task waits
-// on gpu0's reservation.
-//
-// This is here so the day someone groups Reserved() by node (§17 row 2b), the
-// test that has to change is the one that documents why.
-func TestAQuotaIsSummedAcrossNodesAndSoFleetWideCapacityGoesUnused(t *testing.T) {
+// A quota names capacity on a candidate node, not one imaginary card spanning
+// the fleet. Work already booked on gpu0 still counts across queues on gpu0,
+// but it must not idle a separate gpu1 that has the same 24 GiB ceiling free.
+func TestAQuotaUsesTheFreeCapacityOnASecondNode(t *testing.T) {
 	f := newFx(t)
 	if err := f.st.SetQueue(store.Queue{
 		ID: "gpu", Weight: 1, Quota: map[string]int64{"vram_bytes": 24 * gib},
@@ -355,7 +471,7 @@ func TestAQuotaIsSummedAcrossNodesAndSoFleetWideCapacityGoesUnused(t *testing.T)
 		t.Fatalf("set queue: %v", err)
 	}
 	a := f.addGPUWorker("gpu0", 24*gib)
-	f.addGPUWorker("gpu1", 24*gib)
+	b := f.addGPUWorker("gpu1", 24*gib)
 
 	first := f.submitGPU("first", 20*gib)
 	f.cycle()
@@ -364,16 +480,16 @@ func TestAQuotaIsSummedAcrossNodesAndSoFleetWideCapacityGoesUnused(t *testing.T)
 
 	second := f.submitGPU("second", 20*gib)
 	f.cycle()
-
-	if got := f.get(second); got.State != "pending" {
-		t.Fatalf("second task is %q, want pending. If this now passes, admission has "+
-			"learned about nodes — delete the ponytail comment in admitQueue with it",
-			got.State)
+	b.waitRan("second")
+	if got := f.get(second); got.LeaseOwner != testWorkerID("gpu1") || got.State != "running" {
+		t.Fatalf("second task is %q on %q, want running on idle gpu1; gpu0's reservation "+
+			"must not be charged against a different node", got.State, got.LeaseOwner)
 	}
 }
 
-// §17 row 4a's headline is "the VRAM quota charged fleet-wide", and admission
-// alone cannot deliver it. Admission charges requires_json, which is frozen at
+// §17 row 4a requires the VRAM quota to be charged against all work sharing a
+// candidate node, and admission must use the exact instance contract rather
+// than a caller estimate. The request's requires_json is frozen at
 // Submit from whichever instance CapOf resolved then; LEASE books
 // res.Max(requires, the instance placement actually chose). For §8.2's adverts
 // — one name, N models, different vram_bytes — those are different numbers, and

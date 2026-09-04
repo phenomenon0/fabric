@@ -108,13 +108,27 @@ func Broadcast[T proto.Message](f *Fabric, name string, pol StreamPolicy) (Sende
 }
 
 func broadcast[T proto.Message](f *Fabric, name string, pol StreamPolicy, epoch uint64) (*sender[T], error) {
+	// A retried streaming attempt reuses the task's stream name. Any sweeper
+	// belonging to the previous attempt must stand down so it cannot delete the
+	// lane under the retry.
+	generation := uint64(0)
 	var zt T
 	s := &sender[T]{
 		f: f, name: name, subject: bus.SubjStream(f.cfg.Cell, name), pol: pol, epoch: epoch,
-		fp:       fp.FingerprintOf(zt),
-		typeName: string(zt.ProtoReflect().Descriptor().FullName()),
+		generation: generation,
+		fp:         fp.FingerprintOf(zt),
+		typeName:   string(zt.ProtoReflect().Descriptor().FullName()),
 	}
-	if err := limit(f.ctx, f.bus, s.subject, pol); err != nil {
+	var err error
+	if epoch == 0 {
+		err = limit(f.ctx, f.bus, s.subject, pol)
+	} else {
+		generation, err = streamBeginGeneration(f, name, func() error {
+			return limit(f.ctx, f.bus, s.subject, pol)
+		})
+		s.generation = generation
+	}
+	if err != nil {
 		return nil, streamErr(name, err)
 	}
 	return s, nil
@@ -163,13 +177,14 @@ func bind(ctx context.Context, b bus.Bus, subject string, pol StreamPolicy) erro
 }
 
 type sender[T proto.Message] struct {
-	f        *Fabric
-	name     string
-	subject  string
-	pol      StreamPolicy
-	epoch    uint64
-	fp       []byte
-	typeName string
+	f          *Fabric
+	name       string
+	subject    string
+	pol        StreamPolicy
+	epoch      uint64
+	generation uint64
+	fp         []byte
+	typeName   string
 
 	mu     sync.Mutex
 	closed bool
@@ -187,9 +202,8 @@ const fullRetry = 2 * time.Millisecond
 
 func (s *sender[T]) Send(ctx context.Context, v T) error {
 	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	defer s.mu.Unlock()
+	if s.closed {
 		return &Error{Code: ErrCancelled.Code, Message: "fabric: send on a closed stream " + s.name}
 	}
 	b, err := proto.Marshal(v)
@@ -276,10 +290,16 @@ func (s *sender[T]) discard() error { return s.finish(false) }
 
 func (s *sender[T]) finish(final bool) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	already := s.closed
-	s.closed = true
-	s.mu.Unlock()
-	if already || !final {
+	if already {
+		return nil
+	}
+	// A failed attempt is deliberately terminal without publishing an EOS. There
+	// is no publication to retry in this case, and keeping the sender open would
+	// permit a caller to append frames after it had explicitly discarded it.
+	if !final {
+		s.closed = true
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(s.f.ctx, DefaultCallTimeout)
@@ -287,10 +307,18 @@ func (s *sender[T]) finish(final bool) error {
 	// The terminator carries this sender's fingerprint so the receiver's type
 	// check accepts it, and its epoch so a superseded attempt's close cannot
 	// end a live stream.
-	return s.publish(ctx, &fabricv0.Envelope{
+	if err := s.publish(ctx, &fabricv0.Envelope{
 		Kind: fabricv0.Kind_STREAM, Capability: s.name, TypeName: s.typeName,
 		SchemaFp: s.fp, Caller: s.f.w.ID(), StreamEpoch: s.epoch, StreamEnd: true,
-	})
+	}); err != nil {
+		// The close publication is the terminal transition. A transient transport
+		// failure therefore leaves the sender open so the caller can retry Close;
+		// marking it closed before publishing races Send with an EOS and made a
+		// failed Close permanently strand the stream.
+		return err
+	}
+	s.closed = true
+	return nil
 }
 
 // ---- stream (receiver) ----------------------------------------------------
@@ -328,7 +356,13 @@ func Stream[T proto.Message](ctx context.Context, f *Fabric, name string, pol St
 		r.cancel()
 		return nil, streamErr(name, err)
 	}
+	r.subMu.Lock()
 	r.sub = sub
+	// The Stream constructor's context owns the receiver for its whole life,
+	// not only the initial BindStream call. Cancellation tears down the durable
+	// consumer so it no longer retains frames or counts as a live reader.
+	r.stopOwner = context.AfterFunc(ctx, func() { _ = r.Close() })
+	r.subMu.Unlock()
 	return r, nil
 }
 
@@ -356,17 +390,25 @@ func consumerName(node, stream, uniq string) string {
 }
 
 type receiver[T proto.Message] struct {
-	f    *Fabric
-	name string
-	pol  StreamPolicy
-	fp   []byte
-	ch   chan T
-	sub  bus.Sub
+	f         *Fabric
+	name      string
+	pol       StreamPolicy
+	fp        []byte
+	ch        chan T
+	subMu     sync.RWMutex
+	sub       bus.Sub
+	stopOwner func() bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 	once   sync.Once
+	// terminalAck is the reader-side acknowledgement of a producer terminal
+	// frame. A durable consumer must stay subscribed while its delivery callback
+	// is blocked on a slow reader; once StreamEnd has made it into the local
+	// bounded buffer, every preceding frame is local and the durable cursor can
+	// be released even if the caller has not drained that buffer yet.
+	terminalAck sync.Once
 
 	// gone counts frames pushed into the buffer that this receiver has not
 	// taken back out of it, so once drain has emptied the buffer what is left
@@ -393,7 +435,8 @@ type receiver[T proto.Message] struct {
 	// unfetchable payload_ref) went to the transport and nowhere else: NATS
 	// naked it five times and dropped it, inproc discarded it, and the caller
 	// read a hole in a Reliable transcript with no error at all.
-	err error
+	err      error
+	terminal bool
 
 	// dmu serialises deliver: bus/inproc runs a handler on the publisher's own
 	// goroutine, so two producers deliver concurrently there, and epoch and seq
@@ -418,12 +461,22 @@ type receiver[T proto.Message] struct {
 func (r *receiver[T]) deliver(m bus.Msg) error {
 	r.dmu.Lock()
 	defer r.dmu.Unlock()
+	if r.isTerminal() {
+		// A queued delivery may outlive the terminal frame while the durable
+		// consumer is being removed. Ack it without letting it replace the first
+		// terminal outcome (including a clean EOF).
+		r.seq = m.Seq
+		return nil
+	}
 	if m.Seq > 0 && m.Seq <= r.seq {
 		return nil // a redelivery of a frame this receiver already took
 	}
 	var env fabricv0.Envelope
 	if err := proto.Unmarshal(m.Data, &env); err != nil {
-		return err
+		r.fail(&Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: stream " + r.name + " carries a malformed envelope: " + err.Error()})
+		r.seq = m.Seq
+		return nil
 	}
 	// A frame whose schema is not the one this receiver was opened with is not
 	// decoded. proto.Unmarshal of the wrong message type usually succeeds and
@@ -469,6 +522,7 @@ func (r *receiver[T]) deliver(m bus.Msg) error {
 	if env.GetStreamEnd() {
 		r.seq = m.Seq
 		r.fail(nil) // nil: the producer finished, which is io.EOF and not a failure
+		r.ackTerminal()
 		return nil
 	}
 	// Fetched on the callback, deliberately: pulling a spilled frame is part
@@ -502,16 +556,44 @@ func (r *receiver[T]) deliver(m bus.Msg) error {
 	return nil
 }
 
+// ackTerminal releases the durable reader after the terminal marker has been
+// accepted into r.ch. It is intentionally asynchronous: NATS Stop/Delete can
+// perform a round trip, and holding the delivery callback while doing that
+// would make a producer's final DurablePublish wait on its own cleanup.
+func (r *receiver[T]) ackTerminal() {
+	r.terminalAck.Do(func() {
+		go func() {
+			r.subMu.RLock()
+			sub := r.sub
+			r.subMu.RUnlock()
+			if sub != nil {
+				if err := sub.Unsubscribe(); err != nil {
+					r.f.cfg.Log.Warn("fabric: acknowledging terminal stream reader", "stream", r.name, "err", err)
+				}
+			}
+		}()
+	})
+}
+
 // fail is the receiver's terminal state: the first error wins, and a nil error
 // means the producer's own end-of-stream. Ending the stream is the same channel
 // close either way, because a receiver that has failed has nothing more to say.
 func (r *receiver[T]) fail(err error) {
 	r.emu.Lock()
-	if r.err == nil {
-		r.err = err
+	if r.terminal {
+		r.emu.Unlock()
+		return
 	}
+	r.terminal = true
+	r.err = err
 	r.emu.Unlock()
 	r.once.Do(func() { close(r.done) })
+}
+
+func (r *receiver[T]) isTerminal() bool {
+	r.emu.Lock()
+	defer r.emu.Unlock()
+	return r.terminal
 }
 
 // failure is what Recv reports once the buffer is drained and done is closed.
@@ -620,32 +702,119 @@ func (r *receiver[T]) Close() error {
 			Message: "fabric: stream " + r.name + " was closed by its reader"})
 	}
 	r.cancel()
-	if r.sub != nil {
-		return r.sub.Unsubscribe()
+	r.subMu.Lock()
+	sub := r.sub
+	stopOwner := r.stopOwner
+	r.stopOwner = nil
+	r.subMu.Unlock()
+	if stopOwner != nil {
+		stopOwner()
+	}
+	if sub != nil {
+		return sub.Unsubscribe()
 	}
 	return nil
 }
 
 // ---- provide a stream -----------------------------------------------------
 
-// streamTeardown is how long a per-call stream outlives the handler that wrote
-// it. Nothing else deletes one, and a streaming fabric would otherwise hold a
-// file-backed JetStream stream and a durable consumer per task it has ever run
-// — the server's disk decides when it stops accepting streaming work.
+// streamTeardown is the short grace after a reader acknowledges a producer's
+// terminal frame. Nothing else deletes one, and a streaming fabric would
+// otherwise hold a file-backed JetStream stream and a durable consumer per task
+// it has ever run — the server's disk decides when it stops accepting work.
 //
-// ponytail: two ceilings. A consumer more than 30 s behind the producer's last
-// frame loses the tail — a reader-driven teardown needs the receiver to say it
-// is done, which is a second protocol on this lane. And only a handler that
-// *finished* tears its stream down: a failed attempt leaves the stream standing
-// because the retry publishes into it, and a task whose attempts all fail
-// leaves it behind. That sweep is by task state, not by timer, and belongs with
-// the §5.2 events retention prune the same way.
+// A terminal frame is an acknowledgement boundary: deliver accepts it only
+// after every preceding frame has entered the receiver's bounded local buffer,
+// then releases the durable consumer. Thus a slow reader keeps the transport
+// alive while its callback is blocked and cannot lose its tail merely because
+// the producer finished 30 seconds ago. The receiver's explicit Close remains
+// the fallback acknowledgement for callers that stop before EOF.
 //
 // A var rather than a const only so a test can drive it: the alternative is a
 // test that really sleeps 30 s, which is the class of test nobody runs. Nothing
 // outside a test writes to it, and it is not on Config because §4's Config is
 // not the place for a number no caller has an opinion about.
 var streamTeardown = 30 * time.Second
+
+// streamRetention is a bounded backstop for a stream whose producer failed and
+// therefore cannot publish a terminal marker. Such a flow cannot safely wait
+// for reader acknowledgement forever: a final-failed task used to leave its
+// durable stream and consumer behind permanently. It is deliberately separate
+// from streamTeardown so making post-EOF cleanup quick in tests does not make a
+// legitimate slow reader lose its tail.
+var streamRetention = 5 * time.Minute
+
+type streamGenerationKey struct {
+	f    *Fabric
+	name string
+}
+
+type streamGenerationState struct {
+	mu      sync.Mutex
+	gen     uint64
+	retired bool
+}
+
+// streamGenerations is intentionally local to the streams package. The public
+// API has no task-finalisation callback that could cancel a failed attempt's
+// cleanup, so a tiny generation registry is the narrow coordination point: a
+// retry invalidates the old bounded sweeper before it can remove the shared
+// subject.
+var streamGenerations sync.Map // map[streamGenerationKey]*streamGenerationState
+
+func streamBeginGeneration(f *Fabric, name string, setup func() error) (uint64, error) {
+	key := streamGenerationKey{f: f, name: name}
+	for {
+		v, _ := streamGenerations.LoadOrStore(key, &streamGenerationState{})
+		s := v.(*streamGenerationState)
+		s.mu.Lock()
+		if s.retired {
+			s.mu.Unlock()
+			streamGenerations.CompareAndDelete(key, s)
+			continue
+		}
+		// Declare the transport lane while holding the same per-flow lock the old
+		// sweeper takes around RemoveStream. Advancing the generation before setup
+		// meant a failed LimitStream invalidated the predecessor's cleanup and left
+		// both its lane and the new registry entry behind; doing setup without this
+		// lock leaves a gap where that predecessor can delete the lane we just
+		// declared.
+		if err := setup(); err != nil {
+			// A first-generation setup has no predecessor and no sender that can
+			// schedule cleanup. Retire this empty entry now; otherwise every failed
+			// open on a unique name leaves one permanent sync.Map entry. When gen is
+			// non-zero, preserve the predecessor so its already-scheduled cleanup
+			// remains authoritative.
+			if s.gen == 0 {
+				s.retired = true
+				streamGenerations.CompareAndDelete(key, s)
+			}
+			s.mu.Unlock()
+			return 0, err
+		}
+		s.gen++
+		gen := s.gen
+		s.mu.Unlock()
+		return gen, nil
+	}
+}
+
+func streamGeneration(f *Fabric, name string) uint64 {
+	key := streamGenerationKey{f: f, name: name}
+	v, ok := streamGenerations.Load(key)
+	if !ok {
+		return 0
+	}
+	s := v.(*streamGenerationState)
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return 0
+	}
+	gen := s.gen
+	s.mu.Unlock()
+	return gen
+}
 
 // streamReaderWait is how long a streaming handler waits for its caller to open
 // the read end before giving up on it.
@@ -703,29 +872,150 @@ func (f *Fabric) waitForReader(ctx context.Context, name string) error {
 	}
 }
 
-// removeStreamLater deletes a per-call stream once its grace has passed.
-func (f *Fabric) removeStreamLater(name string) {
+// removeStreamLater deletes a per-call stream after the reader has acknowledged
+// completion, or after the bounded failure retention if no terminal marker can
+// exist. A failed attempt may be retried using the same stream name; the next
+// broadcast increments the generation and makes this old sweeper a no-op.
+func (f *Fabric) removeStreamLater(name string, failed bool, generation uint64) {
 	l, ok := f.bus.(bus.Limits)
-	if !ok {
+	if !ok || generation == 0 {
 		return
 	}
 	subject := bus.SubjStream(f.cfg.Cell, name)
+	// Tests shorten these package policy values. Capture them before starting
+	// the sweeper so cleanup cannot restore a value while this goroutine is
+	// still reading it after RemoveStream has already signalled completion.
+	teardown, failureRetention := streamTeardown, streamRetention
 	go func() {
-		t := time.NewTimer(streamTeardown)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-f.ctx.Done():
+		retention := failureRetention
+		// A failed attempt has no valid tail, but its retry may be delayed by
+		// attempt^4 backoff. Keep the lane for the full failure retention so an
+		// already-open receiver remains attached when the next generation starts;
+		// streamTeardown alone is shorter than ordinary later-attempt backoff.
+		deadline := time.NewTimer(retention)
+		defer deadline.Stop()
+		tick := time.NewTicker(readerPoll)
+		defer tick.Stop()
+		for {
+			if streamGeneration(f, name) != generation {
+				return
+			}
+			if !failed {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), DefaultCallTimeout)
+				n, err := readerCount(ctx, f.bus, subject)
+				cancel()
+				if err == nil && n == 0 {
+					// Give the consumer deletion a small, testable grace. This
+					// avoids racing the final Ack/Delete round trip on JetStream,
+					// then verify that a reader did not reappear during the grace.
+					grace := time.NewTimer(teardown)
+					select {
+					case <-grace.C:
+					case <-deadline.C:
+						goto remove
+					case <-f.ctx.Done():
+						goto remove
+					}
+					ctx, cancel = context.WithTimeout(context.WithoutCancel(f.ctx), DefaultCallTimeout)
+					n, err = readerCount(ctx, f.bus, subject)
+					cancel()
+					if err == nil && n == 0 {
+						goto remove
+					}
+				}
+			}
+			select {
+			case <-deadline.C:
+				// A failed stream has no valid tail to preserve. A successful
+				// stream reaching this branch means its reader disappeared
+				// without acknowledging; retention is the bounded safety valve.
+				goto remove
+			case <-f.ctx.Done():
+				goto remove
+			case <-tick.C:
+			}
 		}
+	remove:
 		// Not on f.ctx: the fabric closing is precisely when the streams it
 		// created are certainly finished, and a cancelled context would leave
 		// every one of them behind.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), DefaultCallTimeout)
-		defer cancel()
-		if err := l.RemoveStream(ctx, subject); err != nil {
-			f.cfg.Log.Warn("fabric: removing a finished stream", "stream", name, "err", err)
+		const attempts = 3
+		var err error
+		for attempt := 0; attempt < attempts; attempt++ {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), DefaultCallTimeout)
+			err = removeStreamGeneration(ctx, l, f, name, subject, generation)
+			cancel()
+			if err == nil {
+				return
+			}
+			if attempt+1 < attempts {
+				time.Sleep(readerPoll * time.Duration(1<<attempt))
+			}
+		}
+		// A permanent admin failure cannot be repaired locally. Retire the
+		// generation after bounded retries so the registry itself stays bounded;
+		// the transport lane remains visible for its own operator/retention policy.
+		retireStreamGeneration(f, name, generation)
+		if err != nil {
+			f.cfg.Log.Warn("fabric: removing a finished stream after retries", "stream", name, "attempts", attempts, "err", err)
 		}
 	}()
+}
+
+// removeStreamGeneration serializes the destructive transport call with a new
+// generation beginning on the same stream. A check followed by RemoveStream
+// without this lock has a gap in which a retry can create its lane and then
+// have the predecessor delete it.
+func removeStreamGeneration(ctx context.Context, l bus.Limits, f *Fabric, name, subject string, generation uint64) error {
+	key := streamGenerationKey{f: f, name: name}
+	v, ok := streamGenerations.Load(key)
+	if !ok {
+		return nil
+	}
+	s := v.(*streamGenerationState)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retired || s.gen != generation {
+		return nil
+	}
+	err := l.RemoveStream(ctx, subject)
+	if err != nil {
+		return err
+	}
+	// The transport accepted deletion. Retiring and removing the registry entry
+	// bounds it; a concurrent starter that loaded this state waits on mu,
+	// observes retired, and retries against a fresh entry rather than incrementing
+	// a detached one.
+	s.retired = true
+	streamGenerations.CompareAndDelete(key, s)
+	return nil
+}
+
+func retireStreamGeneration(f *Fabric, name string, generation uint64) {
+	key := streamGenerationKey{f: f, name: name}
+	v, ok := streamGenerations.Load(key)
+	if !ok {
+		return
+	}
+	s := v.(*streamGenerationState)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retired || s.gen != generation {
+		return
+	}
+	s.retired = true
+	streamGenerations.CompareAndDelete(key, s)
+}
+
+func readerCount(ctx context.Context, b bus.Bus, subject string) (int, error) {
+	readers, ok := b.(bus.Readers)
+	if !ok {
+		// A transport without reader introspection cannot provide the terminal
+		// acknowledgement protocol. Treat it as acknowledged; the bounded
+		// retention timer still protects failed streams.
+		return 0, nil
+	}
+	return readers.StreamReaders(ctx, subject)
 }
 
 // ProvideStream registers a capability whose reply is a stream (§4): parakeet
@@ -756,6 +1046,14 @@ func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx con
 			return nil, &Error{Code: ErrSchemaMismatch.Code,
 				Message: "fabric: " + cap.Name + " is a streaming capability and this call carries no id"}
 		}
+		epoch := worker.CallEpoch(ctx)
+		if epoch == 0 {
+			// A Command has no coordinator-owned task row and therefore no fenced
+			// successful Complete ACK after the handler returns. Publishing EOS on
+			// that lane cannot use the post-commit handshake below.
+			return nil, &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: streaming capability " + cap.Name + " is unsupported on the Command lane"}
+		}
 		// The epoch rides on every frame. A retry keeps the task id (store.Fail
 		// puts the same row back to pending), so attempt 2 publishes into the
 		// flow attempt 1 already wrote — and this is the one worker-originated
@@ -763,7 +1061,7 @@ func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx con
 		// retried transcript is the two attempts concatenated, which is silent
 		// data corruption rather than a lost result.
 		name := StreamOf(cap.Name, id)
-		out, err := broadcast[O](f, name, pol, worker.CallEpoch(ctx))
+		out, err := broadcast[O](f, name, pol, epoch)
 		if err != nil {
 			return nil, err
 		}
@@ -777,39 +1075,36 @@ func ProvideStream[I, O proto.Message](f *Fabric, cap Capability, h func(ctx con
 		// its own deadline, not an error.
 		if err := f.waitForReader(ctx, name); err != nil {
 			_ = out.discard()
+			f.removeStreamLater(name, true, out.generation)
 			return nil, err
 		}
 		if err := h(ctx, in, out); err != nil {
 			// No end-of-stream: this attempt's frames are void, and a
 			// terminator would tell the caller a failed transcript was whole.
 			_ = out.discard()
+			f.removeStreamLater(name, true, out.generation)
 			return nil, err
 		}
-		// The fence, before the write and not after it. worker.run checks
-		// w.holds only once the handler has returned, so a handler that
-		// finished normally in the window between losing its lease and being
-		// cancelled — or one that never watches ctx — would publish the
-		// terminator here. A receiver turns that into io.EOF, which is
-		// irreversible: the caller drains whatever this void attempt left and
-		// takes it for a whole transcript, while the winning attempt's frames
-		// are refused by a closed receiver. Same rule as §5.3's COMMIT, on the
-		// one worker-originated write with no fenced statement behind it.
-		if !worker.Holds(ctx) {
+		// EOS is irreversible to a receiver, so returning successfully only
+		// registers it. The worker invokes this closure after the coordinator
+		// ACKs the fenced successful Complete; every other attempt exit takes the
+		// discard branch and publishes no terminal frame.
+		if err := worker.RegisterPostCommit(ctx, func() error {
+			if err := out.Close(); err != nil {
+				_ = out.discard()
+				f.removeStreamLater(name, true, out.generation)
+				return err
+			}
+			f.removeStreamLater(name, false, out.generation)
+			return nil
+		}, func() {
 			_ = out.discard()
-			// Named, not ctx.Err(). worker.abort drops the attempt from held
-			// before it cancels the context, so a handler that reaches this
-			// line in that window sees no lease and a nil ctx.Err() — and a
-			// nil error out of here is a handler that succeeded. It is caught
-			// today only because worker.run re-checks the fence and rewrites
-			// the outcome, which is a second file deciding what this one
-			// already knows.
-			return nil, &Error{Code: ErrLeaseLost.Code,
-				Message: "fabric: lease lost while streaming " + name}
-		}
-		if err := out.Close(); err != nil {
+			f.removeStreamLater(name, true, out.generation)
+		}); err != nil {
+			_ = out.discard()
+			f.removeStreamLater(name, true, out.generation)
 			return nil, err
 		}
-		f.removeStreamLater(name)
 		// The result is the stream; the Complete carries nothing but the fact
 		// that the producer finished, which is what Await returns.
 		return nil, nil

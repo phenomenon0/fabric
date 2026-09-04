@@ -136,7 +136,7 @@ func drainingIn(t *testing.T, f *fx, id string) bool {
 		t.Fatalf("workers: %v", err)
 	}
 	for _, w := range ws {
-		if w.ID == id {
+		if w.ID == testWorkerID(id) {
 			return w.Draining
 		}
 	}

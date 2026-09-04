@@ -1,0 +1,598 @@
+// Package halgw puts the iPad fleet, the Pi and the CC3000e camera on the
+// fabric through host/halgw — the HAL that ipad-lab already fields.
+//
+// It is deliberately not a second fleet client. halgw owns the three
+// transports (nodehald :7473 framed JSON, noderender :7474 with its hello
+// door, vizvim over a unix socket), the connection pool, the at-most-once
+// delivery rule and the error taxonomy; re-deriving any of that here would be
+// a second answer to "did that verb run", which is the one question a physical
+// device cannot be asked twice.
+//
+// # Three capabilities, not forty
+//
+// §14's gate is evaluated per capability NAME, and the Command lane dispatches
+// on the name alone (worker.onCmd: "any instance of the name that needs a
+// human gates the name"). One `device.call` would therefore put `time.now`
+// behind the same human as `system.reboot`; one capability per verb would put
+// ~60 names on every heartbeat for a fleet of five endpoints. So the split is
+// by what §14 actually reads — risk and side effect:
+//
+//	device.query    read-only, idempotent          time.now, *.status, apps.list, ping
+//	device.command  reversible external effect     display.setBrightness, media.play, ptz
+//	device.admin    destructive or lease-touching  system.reboot, apps.kill, lease.steal
+//
+// device.admin is gated by §14, which is not the same as unusable. On the task
+// lane the human-in-the-loop path is already complete: Submit returns `blocked`
+// with APPROVAL_REQUIRED and dispatches nothing, fabric.Resume releases it, and
+// Idempotent:false means an interrupted attempt re-parks rather than re-running.
+// So system.reboot IS runnable today, with a human between the plan and the
+// hardware, which is exactly what §14 is for.
+//
+// The Command lane (Do) is the half that has no approval path and answers
+// BLOCKED. A caller that wants an admin verb uses Submit + Resume.
+//
+// A verb this package does not know lands on device.admin, and every handler
+// refuses a method that is not on its own lane — otherwise naming
+// `system.reboot` in a device.query request would walk straight around the gate.
+//
+// # Identity is the name, the node is an attribute (Invariant VI)
+//
+// ipad-lab routes by hostname: `ipad-b` IS the address. The fabric does not
+// have hostnames in capability identity, so everything that made a particular
+// pad the right one survives as advert attrs — `node`, `endpoint`, `kind`,
+// `service`, plus whatever Config.Attrs carries (`role=reference`,
+// `bias.media=-430ms`, `orientation=portrait_upside_down`). A caller still
+// pins one pad; it pins the property, through §8's own filter, and a pad that
+// is swapped for another with the same property keeps working.
+//
+// # The epoch fence (research/08 §4)
+//
+// The renderer has a per-process boot_id and the host has a lease_epoch, but
+// the device carries no epoch on the wire: a verb planned before a reboot will
+// happily execute after it, against a process that has forgotten every asset,
+// lease and scene it was promised. The fabric half of the fence is here — a
+// request may carry `boot_id`, and the call is refused with LEASE_LOST before
+// dispatch if the endpoint's boot_id has moved. Every reply carries the
+// current boot_id, so a caller reads it once and fences everything after.
+// Fencing is opt-in; reading the fence back is not. A successful call always
+// costs one extra /describe so the reply can carry a boot_id, because a caller
+// has to read the fence somewhere before it can send one. That hop is loopback
+// to halgw, which caches its description on (boot_id, build) rather than a TTL,
+// so it is not a probe of the device. A fenced call re-uses the boot_id it just
+// verified instead of asking twice.
+package halgw
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/phenomenon0/fabric"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+// The three lanes. Exported because a caller has to name one in Do/Submit and
+// a typo is otherwise a NO_WORKER with nothing to read.
+const (
+	CapQuery   = "device.query"
+	CapCommand = "device.command"
+	CapAdmin   = "device.admin"
+)
+
+const (
+	// defaultURL is halgw's own bind: loopback only, never 0.0.0.0.
+	defaultURL = "http://127.0.0.1:7476"
+	// refreshEvery re-probes the roster. A pad that joins a mesh cell drops off
+	// the network for the length of the session (Invariant XIII), so an advert
+	// that is never re-published routes work to a device that is provably not
+	// there.
+	refreshEvery = 30 * time.Second
+	// callTimeout is the advertised ceiling on one verb. halgw computes its own
+	// per-method timeout and clamps ours; this bounds the HTTP hop around it,
+	// with room for media.stage's base64 upload.
+	callTimeout = 3 * time.Minute
+	// cpuMilli is nominal. The real exclusion is per-endpoint and halgw already
+	// holds it (one pooled socket under a lock per endpoint), so a reservation
+	// here would be a second, weaker copy of a serialization that already
+	// works. It is not zero so that a wedged fleet still consumes something
+	// visible in §8.3's ledger.
+	cpuMilli = 50
+)
+
+// Config is what Register needs that it cannot read off the fabric.
+type Config struct {
+	URL   string // halgw base URL; default defaultURL
+	Token string // X-Fleet-Token; default: ~/.config/fleethub.token
+	HTTP  *http.Client
+	Log   *slog.Logger
+	// Attrs adds advert attributes per endpoint or per node — the Invariant VI
+	// seam. Keys are matched against both the node id ("ipad-e") and the full
+	// endpoint ("hal://fleet/ipad-e/render"), node first, so a fact about the
+	// hardware ("bias.media") is stated once and reaches both its doors.
+	Attrs map[string]map[string]string
+	// Refresh overrides refreshEvery. Tests set it; nothing else should.
+	Refresh time.Duration
+}
+
+// Register advertises the three lanes for every endpoint halgw can currently
+// reach, and keeps that set honest on a ticker.
+//
+// ctx is the lifetime of the ticker, following adapters/llamaswap: an adapter
+// still probing a fleet after its fabric is closed is a goroutine leak in every
+// test that registers one.
+//
+// An unreachable fleet is a warning, not a refusal — the pads are mobile by
+// design and the ticker corrects the advert within Refresh of one coming back.
+func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
+	a, err := newAdapter(f, cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := a.refresh(ctx); err != nil {
+		a.log.Warn("fabric/halgw: fleet unknown at register", "url", a.cfg.URL, "err", err)
+	}
+	if err := a.provide(); err != nil {
+		return err
+	}
+	go a.poll(ctx)
+	return nil
+}
+
+type endpoint struct {
+	Name    string `json:"endpoint"`
+	Kind    string `json:"kind"`
+	Node    string `json:"node"`
+	Service string `json:"service"`
+	// Reachable is halgw's own liveness probe, not ours: it is the one place
+	// allowed to send a verb twice, and duplicating it here would be a second
+	// probe of the same door on a different schedule.
+	Reachable bool `json:"reachable"`
+}
+
+type adapter struct {
+	f   *fabric.Fabric
+	cfg Config
+	log *slog.Logger
+
+	// mu guards eps and fails: poll writes them on the ticker while every
+	// placed handler reads the roster.
+	mu sync.Mutex
+	// eps is the last reachable roster, sorted by name so refresh can compare
+	// it with slices.Equal — an unsorted list makes "changed" true on every
+	// tick and republishes the whole advert for a fleet that never moved.
+	eps []endpoint
+	// fails counts consecutive /list failures. See probeGiveUp.
+	fails int
+}
+
+// probeGiveUp is how many consecutive failed roster reads make this adapter
+// stop believing its own last answer, matching adapters/llamaswap. Three at
+// refreshEvery is 90 s. Keeping the roster across a restart of halgw is worth
+// it — it is a loopback process and comes back fast — but keeping it forever
+// means a fleet that has been off the network all afternoon still looks placed.
+const probeGiveUp = 3
+
+// onRoster reports whether ep is somewhere this adapter currently believes it
+// can reach. False for every endpoint once the roster has been given up on.
+func (a *adapter) onRoster(ep string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.ContainsFunc(a.eps, func(e endpoint) bool { return e.Name == ep })
+}
+
+func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
+	if cfg.URL == "" {
+		cfg.URL = defaultURL
+	}
+	cfg.URL = strings.TrimSuffix(cfg.URL, "/")
+	if cfg.Token == "" {
+		b, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "fleethub.token"))
+		if err != nil {
+			return nil, &fabric.Error{Code: fabric.ErrUnauthorized.Code,
+				Message: "fabric/halgw: no token: " + err.Error(),
+				Hint:    "set Config.Token, or run host/hub/fleethub.py once to mint ~/.config/fleethub.token"}
+		}
+		cfg.Token = strings.TrimSpace(string(b))
+	}
+	if cfg.HTTP == nil {
+		// Not http.DefaultClient: a wedged pad behind a wedged halgw would
+		// otherwise hold a fabric worker slot with no deadline of its own.
+		cfg.HTTP = &http.Client{Timeout: callTimeout}
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.Refresh <= 0 {
+		cfg.Refresh = refreshEvery
+	}
+	return &adapter{f: f, cfg: cfg, log: cfg.Log}, nil
+}
+
+// ---- roster --------------------------------------------------------------
+
+// refresh re-reads GET /list and reports whether the reachable set moved.
+func (a *adapter) refresh(ctx context.Context) (bool, error) {
+	var out struct {
+		Endpoints []endpoint `json:"endpoints"`
+	}
+	if err := a.get(ctx, "/list", &out); err != nil {
+		return false, err
+	}
+	eps := make([]endpoint, 0, len(out.Endpoints))
+	for _, e := range out.Endpoints {
+		if e.Reachable && e.Name != "" {
+			eps = append(eps, e)
+		}
+	}
+	slices.SortFunc(eps, func(x, y endpoint) int { return strings.Compare(x.Name, y.Name) })
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fails = 0
+	if slices.Equal(eps, a.eps) {
+		return false, nil
+	}
+	a.eps = eps
+	return true, nil
+}
+
+// probeFailed records one failed roster read and reports whether the advert has
+// to be republished because of it. fabric has no retract and ProvideAll refuses
+// an empty set, so dropping the roster cannot take the advert off the wire —
+// what it does is make onRoster refuse, which is the half that actually keeps a
+// task off a fleet that is not there.
+func (a *adapter) probeFailed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fails++
+	if a.fails < probeGiveUp || len(a.eps) == 0 {
+		return false
+	}
+	a.eps = nil
+	return true
+}
+
+func (a *adapter) poll(ctx context.Context) {
+	t := time.NewTicker(a.cfg.Refresh)
+	defer t.Stop()
+	pending := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			changed, err := a.refresh(ctx)
+			if err != nil {
+				a.log.Warn("fabric/halgw: roster", "url", a.cfg.URL, "err", err)
+				changed = a.probeFailed()
+			}
+			if !changed && !pending {
+				continue
+			}
+			// A failed publish leaves the previous roster claim on the wire, so
+			// the republish is owed until it lands.
+			pending = a.provide() != nil
+		}
+	}
+}
+
+// attrs is one advert instance: what §8 filters and scores on.
+func (a *adapter) attrs(e endpoint) map[string]string {
+	m := map[string]string{"endpoint": e.Name, "kind": e.Kind}
+	if e.Node != "" {
+		m["node"] = e.Node
+	}
+	if e.Service != "" {
+		m["service"] = e.Service
+	}
+	// Node first, endpoint second: a fact about the hardware reaches both of
+	// that pad's doors, and a fact about one door still wins on that door.
+	maps.Copy(m, a.cfg.Attrs[e.Node])
+	maps.Copy(m, a.cfg.Attrs[e.Name])
+	return m
+}
+
+// provide publishes all three lanes. Every lane advertises every endpoint:
+// which verbs a given door actually has is hal_describe's answer and changes
+// with firmware, so encoding it in the advert would be a promise this package
+// cannot keep across a reboot. A verb the device does not have comes back
+// NOT_FOUND from the device itself, which is the honest source.
+func (a *adapter) provide() error {
+	a.mu.Lock()
+	eps := slices.Clone(a.eps)
+	a.mu.Unlock()
+	// Not fatal: the pads are mobile by design and poll corrects this within
+	// Refresh of one coming back. But it is the one state where this adapter is
+	// registered, healthy and advertising nothing at all, and saying so is the
+	// whole difference between that and a worker that heartbeats forever and is
+	// never placed on. cmd/fabric-worker's pick refuses exactly this shape at
+	// the flag and cannot catch it here: the flag resolved fine, and what is
+	// empty is the fleet.
+	if len(eps) == 0 {
+		a.log.Warn("fabric/halgw: no endpoint is reachable; advertising nothing",
+			"url", a.cfg.URL, "hint", "the worker is healthy and serves none of the three device lanes")
+	}
+	for _, lane := range []struct {
+		name       string
+		risk       fabric.Risk
+		side       fabric.SideEffect
+		idempotent bool
+	}{
+		// Idempotent only on the read lane. Invariant XII: a lost lease may
+		// re-run a query, and must never re-run apps.launch or ptz.
+		{CapQuery, fabric.RiskReadOnly, fabric.SideEffectNone, true},
+		{CapCommand, fabric.RiskMediumWrite, fabric.SideEffectExternal, false},
+		{CapAdmin, fabric.RiskDangerous, fabric.SideEffectDestructive, false},
+	} {
+		caps := make([]fabric.Capability, 0, len(eps))
+		for _, e := range eps {
+			caps = append(caps, fabric.Capability{
+				Name:       lane.name,
+				Attrs:      a.attrs(e),
+				Requires:   fabric.Resources{"cpu_milli": cpuMilli},
+				Idempotent: lane.idempotent,
+				Risk:       lane.risk,
+				SideEffect: lane.side,
+				Timeout:    callTimeout,
+			})
+		}
+		if len(caps) == 0 {
+			// ProvideAll refuses an empty set, and it is right to: an advert
+			// with no instance is not "nothing reachable", it is a capability
+			// nobody can be placed on. With no fleet there is nothing to say.
+			continue
+		}
+		if err := fabric.ProvideAll(a.f, caps, a.handler(lane.name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- the handler ---------------------------------------------------------
+
+func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (*structpb.Struct, error) {
+	return func(ctx context.Context, in *structpb.Struct) (*structpb.Struct, error) {
+		var fenced string // the boot_id this call was checked against, if any
+		fields := in.GetFields()
+		method := fields["method"].GetStringValue()
+		if method == "" {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "method",
+				Message: "fabric/halgw: " + lane + " needs a method"}
+		}
+		// The lane check is the gate, not decoration. §14 classifies a NAME, so
+		// a request that could name system.reboot on device.query would be a
+		// hole straight through the approval gate.
+		if got := LaneOf(method); got != lane {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "method",
+				Message: "fabric/halgw: " + method + " is not on " + lane,
+				Hint:    "it is classified " + got}
+		}
+		// Placed is §8's chosen instance on the task lane and nil on the
+		// Command lane, where nothing was reserved and the caller must address
+		// the endpoint itself.
+		//
+		// If both name an endpoint and they disagree, refuse. Preferring either
+		// one silently is worse than failing: §8 booked the resources on the
+		// placed pad, the caller wrote the request against its own, and media.play
+		// landing on the wrong glass is not a thing that reports itself.
+		ep, asked := fabric.Placed(ctx)["endpoint"], fields["endpoint"].GetStringValue()
+		if ep != "" && asked != "" && ep != asked {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "endpoint",
+				Message: "fabric/halgw: placed on " + ep + " but the request names " + asked,
+				Hint:    "drop the endpoint field and pin with fabric.Attr(\"node\", …), or Do it on the Command lane"}
+		}
+		if ep == "" {
+			ep = asked
+		}
+		if ep == "" {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "endpoint",
+				Message: "fabric/halgw: no endpoint",
+				Hint:    "name one in the request, or place with fabric.Attr(\"node\", …)"}
+		}
+
+		// A roster this adapter no longer believes in is a refusal, not a
+		// three-minute HTTP timeout. fabric has no retract, so a dead halgw
+		// leaves the last advert on the wire until this process exits; this is
+		// where that advert stops being taken at its word.
+		if !a.onRoster(ep) {
+			return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+				Message: "fabric/halgw: " + ep + " is not on the reachable roster",
+				Hint:    "halgw's /list no longer reports it; the advert is stale until the next refresh"}
+		}
+
+		if want := fields["boot_id"].GetStringValue(); want != "" {
+			got, err := a.bootID(ctx, ep)
+			if err != nil {
+				return nil, err
+			}
+			if got != want {
+				// Before dispatch, deliberately: the point of the fence is that
+				// the verb does not reach a process that has forgotten what it
+				// was promised.
+				return nil, &fabric.Error{Code: fabric.ErrLeaseLost.Code, Field: "boot_id",
+					Message: fmt.Sprintf("fabric/halgw: %s rebooted: boot_id %s, not %s", ep, got, want),
+					Hint:    "re-stage assets and re-acquire the scene; the reply's boot_id is the new fence"}
+			}
+			fenced = want
+		}
+
+		body := map[string]any{"endpoint": ep, "method": method}
+		if args := fields["args"].GetStructValue(); args != nil {
+			body["args"] = args.AsMap()
+		}
+		if ms := fields["timeout_ms"].GetNumberValue(); ms > 0 {
+			body["timeout_ms"] = int64(ms)
+		}
+		var res struct {
+			OK     bool           `json:"ok"`
+			MS     float64        `json:"ms"`
+			Result map[string]any `json:"result"`
+			Error  halErr         `json:"error"`
+		}
+		if err := a.post(ctx, "/call", body, &res); err != nil {
+			return nil, err
+		}
+		if !res.OK {
+			return nil, res.Error.toFabric(lane, ep+" "+method)
+		}
+		out := map[string]any{"endpoint": ep, "method": method, "ms": res.MS}
+		if res.Result != nil {
+			out["result"] = res.Result
+		}
+		// A fenced call already read and verified this; asking again would be a
+		// second round trip for an answer that cannot have changed without the
+		// call itself having failed.
+		if fenced != "" {
+			out["boot_id"] = fenced
+		} else if id, err := a.bootID(ctx, ep); err == nil && id != "" {
+			// Best effort: the call succeeded, and failing it now because the
+			// device would not restate its boot_id would throw away work that
+			// already happened on hardware.
+			out["boot_id"] = id
+		}
+		return structpb.NewStruct(out)
+	}
+}
+
+// bootID is the fence's reading. halgw caches its description on
+// (boot_id, build) rather than a TTL, so this is a loopback round trip and not
+// a probe of the device on every call.
+func (a *adapter) bootID(ctx context.Context, ep string) (string, error) {
+	var out struct {
+		BootID string `json:"boot_id"`
+		Error  halErr `json:"error"`
+	}
+	if err := a.post(ctx, "/describe", map[string]any{"endpoint": ep}, &out); err != nil {
+		return "", err
+	}
+	if out.Error.Category != "" {
+		return "", out.Error.toFabric(CapQuery, "describe "+ep)
+	}
+	return out.BootID, nil
+}
+
+// ---- errors --------------------------------------------------------------
+
+// halErr is host/halgw/halgw.py's classify() shape, the one error form every
+// transport in that fleet is folded into.
+type halErr struct {
+	Category  string `json:"category"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Holder    string `json:"holder"`
+	Source    string `json:"source"`
+	Code      int    `json:"code"`
+}
+
+// toFabric maps halgw's five categories onto §4.2's thirteen codes. Invariant
+// VIII: a device failure is never a bare string, it says which of the thirteen
+// it is.
+//
+// The lane is an argument because of the one row that depends on it. A
+// transient failure of a READ may be retried; a transient failure of a COMMAND
+// may not, because at-most-once means a timeout is indistinguishable from a
+// slow success and the retry would run apps.launch twice (Invariant XII). That
+// is INTERRUPTED_NON_IDEMPOTENT, which is exactly what §5.3 calls it.
+func (e halErr) toFabric(lane, what string) error {
+	msg := "fabric/halgw: " + what + ": " + e.Message
+	switch e.Category {
+	case "unsupported", "not_found":
+		return &fabric.Error{Code: fabric.ErrNotFound.Code, Message: msg,
+			Hint: "hal_describe lists what this firmware actually has"}
+	case "denied":
+		return &fabric.Error{Code: fabric.ErrUnauthorized.Code, Message: msg}
+	case "busy":
+		// halgw holds no leases on purpose: fleethub owns the presentation
+		// lease on every pad and renews it. "lease held by fleethub" is the
+		// intended answer, not a fault, so it maps to the lease code with the
+		// holder named rather than to a generic failure.
+		h := e.Holder
+		if h == "" {
+			h = "an unnamed controller"
+		}
+		return &fabric.Error{Code: fabric.ErrLeaseLost.Code, Message: msg,
+			Hint: "held by " + h + "; halgw never steals a lease"}
+	case "transient":
+		if lane == CapQuery {
+			return &fabric.Error{Code: fabric.ErrTimeout.Code, Retryable: true, Message: msg}
+		}
+		return &fabric.Error{Code: fabric.ErrInterruptedNonIdempotent.Code, Message: msg,
+			Hint: "at-most-once: a timeout cannot be told from a slow success, so this is not re-sent"}
+	default:
+		// §4.2 names SCHEMA_MISMATCH as what a failure outside the thirteen
+		// decodes to. A device that rejected its arguments is literally that;
+		// one that failed for its own reason keeps its own words in Message.
+		return &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Message: msg,
+			Hint: "device category " + e.Category}
+	}
+}
+
+// ---- transport -----------------------------------------------------------
+
+func (a *adapter) get(ctx context.Context, path string, out any) error {
+	// allow502 is false here on purpose. 502 is how halgw returns a classify()
+	// result for ONE endpoint; on /list it means the gateway itself is broken,
+	// and decoding that body would turn a broken gateway into "fleet empty" —
+	// a silent, total, plausible-looking outage.
+	return a.do(ctx, http.MethodGet, path, nil, out, false)
+}
+
+func (a *adapter) post(ctx context.Context, path string, body, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Message: "fabric/halgw: " + err.Error()}
+	}
+	return a.do(ctx, http.MethodPost, path, b, out, true)
+}
+
+// do treats halgw's own 502 as a normal answer: it is how classify() reaches
+// the caller, and the body is the error taxonomy this package exists to map.
+func (a *adapter) do(ctx context.Context, method, path string, body []byte, out any, allow502 bool) error {
+	// A nil body must stay a nil io.Reader: a typed-nil *bytes.Reader in the
+	// interface makes net/http send Content-Length: 0 on the GET.
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	rc, err := http.NewRequestWithContext(ctx, method, a.cfg.URL+path, r)
+	if err != nil {
+		return &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Message: "fabric/halgw: " + err.Error()}
+	}
+	if body != nil {
+		rc.Header.Set("Content-Type", "application/json")
+	}
+	rc.Header.Set("X-Fleet-Token", a.cfg.Token)
+	resp, err := a.cfg.HTTP.Do(rc)
+	if err != nil {
+		// halgw is not up. Retryable: it is a loopback systemd-ish process, not
+		// the fleet, so nothing on hardware was touched by this failure.
+		return &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
+			Message: "fabric/halgw: " + method + " " + path + ": " + err.Error(),
+			Hint:    "is host/halgw/halgw.py listening on " + a.cfg.URL + "?"}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return &fabric.Error{Code: fabric.ErrUnauthorized.Code,
+			Message: "fabric/halgw: " + resp.Status, Hint: "X-Fleet-Token does not match halgw's"}
+	}
+	if resp.StatusCode != http.StatusOK && !(allow502 && resp.StatusCode == http.StatusBadGateway) {
+		return &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+			Message: "fabric/halgw: " + method + " " + path + ": " + resp.Status}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+			Message: "fabric/halgw: undecodable reply from " + path + ": " + err.Error()}
+	}
+	return nil
+}

@@ -112,6 +112,13 @@ func TestOneDeadNodeIsChargedOnceForEveryLeaseItWasHolding(t *testing.T) {
 		bad.waitDone()
 	}
 	bad.hold()
+	// Placement takes the conservative minimum of the ledger's free capacity
+	// and what the node last advertised (place.go's conservativeFree). A's last
+	// advert was sent with four handlers in flight, so without a fresh one it
+	// looks full and drops out of the running for a reason that is not
+	// quarantine.
+	bad.heartbeat()
+	good.heartbeat()
 
 	f.submit("after", true, 3)
 	f.cycle()

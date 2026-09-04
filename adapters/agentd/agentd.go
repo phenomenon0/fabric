@@ -105,6 +105,7 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		if err != nil {
 			return nil, err
 		}
+		defer ws.close()
 
 		// C.3 secrets vault: a second pool over the coordinator ledger when
 		// this node can reach it and the attempt may need it — a keyed fresh
@@ -129,9 +130,7 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 			if err != nil {
 				return nil, err
 			}
-			return &fabricv0.RunReply{
-				Summary: res.Output, Steps: uint32(res.StepsUsed), Status: statusOf(res),
-			}, nil
+			return runReply(res), nil
 		}
 
 		// Fresh start. A keyed run stores its key in the vault BEFORE the loop
@@ -149,7 +148,7 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 			}
 		}
 		loop, err := facade.NewAgentLoop(facade.AgentLoopConfig{
-			WorkspaceRoot: cfg.WorkspaceRoot,
+			WorkspaceRoot: ws.root,
 			LLM: facade.LLMClientConfig{
 				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey, Timeout: 60 * time.Second,
 			},
@@ -176,12 +175,8 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 			return nil, err
 		}
 		log.Info("agentd run", "task", taskID, "success", res.Success,
-			"steps", res.StepsUsed, "tools", res.ToolsCalled, "error", res.Error)
-		return &fabricv0.RunReply{
-			Summary: res.Output,
-			Steps:   uint32(res.StepsUsed),
-			Status:  statusOf(res),
-		}, nil
+			"steps", res.StepsUsed, "tools", res.ToolsCalled, "error", redactJournalText(res.Error))
+		return runReply(res), nil
 	})
 }
 
@@ -267,7 +262,7 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, ws *works
 			}
 		}
 		loop, err := facade.NewAgentLoop(facade.AgentLoopConfig{
-			WorkspaceRoot: cfg.WorkspaceRoot,
+			WorkspaceRoot: ws.root,
 			LLM: facade.LLMClientConfig{
 				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey, Timeout: 60 * time.Second,
 			},
@@ -322,8 +317,19 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, ws *works
 		return nil, fmt.Errorf("agentd: resume of %s produced no result (parked for review?)", taskID)
 	}
 	log.Info("agentd resume", "task", taskID, "success", final.Success,
-		"steps", final.StepsUsed, "tools", final.ToolsCalled, "error", final.Error)
+		"steps", final.StepsUsed, "tools", final.ToolsCalled, "error", redactJournalText(final.Error))
 	return final, nil
+}
+
+// runReply is an egress boundary as well as the ledger is a persistence
+// boundary. A completed tool/LLM transcript can surface in Output, so never
+// re-publish the in-memory unredacted value on the capability reply.
+func runReply(res *facade.RunResult) *fabricv0.RunReply {
+	return &fabricv0.RunReply{
+		Summary: redactJournalText(res.Output),
+		Steps:   uint32(res.StepsUsed),
+		Status:  statusOf(res),
+	}
 }
 
 // restoreRunSecret is the C.3 vault half of a resume (agentd's server does

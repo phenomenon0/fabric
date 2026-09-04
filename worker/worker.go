@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/capcontract"
+	"github.com/phenomenon0/fabric/internal/journal"
+	"github.com/phenomenon0/fabric/internal/protocol"
 	"github.com/phenomenon0/fabric/internal/telemetry"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
@@ -47,7 +51,21 @@ const (
 
 // Handler runs one task. ctx is cancelled when the lease is lost, which is the
 // only way the fabric can stop work that is about to be rejected anyway.
+//
+// A handler must not synchronously call Worker.Close (or Fabric.Close when it
+// owns this worker): Close waits for in-flight handlers and callbacks, so doing
+// that would make the handler wait for itself. Arrange shutdown from another
+// goroutine after the handler returns instead.
 type Handler func(ctx context.Context, req []byte) ([]byte, error)
+
+var (
+	// ErrAlreadyServing means Serve was called while this worker was already
+	// starting or serving. A Worker has one subscription/heartbeat lifecycle.
+	ErrAlreadyServing = errors.New("fabric/worker: already serving")
+	// ErrWorkerClosed means Serve or a late dynamic registration lost a race
+	// with Close. A closed Worker cannot be restarted.
+	ErrWorkerClosed = errors.New("fabric/worker: closed")
+)
 
 // callIDKey carries the id of the call a handler is running under. A streaming
 // capability (§4's ProvideStream) publishes on a subject derived from it, and
@@ -114,6 +132,13 @@ type costSink struct {
 // A no-op outside a task attempt. A Command has no task row, so there is no
 // queue window to correct.
 func ReportCost(ctx context.Context, micro int64) {
+	// The coordinator rejects a negative cost on Complete. Ignore it here so a
+	// malformed adapter report cannot turn an otherwise successful task into a
+	// stranded row; the estimate remains in force. Zero is valid and still
+	// records an explicit correction.
+	if micro < 0 {
+		return
+	}
 	s, _ := ctx.Value(costKey{}).(*costSink)
 	if s == nil {
 		return
@@ -147,13 +172,10 @@ type workerKey struct{}
 // Holds reports whether the worker running this attempt still owns its lease at
 // the epoch the handler was started with.
 //
-// It exists for §12's stream lane, which is the one worker-originated write
-// with no fenced statement behind it: a handler that returns normally in the
-// window between losing its lease and being cancelled would publish the
-// end-of-stream frame, and a receiver turns that into io.EOF — handing the
-// caller the *losing* attempt's prefix as a complete transcript while the
-// winner's frames are dropped. §5.3's Temporal rule, one level down: check the
-// fence before the write, not after it.
+// It remains useful to handlers that must avoid non-terminal work after a
+// fence is lost. Irreversible terminal effects must instead use
+// RegisterPostCommit: a local Holds check cannot close the race between that
+// check and the coordinator's fenced Complete decision.
 //
 // True on a lane with no lease (a Command) and for any context this package did
 // not build: the question is whether a fence has been taken away, and a call
@@ -165,6 +187,78 @@ func Holds(ctx context.Context) bool {
 		return true
 	}
 	return w.holds(id, CallEpoch(ctx))
+}
+
+// postCommitKey carries one task attempt's deferred terminal action. It is not
+// present on the Command lane: Commands have no coordinator commit/fence ACK
+// after their handler returns.
+type postCommitKey struct{}
+
+type postCommitHook struct {
+	mu         sync.Mutex
+	commit     func() error
+	abort      func()
+	registered bool
+	settled    bool
+}
+
+// RegisterPostCommit defers commit until the coordinator has ACKed this
+// attempt's successful fenced Complete. abort runs instead on every other exit
+// after registration, including handler/result failure, lost authority, or a
+// refused Complete. Exactly one hook may be registered per task attempt.
+//
+// A Command has no fenced Complete phase and returns a coded error. Neither
+// callback may synchronously call Worker.Close: both run while this attempt is
+// still in the worker task wait group.
+func RegisterPostCommit(ctx context.Context, commit func() error, abort func()) error {
+	if commit == nil {
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.RegisterPostCommit: nil commit hook"}}
+	}
+	hook, _ := ctx.Value(postCommitKey{}).(*postCommitHook)
+	if hook == nil || CallEpoch(ctx) == 0 {
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.RegisterPostCommit: command lane has no fenced commit"}}
+	}
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	switch {
+	case hook.settled:
+		return &RemoteError{E: &fabricv0.Error{Code: "LEASE_LOST", Retryable: true,
+			Message: "worker.RegisterPostCommit: attempt has already ended"}}
+	case hook.registered:
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.RegisterPostCommit: attempt already has a post-commit hook"}}
+	default:
+		hook.commit = commit
+		hook.abort = abort
+		hook.registered = true
+		return nil
+	}
+}
+
+func (h *postCommitHook) finish(committed bool) error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	if h.settled {
+		h.mu.Unlock()
+		return nil
+	}
+	h.settled = true
+	commit, abort, registered := h.commit, h.abort, h.registered
+	h.mu.Unlock()
+	if !registered {
+		return nil
+	}
+	if committed {
+		return commit()
+	}
+	if abort != nil {
+		abort()
+	}
+	return nil
 }
 
 // RemoteError is a §4.2 error that came back from the coordinator. The root
@@ -210,8 +304,12 @@ type Config struct {
 	Interval time.Duration
 	Now      func() time.Time
 	Log      *slog.Logger
-	// OnDone fires after a task's Complete has been sent, with the error the
-	// coordinator answered with. It is the test's join point and the adapter's
+	// OnDone fires after a task's Complete has been sent and all local authority,
+	// ledger, concurrency, and task wait-group bookkeeping has been released,
+	// with the error the coordinator answered with. It may call Worker.Close (or
+	// the owning Fabric.Close) synchronously without waiting for itself. Close
+	// consequently does not wait for an OnDone callback that starts after the
+	// task leaves the wait group. It is the test's join point and the adapter's
 	// place to log.
 	OnDone func(task string, err error)
 	// StallTimeout bounds how long an attempt may hold its lease without
@@ -232,6 +330,7 @@ type Config struct {
 
 type Worker struct {
 	cfg    Config
+	cfgErr error
 	ledger *Ledger
 	log    *slog.Logger
 	now    func() time.Time
@@ -242,8 +341,7 @@ type Worker struct {
 	// current is precisely the split-brain the epoch exists to survive.
 	coordEpoch atomic.Uint64
 
-	mu      sync.Mutex
-	serving bool
+	mu sync.Mutex
 	// draining is §6's advertised drain, set by Drain and cleared by nothing:
 	// a worker that has decided to go away does not change its mind, it exits.
 	draining bool
@@ -251,11 +349,35 @@ type Worker struct {
 	hs       map[string]Handler
 	held     map[string]*attempt
 	cmds     map[string]bus.Sub
+	// executionMu/executing are the one worker-wide handler gate shared by tasks
+	// and Commands. Commands have no task row or resource reservation, but they
+	// still consume the same advertised MaxConcurrency as leased work.
+	executionMu sync.Mutex
+	executing   uint32
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	subs   []bus.Sub
-	wg     sync.WaitGroup
+	ctx context.Context
+	wg  sync.WaitGroup
+
+	// lifeMu protects the complete Serve/Close transition, the subscriptions,
+	// and the callback/bind wait groups. A bus can dispatch a callback or finish
+	// a dynamic Register concurrently with Close; both have to enter through a
+	// counted gate before Close flips closing, otherwise they could Add after a
+	// Wait or install a subscription after Close's snapshot.
+	lifeMu    sync.Mutex
+	starting  bool
+	serving   bool
+	closing   bool
+	closed    bool
+	cancel    context.CancelFunc
+	subs      []bus.Sub
+	startDone chan struct{}
+	closeDone chan struct{}
+	callbacks sync.WaitGroup
+	binds     sync.WaitGroup
+	// admission serializes the assignment admission/start section with Close.
+	// Once Close owns this mutex, no callback can reserve capacity or launch a
+	// handler after the closing transition.
+	admission sync.Mutex
 }
 
 type attempt struct {
@@ -273,6 +395,15 @@ type attempt struct {
 	// It is not the last renew — renew is a timer, and a timer says the process
 	// is scheduled, not that the work is moving. Config.StallTimeout reads this.
 	advanced time.Time
+	// deadline is the capability's own execution timeout. Unlike the lease,
+	// renewals must never extend it; otherwise a handler that ignores ctx.Done
+	// can occupy a worker forever while RenewAll keeps refreshing its lease.
+	deadline    time.Time
+	replyFp     []byte
+	replyType   string
+	stopTimeout func() bool
+	timedOut    atomic.Bool
+	postCommit  *postCommitHook
 }
 
 func New(cfg Config) *Worker {
@@ -285,9 +416,59 @@ func New(cfg Config) *Worker {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Worker{
-		cfg: cfg, ledger: NewLedger(cfg.Total), log: cfg.Log, now: cfg.Now,
+	w := &Worker{
+		cfg: cfg, cfgErr: validateConfig(cfg), ledger: NewLedger(cfg.Total), log: cfg.Log, now: cfg.Now,
 		hs: map[string]Handler{}, held: map[string]*attempt{}, cmds: map[string]bus.Sub{},
+		closeDone: make(chan struct{}),
+	}
+	return w
+}
+
+// validateConfig runs in New and its result is returned synchronously by
+// Serve, before a subject or heartbeat is created. New predates error-returning
+// construction, so retaining the validation result preserves that API without
+// turning bad identity into a delayed transport failure.
+func validateConfig(cfg Config) error {
+	if nilBus(cfg.Bus) {
+		return errors.New("fabric/worker: Bus is nil")
+	}
+	for _, token := range []struct {
+		what  string
+		value string
+	}{
+		{"worker cell", cfg.Cell},
+		{"worker node", cfg.Node},
+		{"worker boot ID", cfg.BootID},
+		{"worker ID", cfg.ID},
+	} {
+		if err := bus.CheckToken(token.what, token.value); err != nil {
+			return fmt.Errorf("fabric/worker: invalid config: %w", err)
+		}
+	}
+	want := cfg.Node + "." + cfg.BootID
+	if cfg.ID != want {
+		return fmt.Errorf("fabric/worker: worker ID %q must equal node.boot_id %q", cfg.ID, want)
+	}
+	if cfg.MaxConcurrency == 0 {
+		return errors.New("fabric/worker: MaxConcurrency must be positive")
+	}
+	if cfg.MaxConcurrency > protocol.MaxRenewLeases {
+		return fmt.Errorf("fabric/worker: MaxConcurrency %d exceeds one renew batch (%d)",
+			cfg.MaxConcurrency, protocol.MaxRenewLeases)
+	}
+	return nil
+}
+
+func nilBus(b bus.Bus) bool {
+	if b == nil {
+		return true
+	}
+	v := reflect.ValueOf(b)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
 	}
 }
 
@@ -302,6 +483,9 @@ func (w *Worker) Ledger() *Ledger { return w.ledger }
 // so the only thing that can answer one is a subscriber on
 // fabric.<cell>.cmd.<name>.
 func (w *Worker) Register(c *fabricv0.Capability, h Handler) error {
+	if h == nil {
+		return errors.New("fabric/worker: nil handler")
+	}
 	return w.RegisterAll(c.GetName(), []*fabricv0.Capability{c}, h)
 }
 
@@ -325,11 +509,34 @@ func (w *Worker) Register(c *fabricv0.Capability, h Handler) error {
 // would append a second entry for the same model on every swap and the advert
 // would grow without bound.
 func (w *Worker) RegisterAll(name string, cs []*fabricv0.Capability, h Handler) error {
+	if h == nil {
+		return errors.New("fabric/worker: nil handler")
+	}
 	for _, c := range cs {
+		if c == nil {
+			return errors.New("fabric/worker: nil capability")
+		}
 		if c.GetName() != name {
 			return fmt.Errorf("fabric/worker: capability %q registered under name %q", c.GetName(), name)
 		}
 	}
+	// The command lane is addressed by name alone, so a command cannot safely
+	// select between instances with different wire contracts or timeouts. Attrs
+	// and Requires may differ (they are placement-instance data), but all
+	// instances behind one command subject must agree on the request/reply,
+	// idempotence and timeout contract.
+	for i := 1; i < len(cs); i++ {
+		if !sameCommandContract(cs[0], cs[i]) {
+			return fmt.Errorf("fabric/worker: capability instances %q disagree about request/reply contract, idempotence, or timeout", name)
+		}
+	}
+	clones := make([]*fabricv0.Capability, len(cs))
+	for i, c := range cs {
+		clones[i] = proto.Clone(c).(*fabricv0.Capability)
+	}
+	// Serialize capability replacement with assignment admission so an Assign
+	// is validated and started against one coherent advert generation.
+	w.admission.Lock()
 	w.mu.Lock()
 	kept := w.caps[:0:0]
 	for _, existing := range w.caps {
@@ -337,14 +544,18 @@ func (w *Worker) RegisterAll(name string, cs []*fabricv0.Capability, h Handler) 
 			kept = append(kept, existing)
 		}
 	}
-	w.caps = append(kept, cs...)
+	w.caps = append(kept, clones...)
 	w.hs[name] = h
-	bind := w.serving && w.cmds[name] == nil
 	w.mu.Unlock()
-	if !bind {
-		return nil
-	}
+	w.admission.Unlock()
+	// bindCmd performs both lifecycle and duplicate checks at the point it
+	// joins the counted bind set. Computing either here would leave a window in
+	// which Close could take its final subscription snapshot first.
 	return w.bindCmd(name)
+}
+
+func sameCommandContract(a, b *fabricv0.Capability) bool {
+	return capcontract.Equal(a, b)
 }
 
 // riskRank orders §14's first axis. The two-axis model is control-deck's, and
@@ -398,14 +609,67 @@ func NeedsApproval(risk, sideEffect string) bool {
 // bindCmd subscribes the Command lane with queue group <name>, so one Do
 // reaches exactly one provider of the capability (§9.2).
 //
-// ponytail: a Command takes no ledger reservation. §4 gives it no lease and no
-// queue, so there is nothing to fence a reservation against and nothing to
-// release it on a lost lease; MaxConcurrency is the transport's problem the day
-// commands need to be throttled.
+// A Command takes no resource-ledger reservation because §4 gives it no lease
+// or queue, but it shares the worker-wide MaxConcurrency gate with tasks. That
+// prevents the two lanes from each consuming the advertised limit at once.
 func (w *Worker) bindCmd(name string) error {
-	s, err := w.cfg.Bus.Subscribe(bus.SubjCmd(w.cfg.Cell, name), name, func(m bus.Msg) { w.onCmd(name, m) })
+	w.lifeMu.Lock()
+	if w.closing || w.closed {
+		w.lifeMu.Unlock()
+		return ErrWorkerClosed
+	}
+	if !w.serving {
+		w.lifeMu.Unlock()
+		return nil
+	}
+	w.mu.Lock()
+	bound := w.cmds[name] != nil
+	w.mu.Unlock()
+	if bound {
+		w.lifeMu.Unlock()
+		return nil
+	}
+	// Add while lifeMu still excludes Close. Once Close sets closing no new
+	// bind can Add, so waiting on binds below is safe.
+	w.binds.Add(1)
+	w.lifeMu.Unlock()
+	defer w.binds.Done()
+
+	s, at, err := w.subscribeCmd(name)
 	if err != nil {
 		return err
+	}
+
+	w.lifeMu.Lock()
+	if w.closing || w.closed || !w.serving {
+		w.lifeMu.Unlock()
+		s.Unsubscribe()
+		at.Unsubscribe()
+		return ErrWorkerClosed
+	}
+	w.mu.Lock()
+	if w.cmds[name] != nil {
+		w.mu.Unlock()
+		w.lifeMu.Unlock()
+		s.Unsubscribe()
+		at.Unsubscribe()
+		return nil
+	}
+	w.cmds[name] = s
+	w.subs = append(w.subs, s, at)
+	w.mu.Unlock()
+	w.lifeMu.Unlock()
+	return nil
+}
+
+// subscribeCmd creates both command-lane subscriptions without publishing
+// them into Worker state. Its caller either commits both or rolls both back.
+func (w *Worker) subscribeCmd(name string) (bus.Sub, bus.Sub, error) {
+	s, err := w.cfg.Bus.Subscribe(bus.SubjCmd(w.cfg.Cell, name), name, func(m bus.Msg) {
+		w.dispatch(func() { w.onCmd(name, m) })
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	// And the same capability addressed to this node, which is what
 	// fabric.Prefer asks for. Queue group <name> here too: the subject already
@@ -419,16 +683,14 @@ func (w *Worker) bindCmd(name string) error {
 	// a Command to a device is never auto-retried; Prefer exists for exactly
 	// that lane (§15.2's display.*/system.reboot on the Pi), where a duplicate
 	// delivery is a second reboot.
-	at, err := w.cfg.Bus.Subscribe(bus.SubjCmdAt(w.cfg.Cell, w.cfg.Node, name), name, func(m bus.Msg) { w.onCmd(name, m) })
+	at, err := w.cfg.Bus.Subscribe(bus.SubjCmdAt(w.cfg.Cell, w.cfg.Node, name), name, func(m bus.Msg) {
+		w.dispatch(func() { w.onCmd(name, m) })
+	})
 	if err != nil {
 		s.Unsubscribe()
-		return err
+		return nil, nil, err
 	}
-	w.mu.Lock()
-	w.cmds[name] = s
-	w.subs = append(w.subs, s, at)
-	w.mu.Unlock()
-	return nil
+	return s, at, nil
 }
 
 // onCmd answers one Command. The reply is a Complete because it is the message
@@ -447,11 +709,17 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 	}
 	w.mu.Lock()
 	h := w.hs[name]
-	var timeout time.Duration
+	var cap *fabricv0.Capability
+	var timeout uint32
 	var gated bool
 	for _, c := range w.caps {
 		if c.GetName() == name {
-			timeout = time.Duration(c.GetTimeoutMs()) * time.Millisecond
+			if cap == nil {
+				cap = c
+			}
+			if timeout == 0 || (c.GetTimeoutMs() != 0 && c.GetTimeoutMs() < timeout) {
+				timeout = c.GetTimeoutMs()
+			}
 			// Any instance of the name that needs a human gates the name: the
 			// Command lane dispatches on the name alone, so there is no
 			// instance to be less dangerous than another here.
@@ -461,6 +729,10 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 	w.mu.Unlock()
 
 	rep := &fabricv0.Complete{}
+	if cap != nil {
+		rep.SchemaFp = append([]byte(nil), cap.GetReplyFp()...)
+		rep.TypeName = cap.GetReplyType()
+	}
 	var env fabricv0.Envelope
 	switch {
 	case h == nil:
@@ -491,10 +763,23 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 			Code: "SCHEMA_MISMATCH", Message: "undecodable command envelope for " + name,
 		}}
 	default:
+		if err := validateCommandEnvelope(&env, cap); err != nil {
+			rep.Outcome = &fabricv0.Complete_Error{Error: err}
+			break
+		}
+		if !w.tryAcquireExecution() {
+			rep.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
+				Code:      "ADMISSION_REJECTED",
+				Message:   "worker is at max_concurrency for command " + name,
+				Retryable: true,
+			}}
+			break
+		}
+		defer w.releaseExecution()
 		ctx := WithCallID(telemetry.Extract(w.ctx, env.GetTrace()), env.GetId())
 		if timeout > 0 {
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, timeout)
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
 			defer cancel()
 		}
 		in, err := w.payload(ctx, &env)
@@ -516,15 +801,44 @@ func (w *Worker) onCmd(name string, m bus.Msg) {
 	m.Reply(b)
 }
 
+func (w *Worker) tryAcquireExecution() bool {
+	w.executionMu.Lock()
+	defer w.executionMu.Unlock()
+	if w.cfg.MaxConcurrency > 0 && w.executing >= w.cfg.MaxConcurrency {
+		return false
+	}
+	w.executing++
+	return true
+}
+
+func (w *Worker) releaseExecution() {
+	w.executionMu.Lock()
+	if w.executing > 0 {
+		w.executing--
+	}
+	w.executionMu.Unlock()
+}
+
 // Advert is what the coordinator places against.
 func (w *Worker) Advert() *fabricv0.Advert {
 	w.mu.Lock()
-	caps := append([]*fabricv0.Capability(nil), w.caps...)
+	caps := make([]*fabricv0.Capability, 0, len(w.caps))
+	for _, c := range w.caps {
+		// proto.Clone recursively copies attrs, Requires.Units, Cost and all
+		// byte/slice fields. Returning the registered pointers let a caller mutate
+		// an advert after Heartbeat had marshalled it, and a concurrently updated
+		// attrs map raced with placement's read of the same advert.
+		caps = append(caps, proto.Clone(c).(*fabricv0.Capability))
+	}
+	total := make(map[string]int64, len(w.cfg.Total))
+	for k, v := range w.cfg.Total {
+		total[k] = v
+	}
 	draining := w.draining
 	w.mu.Unlock()
 	return &fabricv0.Advert{
 		WorkerId: w.cfg.ID, Node: w.cfg.Node, BootId: w.cfg.BootID, Build: w.cfg.Build,
-		Total:          &fabricv0.Resources{Units: w.cfg.Total},
+		Total:          &fabricv0.Resources{Units: total},
 		Free:           &fabricv0.Resources{Units: w.ledger.Free()},
 		Caps:           caps,
 		MaxConcurrency: w.cfg.MaxConcurrency,
@@ -659,6 +973,10 @@ func JournalRunEvent(ctx context.Context, eventType, payload, dedupeKey string) 
 		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
 			Message: "worker.JournalRunEvent: ctx has no task id (Command lane has no task row)"}}
 	}
+	if err := journal.Validate(eventType, payload, dedupeKey); err != nil {
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.JournalRunEvent: " + err.Error()}}
+	}
 	return w.call(ctx, bus.SubjRunAppend(w.cfg.Cell, w.ID()), &fabricv0.RunAppend{
 		TaskId: id, Epoch: CallEpoch(ctx), WorkerId: w.ID(),
 		Type: eventType, Payload: payload, DedupeKey: dedupeKey,
@@ -763,109 +1081,324 @@ func RequireApproval(ctx context.Context, reason string) error {
 	return ErrParked
 }
 
-// ReadRunJournal fetches a task's journal rows after a seq from the
-// coordinator (BLUEPRINT §17 row 5): the read half of the run's ledger, used
-// by a resume to replay what the previous attempt wrote.
+// RunJournalPage is one bounded page of a task's journal. NextSeq is the
+// continuation cursor (the last returned sequence, or the requested cursor
+// when the page is empty); HasMore says whether another page is available.
+// EventsJSON is an array of {seq, ts_ms, type, payload} rows.
+type RunJournalPage struct {
+	EventsJSON  string
+	TaskState   string
+	BlockReason string
+	NextSeq     uint64
+	HasMore     bool
+}
+
+const (
+	// Keep each read bounded even when a caller asks for zero (the wire's
+	// default). The compatibility wrapper below drains pages, but cannot permit
+	// a malformed coordinator to make it spin forever.
+	runJournalPageLimit    uint32 = 256
+	runJournalMaxPages            = 4096
+	runJournalMaxBytes            = 64 << 20
+	runJournalMaxPageBytes        = 4 << 20
+)
+
+// ReadRunJournalPage fetches one bounded page of journal rows after afterSeq
+// from the coordinator (BLUEPRINT §17 row 5). It carries the same
+// {task_id, lease_epoch, worker_id} triple as JournalRunEvent, from the same
+// places: the epoch from the handler's own ctx and the worker id from the
+// worker that owns the attempt. Reading mutates nothing, so the coordinator
+// checks the triple and answers only for a task this worker currently holds.
 //
-// It carries the same {task_id, lease_epoch, worker_id} triple as
-// JournalRunEvent, from the same places: the epoch from the handler's own ctx,
-// the worker id from the worker that owns the attempt. Reading mutates
-// nothing, so there is no fenced statement to check the triple — the
-// coordinator checks it itself, and answers only for a task this worker
-// currently holds. A journal is not public within the cell: it holds block
-// reasons, tool arguments and the run's whole transcript.
-//
-// eventsJSON is the coordinator's JSON array of {seq, ts_ms, type, payload}
-// rows; taskState and blockReason are the task row's coordination state, for
-// the run projection the caller derives.
-func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (eventsJSON, taskState, blockReason string, err error) {
+// A zero limit selects the worker's bounded default. A non-zero limit is
+// clamped to that default so one consumer cannot request an unbounded reply.
+func ReadRunJournalPage(ctx context.Context, taskID string, afterSeq uint64, limit uint32) (*RunJournalPage, error) {
 	w, _ := ctx.Value(workerKey{}).(*Worker)
 	if w == nil {
-		return "", "", "", &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+		return nil, &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
 			Message: "worker.ReadRunJournal: ctx has no worker (not a task attempt?)"}}
 	}
+	if callID := CallID(ctx); callID != "" && taskID != callID {
+		return nil, &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.ReadRunJournal: task id does not match the current attempt"}}
+	}
+	if limit == 0 || limit > runJournalPageLimit {
+		limit = runJournalPageLimit
+	}
 	b, merr := proto.Marshal(&fabricv0.RunRead{TaskId: taskID, AfterSeq: afterSeq,
-		Epoch: CallEpoch(ctx), WorkerId: w.ID()})
+		Epoch: CallEpoch(ctx), WorkerId: w.ID(), Limit: limit})
 	if merr != nil {
-		return "", "", "", merr
+		return nil, merr
 	}
 	rb, rerr := w.cfg.Bus.Request(ctx, bus.SubjRunRead(w.cfg.Cell, w.ID()), b, CallTimeout)
 	if rerr != nil {
-		return "", "", "", rerr
+		return nil, rerr
 	}
 	var reply fabricv0.RunReadReply
 	if err := proto.Unmarshal(rb, &reply); err != nil {
-		return "", "", "", err
+		return nil, err
 	}
 	if reply.Error != "" {
 		var we fabricv0.Error
 		if err := protojson.Unmarshal([]byte(reply.Error), &we); err != nil {
-			return "", "", "", fmt.Errorf("decode read error: %w", err)
+			return nil, fmt.Errorf("decode read error: %w", err)
 		}
-		return "", "", "", &RemoteError{E: &we}
+		return nil, &RemoteError{E: &we}
 	}
-	return reply.EventsJson, reply.TaskState, reply.BlockReason, nil
+	if len(reply.GetEventsJson()) > runJournalMaxPageBytes {
+		return nil, fmt.Errorf("fabric/worker: run journal page is %d bytes (max %d)",
+			len(reply.GetEventsJson()), runJournalMaxPageBytes)
+	}
+	return &RunJournalPage{
+		EventsJSON: reply.GetEventsJson(), TaskState: reply.GetTaskState(),
+		BlockReason: reply.GetBlockReason(), NextSeq: reply.GetNextSeq(),
+		HasMore: reply.GetHasMore(),
+	}, nil
+}
+
+// ReadRunJournal is the compatibility form of ReadRunJournalPage. It drains
+// all pages into the historical JSON-array result, with hard page/count/byte
+// bounds. The bounds protect callers that still expect one transcript while
+// retaining pagination for adapters that need to replay a long-running task.
+func ReadRunJournal(ctx context.Context, taskID string, afterSeq uint64) (eventsJSON, taskState, blockReason string, err error) {
+	var rows []json.RawMessage
+	cursor := afterSeq
+	totalBytes := 2 // The eventual empty JSON array (`[]`).
+	for pageNo := 0; ; pageNo++ {
+		if pageNo >= runJournalMaxPages {
+			return "", "", "", errors.New("fabric/worker: run journal exceeds page limit")
+		}
+		page, err := ReadRunJournalPage(ctx, taskID, cursor, runJournalPageLimit)
+		if err != nil {
+			return "", "", "", err
+		}
+		if pageNo == 0 || page.TaskState != "" {
+			taskState = page.TaskState
+		}
+		if pageNo == 0 || page.BlockReason != "" {
+			blockReason = page.BlockReason
+		}
+		if page.EventsJSON != "" {
+			var batch []json.RawMessage
+			if err := json.Unmarshal([]byte(page.EventsJSON), &batch); err != nil {
+				return "", "", "", fmt.Errorf("decode run journal page %d: %w", pageNo, err)
+			}
+			rows = append(rows, batch...)
+			for _, row := range batch {
+				totalBytes += len(row) + 1 // commas are harmlessly over-counted
+			}
+			if len(rows) > runJournalMaxPages*int(runJournalPageLimit) || totalBytes > runJournalMaxBytes {
+				return "", "", "", errors.New("fabric/worker: run journal exceeds compatibility bounds")
+			}
+		}
+		if !page.HasMore {
+			if len(rows) == 0 {
+				// Preserve the legacy helper's empty reply representation. Callers
+				// already treat both this and [] as no rows, but an empty string is
+				// what a pre-pagination coordinator returned.
+				return "", taskState, blockReason, nil
+			}
+			b, err := json.Marshal(rows)
+			if err != nil {
+				return "", "", "", err
+			}
+			if len(b) > runJournalMaxBytes {
+				return "", "", "", errors.New("fabric/worker: run journal exceeds compatibility byte bound")
+			}
+			return string(b), taskState, blockReason, nil
+		}
+		if page.NextSeq <= cursor {
+			return "", "", "", fmt.Errorf("fabric/worker: run journal page %d did not advance cursor %d", pageNo, cursor)
+		}
+		cursor = page.NextSeq
+	}
 }
 
 // Serve subscribes and heartbeats once, then returns; it does not block. The
 // first heartbeat is synchronous so a coordinator cycle that runs immediately
 // after Serve already sees this worker.
 func (w *Worker) Serve(ctx context.Context) error {
-	w.ctx, w.cancel = context.WithCancel(ctx)
-	s, err := w.cfg.Bus.Subscribe(bus.SubjAssign(w.cfg.Cell, w.cfg.ID), "", w.onAssign)
-	if err != nil {
+	if w.cfgErr != nil {
+		return w.cfgErr
+	}
+	// Re-run at the side-effect boundary as a defense against future New-time
+	// defaulting or construction changes. This must remain before Subscribe.
+	if err := validateConfig(w.cfg); err != nil {
 		return err
 	}
-	w.subs = append(w.subs, s)
-	s, err = w.cfg.Bus.Subscribe(bus.SubjCancel(w.cfg.Cell, w.cfg.ID), "", w.onCancel)
-	if err != nil {
-		return err
+	if ctx == nil {
+		return errors.New("fabric/worker: nil Serve context")
 	}
-	w.subs = append(w.subs, s)
+	runCtx, cancel := context.WithCancel(ctx)
+	w.lifeMu.Lock()
+	switch {
+	case w.closing || w.closed:
+		w.lifeMu.Unlock()
+		cancel()
+		return ErrWorkerClosed
+	case w.starting || w.serving:
+		w.lifeMu.Unlock()
+		cancel()
+		return ErrAlreadyServing
+	}
+	done := make(chan struct{})
+	w.starting = true
+	w.startDone = done
+	// Publish the cancellation function before any transport call. Close can
+	// then interrupt a startup blocked in a context-aware KV read or heartbeat,
+	// and waits on startDone for the non-context-aware Subscribe calls.
+	w.ctx = runCtx
+	w.cancel = cancel
+	w.lifeMu.Unlock()
 
-	w.mu.Lock()
-	w.serving = true
-	names := make([]string, 0, len(w.caps))
-	for _, c := range w.caps {
-		if w.cmds[c.GetName()] == nil {
-			names = append(names, c.GetName())
+	var staged []bus.Sub
+	cmds := make(map[string]bus.Sub)
+	fail := func(err error) error {
+		cancel()
+		unsubscribeAll(staged)
+		w.lifeMu.Lock()
+		closing := w.closing || w.closed
+		if w.startDone == done {
+			w.starting = false
+			w.startDone = nil
+			w.ctx = nil
+			w.cancel = nil
 		}
+		w.lifeMu.Unlock()
+		// Signal only after every staged subscription is gone. Close may be
+		// waiting on this exact channel before it snapshots committed state.
+		close(done)
+		if closing {
+			return ErrWorkerClosed
+		}
+		return err
 	}
+
+	s, err := w.cfg.Bus.Subscribe(bus.SubjAssign(w.cfg.Cell, w.cfg.ID), "", func(m bus.Msg) {
+		w.dispatch(func() { w.onAssign(m) })
+	})
+	if err != nil {
+		return fail(err)
+	}
+	staged = append(staged, s)
+	s, err = w.cfg.Bus.Subscribe(bus.SubjCancel(w.cfg.Cell, w.cfg.ID), "", func(m bus.Msg) {
+		w.dispatch(func() { w.onCancel(m) })
+	})
+	if err != nil {
+		return fail(err)
+	}
+	staged = append(staged, s)
+
+	// Stage the command pairs that exist now. RegisterAll is allowed to race
+	// startup; the commit loop below catches any names added after this snapshot.
+	w.mu.Lock()
+	names := capabilityNames(w.caps, cmds)
 	w.mu.Unlock()
 	for _, n := range names {
-		if err := w.bindCmd(n); err != nil {
-			return err
+		global, pinned, err := w.subscribeCmd(n)
+		if err != nil {
+			return fail(err)
+		}
+		cmds[n] = global
+		staged = append(staged, global, pinned)
+	}
+
+	coordSub, err := w.watchCoord(runCtx)
+	if err != nil {
+		return fail(err)
+	}
+	if coordSub != nil {
+		staged = append(staged, coordSub)
+	}
+
+	if err := w.Heartbeat(runCtx, w.now()); err != nil {
+		return fail(err)
+	}
+
+	// Commit only when every capability visible under mu has a staged command
+	// pair. Holding lifeMu and mu together for the final check means a concurrent
+	// RegisterAll either appears in this set or observes serving=true afterward
+	// and enters the counted dynamic bind path.
+	for {
+		w.lifeMu.Lock()
+		if w.closing || w.closed {
+			w.lifeMu.Unlock()
+			return fail(ErrWorkerClosed)
+		}
+		w.mu.Lock()
+		missing := capabilityNames(w.caps, cmds)
+		if len(missing) == 0 {
+			for name, sub := range cmds {
+				w.cmds[name] = sub
+			}
+			w.subs = append([]bus.Sub(nil), staged...)
+			w.starting = false
+			w.serving = true
+			w.startDone = nil
+			startLoop := w.cfg.Interval > 0
+			if startLoop {
+				// Add while Close is excluded by lifeMu. Close can safely Wait
+				// even if the goroutine itself has not been scheduled yet.
+				w.wg.Add(1)
+			}
+			w.mu.Unlock()
+			close(done)
+			w.lifeMu.Unlock()
+			if startLoop {
+				go w.loop(runCtx)
+			}
+			return nil
+		}
+		w.mu.Unlock()
+		w.lifeMu.Unlock()
+
+		for _, n := range missing {
+			global, pinned, err := w.subscribeCmd(n)
+			if err != nil {
+				return fail(err)
+			}
+			cmds[n] = global
+			staged = append(staged, global, pinned)
 		}
 	}
-
-	if err := w.watchCoord(); err != nil {
-		return err
-	}
-
-	if err := w.Heartbeat(w.ctx, w.now()); err != nil {
-		return err
-	}
-	if w.cfg.Interval > 0 {
-		w.wg.Add(1)
-		go w.loop()
-	}
-	return nil
 }
 
-func (w *Worker) loop() {
+func capabilityNames(caps []*fabricv0.Capability, bound map[string]bus.Sub) []string {
+	seen := make(map[string]bool, len(caps))
+	names := make([]string, 0, len(caps))
+	for _, c := range caps {
+		name := c.GetName()
+		if name == "" || seen[name] || bound[name] != nil {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names
+}
+
+func unsubscribeAll(subs []bus.Sub) {
+	for _, sub := range subs {
+		if sub != nil {
+			sub.Unsubscribe()
+		}
+	}
+}
+
+func (w *Worker) loop(ctx context.Context) {
 	defer w.wg.Done()
 	t := time.NewTicker(w.cfg.Interval)
 	defer t.Stop()
 	for {
 		select {
-		case <-w.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-t.C:
 			now := w.now()
-			if err := w.Heartbeat(w.ctx, now); err != nil {
+			if err := w.Heartbeat(ctx, now); err != nil {
 				w.log.Warn("fabric/worker: heartbeat", "err", err)
 			}
-			w.RenewAll(w.ctx, now)
+			w.RenewAll(ctx, now)
 		}
 	}
 }
@@ -918,20 +1451,84 @@ func (w *Worker) Drain(ctx context.Context) error {
 	}
 }
 
-// Close stops the worker and waits for its in-flight handlers.
+// Close stops the worker and waits for its in-flight handlers. A Handler must
+// not call Close synchronously; see Handler's documentation.
 func (w *Worker) Close() error {
-	if w.cancel != nil {
-		w.cancel()
+	// Close takes admission before flipping the callback gate. An assignment
+	// already in the admission section completes before the close transition;
+	// callbacks that have been dispatched but have not entered it observe the
+	// gate and cannot reserve or launch new work. This closes the Add/Wait hole
+	// without treating an in-flight accepted task as unaccepted.
+	w.admission.Lock()
+	w.lifeMu.Lock()
+	if w.closed {
+		w.lifeMu.Unlock()
+		w.admission.Unlock()
+		return nil
 	}
-	w.mu.Lock()
+	if w.closing {
+		done := w.closeDone
+		w.lifeMu.Unlock()
+		w.admission.Unlock()
+		<-done
+		return nil
+	}
+	w.closing = true
+	w.serving = false
+	startDone := w.startDone
+	cancel := w.cancel
+	w.lifeMu.Unlock()
+	w.admission.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if startDone != nil {
+		<-startDone
+	}
+	// A bind that entered before closing owns uncommitted transport
+	// subscriptions. Wait for its lifecycle recheck and rollback before taking
+	// the committed-subscription snapshot.
+	w.binds.Wait()
+	w.lifeMu.Lock()
 	subs := w.subs
-	w.subs, w.cmds, w.serving = nil, map[string]bus.Sub{}, false
+	w.subs = nil
+	w.lifeMu.Unlock()
+	w.mu.Lock()
+	w.cmds = map[string]bus.Sub{}
 	w.mu.Unlock()
-	for _, s := range subs {
-		s.Unsubscribe()
-	}
+	unsubscribeAll(subs)
+	// Wait for callbacks before waiting for task handlers: onAssign adds the
+	// handler to wg while it is still a counted callback, so no positive Add can
+	// race a zero-count Wait and no callback can launch work after the gate.
+	w.callbacks.Wait()
 	w.wg.Wait()
+	w.lifeMu.Lock()
+	w.closed = true
+	close(w.closeDone)
+	w.lifeMu.Unlock()
 	return nil
+}
+
+// dispatch admits a bus callback before Close flips the gate and counts it
+// until return. A callback arriving after Close starts is intentionally silent:
+// it must not ACK an assignment or run a command while the worker is shutting
+// down, and the caller's request timeout is the transport-level result.
+func (w *Worker) dispatch(fn func()) {
+	w.lifeMu.Lock()
+	if !w.serving || w.closing || w.closed {
+		w.lifeMu.Unlock()
+		return
+	}
+	w.callbacks.Add(1)
+	w.lifeMu.Unlock()
+	defer w.callbacks.Done()
+	fn()
+}
+
+func (w *Worker) isClosing() bool {
+	w.lifeMu.Lock()
+	defer w.lifeMu.Unlock()
+	return w.closing || w.closed
 }
 
 // Heartbeat publishes the advert into the workers KV with the 15 s TTL of
@@ -975,7 +1572,11 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 	var expired []ref
 	var stalled []stall
 	for id, a := range w.held {
-		if !a.expires.IsZero() && !now.Before(a.expires) {
+		if (!a.expires.IsZero() && !now.Before(a.expires)) ||
+			(!a.deadline.IsZero() && !now.Before(a.deadline)) {
+			if !a.deadline.IsZero() && !now.Before(a.deadline) {
+				a.timedOut.Store(true)
+			}
 			expired = append(expired, ref{id, a.epoch})
 			continue
 		}
@@ -1056,10 +1657,10 @@ func (w *Worker) RenewAll(ctx context.Context, now time.Time) {
 	}
 }
 
-// abort cancels one attempt of a task and gives its capacity back. The epoch is
-// the whole point: a reservation belongs to an attempt, and releasing by task
-// id alone frees capacity a *newer* attempt is holding, which is how a worker
-// over-commits itself without any coordinator being wrong.
+// abort withdraws one attempt's authority and cancels its handler. It does not
+// advertise the reservation as free until the handler goroutine exits: context
+// cancellation is cooperative, so a syscall that ignores it may still be using
+// the resource. The epoch is the whole point of withdrawing the right attempt.
 func (w *Worker) abort(id string, epoch uint64) {
 	if a := w.drop(id, epoch); a != nil {
 		a.cancel()
@@ -1075,8 +1676,9 @@ func (w *Worker) holds(id string, epoch uint64) bool {
 	return a != nil && a.epoch == epoch
 }
 
-// drop removes this attempt and releases its reservation, or reports that the
-// attempt is no longer the one held.
+// drop removes this attempt from the renewable authority set, or reports that
+// it is no longer the one held. The run goroutine releases physical capacity
+// when it exits; dropping it here would overcommit an uncooperative handler.
 func (w *Worker) drop(id string, epoch uint64) *attempt {
 	w.mu.Lock()
 	a := w.held[id]
@@ -1086,7 +1688,6 @@ func (w *Worker) drop(id string, epoch uint64) *attempt {
 	}
 	delete(w.held, id)
 	w.mu.Unlock()
-	w.ledger.Release(id)
 	return a
 }
 
@@ -1094,6 +1695,9 @@ func (w *Worker) drop(id string, epoch uint64) *attempt {
 // twice: by coord_epoch (Invariant XV — a superseded coordinator may not stop
 // work the current one placed) and by the task's own epoch.
 func (w *Worker) onCancel(m bus.Msg) {
+	if w.isClosing() {
+		return
+	}
 	var c fabricv0.Cancel
 	if err := proto.Unmarshal(m.Data, &c); err != nil {
 		return
@@ -1128,12 +1732,12 @@ func (w *Worker) onCancel(m bus.Msg) {
 // than coming up with a mark of 0, which is a worker that will obey the first
 // Assign any coordinator sends it, superseded or not, with a log line as the
 // only trace.
-func (w *Worker) watchCoord() error {
+func (w *Worker) watchCoord(ctx context.Context) (bus.Sub, error) {
 	kv, ok := w.cfg.Bus.(bus.KV)
 	if !ok {
 		w.log.Warn("fabric/worker: bus has no KV; coord_epoch is learned from messages only",
 			"invariant", "XV")
-		return nil
+		return nil, nil
 	}
 	key := bus.KeyCoord(w.cfg.Cell)
 	read := func(val []byte) {
@@ -1147,10 +1751,10 @@ func (w *Worker) watchCoord() error {
 	// The Get is synchronous so the mark is already up before Serve returns and
 	// the first Assign can be judged; the Watch is what keeps it rising while
 	// this worker is idle and nobody is sending it anything.
-	if e, err := kv.Get(w.ctx, key); err == nil {
+	if e, err := kv.Get(ctx, key); err == nil {
 		read(e.Value)
 	} else if !errors.Is(err, bus.ErrKeyNotFound) {
-		return fmt.Errorf("fabric/worker: reading the coordinator lease %s: %w", key, err)
+		return nil, fmt.Errorf("fabric/worker: reading the coordinator lease %s: %w", key, err)
 	}
 	s, err := w.cfg.Bus.Watch(bus.KeyCells(w.cfg.Cell), func(k string, val []byte, gone bool) {
 		if k != key || gone {
@@ -1159,14 +1763,9 @@ func (w *Worker) watchCoord() error {
 		read(val)
 	})
 	if err != nil {
-		return fmt.Errorf("fabric/worker: watching the coordinator lease %s: %w", key, err)
+		return nil, fmt.Errorf("fabric/worker: watching the coordinator lease %s: %w", key, err)
 	}
-	// Under w.mu like every other append to subs: Register can be called after
-	// Serve, and it appends from the caller's goroutine.
-	w.mu.Lock()
-	w.subs = append(w.subs, s)
-	w.mu.Unlock()
-	return nil
+	return s, nil
 }
 
 // observeCoord raises the coordinator high-water mark.
@@ -1182,6 +1781,19 @@ func (w *Worker) observeCoord(e uint64) {
 // onAssign is the ACK half of §8's handshake. It answers on the coordinator's
 // round trip, so everything here is bounded: reserve, register, launch.
 func (w *Worker) onAssign(m bus.Msg) {
+	// Serialize admission with Close. A callback can be selected by the bus just
+	// as Close unsubscribes; allowing it through after the closing transition
+	// would reserve capacity and call start, precisely the work shutdown must
+	// reject.
+	w.admission.Lock()
+	defer w.admission.Unlock()
+	if w.isClosing() {
+		return
+	}
+	w.onAssignInner(m)
+}
+
+func (w *Worker) onAssignInner(m bus.Msg) {
 	var a fabricv0.Assign
 	ack := &fabricv0.AssignAck{}
 	if err := proto.Unmarshal(m.Data, &a); err != nil {
@@ -1191,10 +1803,20 @@ func (w *Worker) onAssign(m bus.Msg) {
 	}
 	ack.TaskId, ack.Epoch = a.GetTaskId(), a.GetEpoch()
 
+	capability := a.GetTask().GetCapability()
 	w.mu.Lock()
-	h, known := w.hs[a.GetTask().GetCapability()]
+	h, handlerKnown := w.hs[capability]
+	var cap *fabricv0.Capability
+	matches := 0
+	for _, candidate := range w.caps {
+		if candidate.GetName() == capability && sameAttrs(candidate.GetAttrs(), a.GetCapAttrs()) {
+			cap = candidate
+			matches++
+		}
+	}
 	draining := w.draining
 	w.mu.Unlock()
+	known := handlerKnown && matches == 1
 
 	if a.GetCoordEpoch() < w.coordEpoch.Load() {
 		// Invariant XV: a coordinator this worker has already seen superseded
@@ -1214,6 +1836,20 @@ func (w *Worker) onAssign(m bus.Msg) {
 	// where the deposed leader put it, and the superseded leader's next Assign
 	// is then obeyed.
 	w.observeCoord(a.GetCoordEpoch())
+	if known {
+		if e := validateTaskContract(&a, cap); e != nil {
+			refuse(ack, e.GetCode(), e.GetRetryable(), e.GetMessage())
+			ack.Free = &fabricv0.Resources{Units: w.ledger.Free()}
+			w.respond(m, ack)
+			return
+		}
+		if e := validateReservation(&a, cap); e != nil {
+			refuse(ack, e.GetCode(), e.GetRetryable(), e.GetMessage())
+			ack.Free = &fabricv0.Resources{Units: w.ledger.Free()}
+			w.respond(m, ack)
+			return
+		}
+	}
 	switch {
 	case draining:
 		// The advert says so too, but the advert is a heartbeat stale at best:
@@ -1226,7 +1862,11 @@ func (w *Worker) onAssign(m bus.Msg) {
 		// The coordinator placed against an advert this worker no longer
 		// serves: the two disagree about what is here, which is what
 		// SCHEMA_MISMATCH names. Retryable, because another node may have it.
-		refuse(ack, "SCHEMA_MISMATCH", true, "no such capability: "+a.GetTask().GetCapability())
+		reason := "no exact currently advertised capability instance for " + capability
+		if matches > 1 {
+			reason = "ambiguous currently advertised capability instances for " + capability
+		}
+		refuse(ack, "SCHEMA_MISMATCH", true, reason)
 	case a.GetLeaseMs() == 0:
 		// The grant has to arrive as a duration (§10 Assign.lease_ms): it is
 		// the only thing this worker can date its own deadline from, and
@@ -1241,17 +1881,14 @@ func (w *Worker) onAssign(m bus.Msg) {
 		// is not this task's fault.
 		refuse(ack, "SCHEMA_MISMATCH", true, "Assign carries no lease_ms; this worker cannot date "+
 			"its own deadline and would never abort the attempt")
-	case w.cfg.MaxConcurrency > 0 && uint32(w.ledger.Held()) >= w.cfg.MaxConcurrency:
-		// §6 advertises max_concurrency and §8 scores against it, but nothing
-		// enforced it: a capability whose Requires is empty reserves nothing,
-		// so the ledger accepted an unbounded number of them and the advertised
-		// limit was a number the coordinator was told and the worker ignored.
-		// Refused here for the same reason the ledger refuses (Invariant II):
-		// the worker is what knows what it is running.
-		refuse(ack, "ADMISSION_REJECTED", true, "worker is at max_concurrency "+
-			strconv.FormatUint(uint64(w.cfg.MaxConcurrency), 10))
 	default:
-		if err := w.ledger.Reserve(a.GetTaskId(), a.GetReserve().GetUnits()); err != nil {
+		if !w.tryAcquireExecution() {
+			refuse(ack, "ADMISSION_REJECTED", true, "worker is at max_concurrency "+
+				strconv.FormatUint(uint64(w.cfg.MaxConcurrency), 10))
+			break
+		}
+		if err := w.ledger.reserveAttempt(a.GetTaskId(), a.GetEpoch(), a.GetReserve().GetUnits()); err != nil {
+			w.releaseExecution()
 			// The coordinator's view was a heartbeat stale, or this task is
 			// already held. Either way the ledger, not the coordinator,
 			// decides (Invariant II).
@@ -1259,10 +1896,23 @@ func (w *Worker) onAssign(m bus.Msg) {
 			break
 		}
 		ack.Accepted = true
-		w.start(&a, h)
+		w.start(&a, h, cap)
 	}
 	ack.Free = &fabricv0.Resources{Units: w.ledger.Free()}
 	w.respond(m, ack)
+}
+
+func sameAttrs(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		got, ok := b[k]
+		if !ok || got != v {
+			return false
+		}
+	}
+	return true
 }
 
 // refuse fills in both halves of a refusal: the code the coordinator branches
@@ -1273,20 +1923,121 @@ func refuse(ack *fabricv0.AssignAck, code string, retryable bool, msg string) {
 	ack.Error = &fabricv0.Error{Code: code, Retryable: retryable, Message: msg}
 }
 
+// validateTaskContract checks the request shape before reserving capacity. The
+// capability fingerprint is authoritative; full names are diagnostics and are
+// checked whenever either side advertises them. The only empty-field exception
+// is a wholly legacy Assign (handled immediately after request-fp checking).
+func validateTaskContract(a *fabricv0.Assign, c *fabricv0.Capability) *fabricv0.Error {
+	if c == nil || a == nil || a.GetTask() == nil {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign has no task envelope or capability contract"}
+	}
+	t := a.GetTask()
+	if expected := c.GetRequestFp(); len(expected) > 0 && !bytes.Equal(expected, t.GetSchemaFp()) {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "request schema fingerprint does not match capability " + c.GetName()}
+	}
+	if expected := c.GetRequestType(); expected != "" && t.GetTypeName() != expected {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "request type " + t.GetTypeName() + " does not match capability " + expected}
+	}
+	if expected := c.GetRequestType(); expected != "" && a.GetRequestType() != expected {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign request type does not match capability " + expected}
+	}
+	if !bytes.Equal(a.GetReplyFp(), c.GetReplyFp()) {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign reply schema fingerprint does not match capability " + c.GetName()}
+	}
+	if c.GetReplyType() != a.GetReplyType() {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign reply type does not match capability " + c.GetReplyType()}
+	}
+	if c.GetTimeoutMs() != a.GetCapabilityTimeoutMs() {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign capability timeout does not match advertised contract"}
+	}
+	expectedContract := capcontract.Fingerprint(c)
+	if len(a.GetContractFp()) == 0 && c.GetRequestType() != "" {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign omits the capability contract fingerprint"}
+	}
+	if len(a.GetContractFp()) > 0 && !bytes.Equal(a.GetContractFp(), expectedContract) {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign capability contract does not match the advertised instance"}
+	}
+	return nil
+}
+
+func validateReservation(a *fabricv0.Assign, c *fabricv0.Capability) *fabricv0.Error {
+	if a == nil || c == nil {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "assign has no capability instance reservation contract"}
+	}
+	reserve := a.GetReserve().GetUnits()
+	for resource, required := range c.GetRequires().GetUnits() {
+		if reserve[resource] < required {
+			return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+				Message: "assign reserve for " + resource + " is below the currently advertised capability requirement"}
+		}
+	}
+	return nil
+}
+
+func validateCommandEnvelope(env *fabricv0.Envelope, c *fabricv0.Capability) *fabricv0.Error {
+	if c == nil || env == nil {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: true,
+			Message: "command has no capability contract"}
+	}
+	if env.GetKind() != fabricv0.Kind_COMMAND || env.GetCapability() != c.GetName() {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: false,
+			Message: "command envelope does not identify capability " + c.GetName()}
+	}
+	if expected := c.GetRequestFp(); len(expected) > 0 && !bytes.Equal(expected, env.GetSchemaFp()) {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: false,
+			Message: "command request schema fingerprint does not match capability " + c.GetName()}
+	}
+	if expected := c.GetRequestType(); expected != "" && env.GetTypeName() != expected {
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Retryable: false,
+			Message: "command request type " + env.GetTypeName() + " does not match capability " + expected}
+	}
+	return nil
+}
+
 // start registers the attempt before replying, so a renew that runs between
 // the ACK and the first line of the handler still finds the task.
-func (w *Worker) start(a *fabricv0.Assign, h Handler) {
+func (w *Worker) start(a *fabricv0.Assign, h Handler, cap *fabricv0.Capability) {
 	cost := &costSink{}
+	postCommit := &postCommitHook{}
 	// §10's receive half: the handler runs under the submitter's span context,
 	// so a task submitted on one node and run on another is one trace.
 	base := telemetry.Extract(w.ctx, a.GetTask().GetTrace())
 	base = WithCallEpoch(WithCallID(base, a.GetTaskId()), a.GetEpoch())
 	base = context.WithValue(context.WithValue(base, workerKey{}, w), costKey{}, cost)
+	base = context.WithValue(base, postCommitKey{}, postCommit)
 	if attrs := a.GetCapAttrs(); len(attrs) > 0 {
 		base = context.WithValue(base, placedKey{}, attrs)
 	}
 	ctx, cancel := context.WithCancel(base)
-	at := &attempt{epoch: a.GetEpoch(), cancel: cancel}
+	deadline := time.Time{}
+	if timeout := a.GetCapabilityTimeoutMs(); timeout > 0 {
+		// The Assign carries the selected capability timeout, and validation above
+		// has matched it to the advert. Use a context deadline for handlers while
+		// also retaining the absolute local deadline for RenewAll's lease ledger.
+		deadline = w.now().Add(time.Duration(timeout) * time.Millisecond)
+		timed, deadlineCancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+		parentCancel := cancel
+		cancel = func() {
+			deadlineCancel()
+			parentCancel()
+		}
+		ctx = timed
+	}
+	at := &attempt{epoch: a.GetEpoch(), cancel: cancel, deadline: deadline, postCommit: postCommit}
+	if cap != nil {
+		at.replyFp = append([]byte(nil), cap.GetReplyFp()...)
+		at.replyType = cap.GetReplyType()
+	}
 	// The grant is a duration, and both edges of the deadline are read from this
 	// worker's clock — never Assign.lease_until, which is an instant on the
 	// coordinator's. Subtracting one machine's clock from another's is what
@@ -1311,14 +2062,34 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler) {
 	w.mu.Lock()
 	w.held[a.GetTaskId()] = at
 	w.mu.Unlock()
+	if !deadline.IsZero() {
+		// Context cancellation alone stops cooperative handlers. Tie the
+		// capability deadline to the authority ledger as well so no later
+		// RenewAll extends the timed-out lease. The resource reservation remains
+		// held until the handler really exits: an uncooperative syscall is still
+		// consuming the GPU/slot after its context deadline, and advertising that
+		// capacity as free would overcommit the node.
+		at.stopTimeout = context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				at.timedOut.Store(true)
+				w.abort(a.GetTaskId(), a.GetEpoch())
+			}
+		})
+	}
 	w.wg.Add(1)
 	go func() {
-		defer w.wg.Done()
-		w.run(ctx, a, h)
+		doneErr := w.run(ctx, a, h, at)
+		// OnDone deliberately runs after this attempt has left the task wait
+		// group. It may request shutdown, and Close waits for that wait group;
+		// invoking it one line earlier makes OnDone -> Close wait for itself.
+		w.wg.Done()
+		if w.cfg.OnDone != nil {
+			w.cfg.OnDone(a.GetTaskId(), doneErr)
+		}
 	}()
 }
 
-func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
+func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler, at *attempt) (doneErr error) {
 	id, epoch := a.GetTaskId(), a.GetEpoch()
 	// Release this attempt's reservation, and only this attempt's: by the time
 	// a stalled handler returns, the reaper may have requeued the task and this
@@ -1326,18 +2097,39 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	// would hand that attempt's capacity back while it is still running, and
 	// the ledger — which is what refuses the next Assign (§8.3) — would say
 	// there is room that does not exist.
-	defer w.drop(id, epoch)
+	defer func() {
+		// Stop the capability deadline timer on every terminal path. The
+		// attempt has already been dropped by then, so a late timeout callback
+		// cannot release a newer attempt with the same task id.
+		if at.stopTimeout != nil {
+			at.stopTimeout()
+		}
+		at.cancel()
+		w.drop(id, epoch)
+		// drop withdraws the attempt's authority immediately on cancel, timeout,
+		// or lease loss, but physical capacity is released only here, when the
+		// handler goroutine has actually stopped using it. The epoch makes this
+		// release belong only to this attempt when spare capacity allowed a retry
+		// of the same task to overlap while the old syscall unwound.
+		w.ledger.releaseAttempt(id, epoch)
+		w.releaseExecution()
+	}()
+	// Unless the successful Complete path settles it first, every registered
+	// terminal action is aborted before this attempt leaves the task wait group.
+	defer func() {
+		if err := at.postCommit.finish(false); err != nil {
+			w.log.Warn("fabric/worker: aborting post-commit hook", "task", id, "err", err)
+		}
+	}()
 
 	// START is fenced like every other worker write: if it is refused this
 	// attempt never legitimately began, and running the handler anyway would
 	// be work whose result is guaranteed to be discarded.
-	if err := w.call(w.ctx, bus.SubjStart(w.cfg.Cell, w.cfg.ID), &fabricv0.Start{
+	if err := w.call(ctx, bus.SubjStart(w.cfg.Cell, w.cfg.ID), &fabricv0.Start{
 		TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID,
 	}); err != nil {
 		w.log.Warn("fabric/worker: start", "task", id, "err", err)
-		if w.cfg.OnDone != nil {
-			w.cfg.OnDone(id, err)
-		}
+		doneErr = err
 		return
 	}
 
@@ -1347,7 +2139,17 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	in, herr := w.payload(ctx, a.GetTask())
 	var out []byte
 	if herr == nil {
-		out, herr = h(ctx, in)
+		// START and payload fetch are round trips during which RenewAll, Cancel,
+		// timeout, or Close can revoke the attempt. Recheck at the handler edge;
+		// invoking a provider after its fence is already gone is unfenced work.
+		switch {
+		case !w.holds(id, epoch):
+			herr = context.Canceled
+		case ctx.Err() != nil:
+			herr = ctx.Err()
+		default:
+			out, herr = h(ctx, in)
+		}
 	}
 
 	// A handler that parked its own task (RequireApproval) has already moved
@@ -1360,14 +2162,17 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	// LEASE_LOST that fires on the happy path is one operators learn to ignore.
 	if errors.Is(herr, ErrParked) {
 		w.log.Info("fabric/worker: attempt parked for approval", "task", id, "epoch", epoch)
-		if w.cfg.OnDone != nil {
-			w.cfg.OnDone(id, nil)
-		}
 		return
 	}
 
-	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID}
+	c := &fabricv0.Complete{TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID,
+		SchemaFp: append([]byte(nil), at.replyFp...), TypeName: at.replyType}
 	switch {
+	case at.timedOut.Load() || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		c.Outcome = &fabricv0.Complete_Error{Error: &fabricv0.Error{
+			Code: "TIMEOUT", Retryable: true,
+			Message: "fabric/worker: capability timeout expired for task " + id,
+		}}
 	// Before the handler's own error, not after. When this worker aborted the
 	// attempt itself, the handler's error IS the abort — tw's ctx.Err(), an
 	// http client's "context canceled" — and reporting that under a fence the
@@ -1419,13 +2224,19 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler) {
 	}
 	// Sent on the worker's context, not the task's: a cancelled attempt still
 	// has to report, and reporting on a cancelled context would drop it.
-	err := w.call(w.ctx, bus.SubjComplete(w.cfg.Cell, w.cfg.ID), c)
-	if err != nil {
-		w.log.Warn("fabric/worker: complete", "task", id, "err", err)
+	doneErr = w.call(w.ctx, bus.SubjComplete(w.cfg.Cell, w.cfg.ID), c)
+	if doneErr != nil {
+		w.log.Warn("fabric/worker: complete", "task", id, "err", doneErr)
+	} else if c.GetError() == nil {
+		// This is the sole commit point for non-transactional terminal effects:
+		// the coordinator has accepted the fenced successful Complete. A hook
+		// before this ACK can publish irreversible EOS for an attempt whose lease
+		// the coordinator has already rejected.
+		if err := at.postCommit.finish(true); err != nil {
+			w.log.Error("fabric/worker: post-commit hook", "task", id, "err", err)
+		}
 	}
-	if w.cfg.OnDone != nil {
-		w.cfg.OnDone(id, err)
-	}
+	return doneErr
 }
 
 // WireErr names a handler failure in §4.2's vocabulary. Invariant VIII is that

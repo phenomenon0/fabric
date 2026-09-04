@@ -173,6 +173,12 @@ type config struct {
 	parentRes           fabric.Resources
 }
 
+// coordinatorCredentialRenewEvery renews the self-minted coordinator JWT well
+// before its expiry. The credential writer atomically replaces the signed JWT
+// while retaining the user nkey, so nats.go's configured private inbox prefix
+// remains valid when the server drops the old, expired connection.
+const coordinatorCredentialRenewEvery = enroll.CredentialTTL / 2
+
 func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
 	// The coordinator mints every subject in §9.2 from this one name, and it
 	// never reaches fabric.Open — where the same guard runs for an embedder —
@@ -239,6 +245,10 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		return err
 	}
 	defer b.Close()
+	var credentialRenewal <-chan error
+	if cfg.auth && cfg.creds == "" {
+		credentialRenewal = renewCoordinatorCredentials(ctx, cfg.cell, cfg.db, coordinatorCredentialRenewEvery, log)
+	}
 
 	// D3: a second *Bus, scoped Cell: cfg.parent, because natsbus Bus.bucket()
 	// (bus/nats/nats.go:792) checks every KV key's prefix against the one
@@ -400,7 +410,42 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		// coordinator still running placement passes.
 		stop()
 		return err
+	case err := <-credentialRenewal:
+		// Continuing to place work with a coordinator credential that cannot be
+		// renewed turns a bounded credential lifetime into a delayed outage.
+		// Exit now so the supervisor surfaces the authority failure while the
+		// lease is released by the normal context shutdown path.
+		stop()
+		return fmt.Errorf("renew coordinator credentials: %w", err)
 	}
+}
+
+// renewCoordinatorCredentials keeps fabricd's self-minted credential from
+// becoming a permanent JWT or expiring under a long-running coordinator. The
+// file is read again by nats.UserCredentials on reconnect; a caller-provided
+// -creds remains externally managed and deliberately does not enter this loop.
+func renewCoordinatorCredentials(ctx context.Context, cell, db string, every time.Duration, log *slog.Logger) <-chan error {
+	failures := make(chan error, 1)
+	if every <= 0 {
+		every = coordinatorCredentialRenewEvery
+	}
+	go func() {
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, _, err := enroll.Coordinator(cell, db); err != nil {
+					failures <- err
+					return
+				}
+				log.Info("renewed coordinator credentials", "valid_for", enroll.CredentialTTL)
+			}
+		}
+	}()
+	return failures
 }
 
 // claimRetry is how often a challenger re-tries the coordinator lease while
