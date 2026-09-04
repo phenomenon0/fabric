@@ -97,6 +97,11 @@ func WithCallID(ctx context.Context, id string) context.Context {
 // and only the epoch tells the two apart (Invariant I on the stream lane).
 type callEpochKey struct{}
 
+// runTokenKey carries the durable run claim delivered in Assign. It is not
+// derivable from a task id/epoch: a worker can hold several visible lease
+// tuples, so scoped delegation needs this second, per-run proof.
+type runTokenKey struct{}
+
 // CallEpoch is the lease epoch of the attempt ctx belongs to, or 0 on a lane
 // that has no lease (a Command).
 func CallEpoch(ctx context.Context) uint64 {
@@ -107,6 +112,11 @@ func CallEpoch(ctx context.Context) uint64 {
 // WithCallEpoch is WithCallID's other half, for the same reason.
 func WithCallEpoch(ctx context.Context, epoch uint64) context.Context {
 	return context.WithValue(ctx, callEpochKey{}, epoch)
+}
+
+func runToken(ctx context.Context) string {
+	token, _ := ctx.Value(runTokenKey{}).(string)
+	return token
 }
 
 // costKey carries §8.5's actual: the micro-USD a handler says the call really
@@ -1081,6 +1091,65 @@ func RequireApproval(ctx context.Context, reason string) error {
 	return ErrParked
 }
 
+// DelegateBytes submits and awaits one explicitly-authorized child task from a
+// task handler. It is intentionally raw: the coordinator owns the child
+// capability contract and result bytes may belong to any registered type.
+// Cancellation stops this parent attempt's wait only; after the first request
+// the child row is durable and a resumed attempt with the same semanticKey
+// asks for the same row again.
+func DelegateBytes(ctx context.Context, capability string, request []byte, semanticKey string) ([]byte, error) {
+	return DelegateBytesWithAttrs(ctx, capability, request, semanticKey, nil)
+}
+
+// DelegateBytesWithAttrs is DelegateBytes with the target capability
+// constraints used for placement. attrs has the same exact-or-at-least
+// semantics as fabric.Attr; use it to pin a delegated call to a model or other
+// advertised capability instance.
+func DelegateBytesWithAttrs(ctx context.Context, capability string, request []byte, semanticKey string, attrs map[string]string) ([]byte, error) {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	if w == nil || CallID(ctx) == "" || CallEpoch(ctx) == 0 || runToken(ctx) == "" {
+		return nil, &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND", Message: "worker.DelegateBytes: ctx is not a leased task attempt"}}
+	}
+	if capability == "" || semanticKey == "" {
+		return nil, &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: "worker.DelegateBytes: capability and semantic key are required"}}
+	}
+	if len(request) > object.MaxInline {
+		return nil, &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: "worker.DelegateBytes: request exceeds inline delegation limit"}}
+	}
+	for {
+		b, err := proto.Marshal(&fabricv0.Delegate{TaskId: CallID(ctx), Epoch: CallEpoch(ctx), WorkerId: w.ID(),
+			RunToken: runToken(ctx), Capability: capability, Request: request, SemanticKey: semanticKey, Attrs: attrs})
+		if err != nil {
+			return nil, err
+		}
+		rb, err := w.cfg.Bus.Request(ctx, bus.SubjDelegate(w.cfg.Cell, w.ID()), b, CallTimeout)
+		if err != nil {
+			return nil, err
+		}
+		var reply fabricv0.DelegateReply
+		if err := proto.Unmarshal(rb, &reply); err != nil {
+			return nil, err
+		}
+		if reply.GetError() != nil {
+			return nil, &RemoteError{E: reply.GetError()}
+		}
+		if reply.GetDone() {
+			if ref := reply.GetResultRef(); ref != "" {
+				if w.cfg.Objects == nil {
+					return nil, errors.New("fabric/worker: delegated result is spilled but this worker has no object store")
+				}
+				return w.cfg.Objects.GetBytes(ctx, ref)
+			}
+			return reply.GetResult(), nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 // RunJournalPage is one bounded page of a task's journal. NextSeq is the
 // continuation cursor (the last returned sequence, or the requested cursor
 // when the page is empty); HasMore says whether another page is available.
@@ -2013,6 +2082,7 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler, cap *fabricv0.Capability) 
 	// so a task submitted on one node and run on another is one trace.
 	base := telemetry.Extract(w.ctx, a.GetTask().GetTrace())
 	base = WithCallEpoch(WithCallID(base, a.GetTaskId()), a.GetEpoch())
+	base = context.WithValue(base, runTokenKey{}, a.GetRunToken())
 	base = context.WithValue(context.WithValue(base, workerKey{}, w), costKey{}, cost)
 	base = context.WithValue(base, postCommitKey{}, postCommit)
 	if attrs := a.GetCapAttrs(); len(attrs) > 0 {

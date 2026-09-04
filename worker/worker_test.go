@@ -30,6 +30,41 @@ import (
 
 var oneCPU = map[string]int64{"cpu_milli": 1000}
 
+func TestDelegateBytesWithAttrsCarriesTargetConstraints(t *testing.T) {
+	b := inproc.New()
+	w := New(Config{Bus: b, Cell: "home", ID: "omen.boot", Node: "omen", BootID: "boot"})
+	_, err := b.Subscribe(bus.SubjDelegate("home", w.ID()), "coordinator", func(m bus.Msg) {
+		var got fabricv0.Delegate
+		if err := proto.Unmarshal(m.Data, &got); err != nil {
+			t.Errorf("decode delegate: %v", err)
+			return
+		}
+		if got.GetAttrs()["model"] != "qwen3.6" {
+			t.Errorf("delegate attrs = %v, want selected model", got.GetAttrs())
+		}
+		reply, err := proto.Marshal(&fabricv0.DelegateReply{ChildTaskId: "child", Done: true, Result: []byte("ok")})
+		if err != nil {
+			t.Errorf("marshal delegate reply: %v", err)
+			return
+		}
+		m.Reply(reply)
+	})
+	if err != nil {
+		t.Fatalf("subscribe delegate: %v", err)
+	}
+	ctx := context.WithValue(context.Background(), workerKey{}, w)
+	ctx = context.WithValue(ctx, callIDKey{}, "parent")
+	ctx = context.WithValue(ctx, callEpochKey{}, uint64(1))
+	ctx = context.WithValue(ctx, runTokenKey{}, "run-token")
+	got, err := DelegateBytesWithAttrs(ctx, "llm.generate", []byte("request"), "turn-1", map[string]string{"model": "qwen3.6"})
+	if err != nil {
+		t.Fatalf("delegate: %v", err)
+	}
+	if string(got) != "ok" {
+		t.Fatalf("delegate result = %q, want ok", got)
+	}
+}
+
 func TestAssignFencesTheCompleteCapabilityContract(t *testing.T) {
 	cap := &fabricv0.Capability{
 		Name: "test.echo", RequestFp: []byte("request"), ReplyFp: []byte("reply"),

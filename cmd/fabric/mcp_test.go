@@ -46,11 +46,12 @@ func TestEveryAdvertisedToolReachesItsRoute(t *testing.T) {
 	db := tokenDir(t)
 
 	args := map[string]any{
-		"capability": "probe.echo",
-		"attrs":      map[string]string{"model": "q3"},
-		"queue":      "batch",
-		"request":    json.RawMessage(`{"text":"hi"}`),
-		"task_id":    "T1",
+		"capability":      "probe.echo",
+		"attrs":           map[string]string{"model": "q3"},
+		"queue":           "batch",
+		"request":         json.RawMessage(`{"text":"hi"}`),
+		"task_id":         "T1",
+		"idempotency_key": "client/run/tool-1",
 	}
 	want := map[string]string{
 		"fabric_status":   "GET /status",
@@ -83,6 +84,9 @@ func TestEveryAdvertisedToolReachesItsRoute(t *testing.T) {
 	// not re-encoded into a string or dropped.
 	if !strings.Contains(string(lastBody), `"request":{"text":"hi"}`) {
 		t.Fatalf("fabric_call sent %s, which does not carry the request as JSON", lastBody)
+	}
+	if !strings.Contains(string(lastBody), `"idempotency_key":"client/run/tool-1"`) {
+		t.Fatalf("fabric_call sent %s, which drops the retry identity", lastBody)
 	}
 	if res := callTool(addr, db, time.Second, []byte(`{"name":"fabric_nope","arguments":{}}`)); res["isError"] != true {
 		t.Fatal("an unknown tool name was dispatched somewhere instead of refused")

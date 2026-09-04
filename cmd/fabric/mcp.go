@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -94,13 +95,14 @@ func mcpTools() []tool {
 				"queue":      str("queue to score against; default interactive"),
 			}, "capability")},
 		{"fabric_call",
-			"Invoke a capability. request is JSON matching the request type fabric_describe reports. A capability that needs human approval is submitted and parked — it returns a task id and the approve command, and nothing runs until a human answers.",
+			"Invoke a capability. request is JSON matching the request type fabric_describe reports. A capability that needs human approval is submitted and parked — it returns a task id and the approve command, and nothing runs until a human answers. Supply idempotency_key when a caller may retry.",
 			obj(map[string]any{
-				"capability": str("the capability name, from fabric_ls"),
-				"request":    map[string]any{"description": "the request, shaped by the capability's request type"},
-				"attrs":      attrsProp,
-				"queue":      str("queue to submit to; default interactive"),
-				"timeout_ms": map[string]any{"type": "integer", "description": "how long to wait for a reply"},
+				"capability":      str("the capability name, from fabric_ls"),
+				"request":         map[string]any{"description": "the request, shaped by the capability's request type"},
+				"attrs":           attrsProp,
+				"queue":           str("queue to submit to; default interactive"),
+				"timeout_ms":      map[string]any{"type": "integer", "description": "how long to wait for a reply"},
+				"idempotency_key": str("stable caller key; retries with the same key return the original task"),
 			}, "capability", "request")},
 		{"fabric_task",
 			"Why a task is where it is: its state, attempt count, the worker holding it, and the admission, budget or approval reason keeping it there. Use it on the task id fabric_call returns for a parked task.",
@@ -198,12 +200,13 @@ func callTool(httpAddr, db string, timeout time.Duration, params json.RawMessage
 	var p struct {
 		Name string `json:"name"`
 		Args struct {
-			Capability string            `json:"capability"`
-			Attrs      map[string]string `json:"attrs"`
-			Queue      string            `json:"queue"`
-			Request    json.RawMessage   `json:"request"`
-			TimeoutMS  int               `json:"timeout_ms"`
-			TaskID     string            `json:"task_id"`
+			Capability     string            `json:"capability"`
+			Attrs          map[string]string `json:"attrs"`
+			Queue          string            `json:"queue"`
+			Request        json.RawMessage   `json:"request"`
+			TimeoutMS      int               `json:"timeout_ms"`
+			TaskID         string            `json:"task_id"`
+			IdempotencyKey string            `json:"idempotency_key"`
 		} `json:"arguments"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
@@ -230,6 +233,7 @@ func callTool(httpAddr, db string, timeout time.Duration, params json.RawMessage
 		req, _ := json.Marshal(map[string]any{
 			"capability": p.Args.Capability, "attrs": p.Args.Attrs, "queue": p.Args.Queue,
 			"request": p.Args.Request, "timeout_ms": wait.Milliseconds(),
+			"idempotency_key": p.Args.IdempotencyKey,
 		})
 		err = post(httpAddr, db, "/call", req, wait+15*time.Second, &body)
 	default:
@@ -240,6 +244,12 @@ func callTool(httpAddr, db string, timeout time.Duration, params json.RawMessage
 
 func toolResult(text string, err error) map[string]any {
 	if err != nil {
+		if strings.TrimSpace(text) != "" {
+			return map[string]any{
+				"isError": true,
+				"content": []map[string]any{{"type": "text", "text": text}},
+			}
+		}
 		return map[string]any{
 			"isError": true,
 			"content": []map[string]any{{"type": "text", "text": err.Error()}},

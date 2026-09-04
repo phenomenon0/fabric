@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,10 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
 func quiet() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -30,16 +35,15 @@ func quiet() *slog.Logger {
 type fake struct {
 	*httptest.Server
 	bootID string
-	// calls is every method /call was asked for, in order. The fence's whole
-	// claim is that a fenced verb never appears here.
+	// calls is every method that passed /call's atomic fence, in order.
 	calls []string
-	// describes counts /describe. It is the cost the package doc makes a claim
-	// about, so it is the thing that has to be counted — counting /call cannot
-	// fail when the boot_id round trips change.
-	describes  int
-	reply      map[string]any   // /call's body; nil means a plain ok
-	eps        []map[string]any // the roster /list returns; mutable
-	listStatus int              // non-zero overrides /list's status
+	// expectedBootIDs records the wire-level fence.  There must be no separate
+	// /describe read between this check and the simulated dispatch.
+	expectedBootIDs []string
+	describes       int
+	reply           map[string]any   // /call's body; nil means a plain ok
+	eps             []map[string]any // the roster /list returns; mutable
+	listStatus      int              // non-zero overrides /list's status
 }
 
 func newFake(t *testing.T, endpoints ...map[string]any) *fake {
@@ -64,14 +68,27 @@ func newFake(t *testing.T, endpoints ...map[string]any) *fake {
 	})
 	mux.HandleFunc("/call", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Method string `json:"method"`
+			Method         string `json:"method"`
+			ExpectedBootID string `json:"expected_boot_id"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
-		f.calls = append(f.calls, body.Method)
-		out := f.reply
-		if out == nil {
-			out = map[string]any{"ok": true, "ms": 12.0, "result": map[string]any{"unix_ms": 1.0}}
+		f.expectedBootIDs = append(f.expectedBootIDs, body.ExpectedBootID)
+		if body.ExpectedBootID != "" && body.ExpectedBootID != f.bootID {
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "fence": true, "boot_id": f.bootID,
+				"error": map[string]any{"category": "busy", "message": "boot_id " + f.bootID + ", not " + body.ExpectedBootID}})
+			return
 		}
+		f.calls = append(f.calls, body.Method)
+		out := map[string]any{}
+		if f.reply == nil {
+			out = map[string]any{"ok": true, "ms": 12.0, "result": map[string]any{"unix_ms": 1.0}}
+		} else {
+			for k, v := range f.reply {
+				out[k] = v
+			}
+		}
+		out["boot_id"] = f.bootID
 		if ok, _ := out["ok"].(bool); !ok {
 			w.WriteHeader(502)
 		}
@@ -255,10 +272,9 @@ func TestTheGateCannotBeWalkedAroundByNamingAVerb(t *testing.T) {
 
 // research/08 §4: the device carries no epoch on the wire, so a verb planned
 // before a reboot executes after it against a process that has forgotten every
-// asset and scene it was promised. This is the fabric half of the fence, and
-// the property that matters is that the refusal happens BEFORE dispatch — a
-// fence that reports the reboot after presenting a scene to a renderer that
-// cannot draw it has protected nothing.
+// asset and scene it was promised. The gateway checks the fence and dispatches
+// under one endpoint lock; the property that matters is that the refusal
+// happens BEFORE dispatch.
 func TestAFencedCallIsRefusedBeforeItReachesTheDevice(t *testing.T) {
 	f := openFabric(t)
 	s := newFake(t, pad("ipad-b", "render"))
@@ -297,12 +313,10 @@ func TestAFencedCallIsRefusedBeforeItReachesTheDevice(t *testing.T) {
 	}
 }
 
-// What the fence actually costs, counted in the round trips the package doc
-// makes a claim about. A caller has to read a boot_id somewhere before it can
-// send one, so a successful call hands one back — but a FENCED call already
-// read and verified it, and asking a second time is a round trip for an answer
-// that cannot have changed without the call itself having failed.
-func TestTheFenceIsReadOnceNotTwice(t *testing.T) {
+// /call now returns the identity captured by its atomic check-and-dispatch
+// section.  No adapter-side /describe is allowed: it would reintroduce the
+// exact TOCTOU this protocol closes.
+func TestTheFenceHasNoSeparateDescribeTOCTOU(t *testing.T) {
 	f := openFabric(t)
 	s := newFake(t, pad("ipad-b", "hal"))
 	a := register(t, f, s, Config{})
@@ -313,9 +327,8 @@ func TestTheFenceIsReadOnceNotTwice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("time.now: %v", err)
 	}
-	if s.describes != 1 {
-		t.Errorf("an unfenced call cost %d describes, want 1: the reply carries the "+
-			"fence so the caller has one to send next time", s.describes)
+	if s.describes != 0 {
+		t.Errorf("an unfenced call cost %d describes, want 0: /call returns its captured fence", s.describes)
 	}
 	if got := out.GetFields()["boot_id"].GetStringValue(); got != "boot-9" {
 		t.Errorf("reply boot_id = %q, want boot-9", got)
@@ -324,14 +337,15 @@ func TestTheFenceIsReadOnceNotTwice(t *testing.T) {
 		t.Errorf("the device's own result did not survive: %v", out.AsMap())
 	}
 
-	s.describes = 0
 	if _, err := call(t, a, CapQuery, map[string]any{
 		"endpoint": ep, "method": "time.now", "boot_id": "boot-9"}); err != nil {
 		t.Fatalf("fenced time.now: %v", err)
 	}
-	if s.describes != 1 {
-		t.Errorf("a fenced call cost %d describes, want 1: it must re-use the boot_id "+
-			"it just verified rather than asking again", s.describes)
+	if s.describes != 0 {
+		t.Errorf("a fenced call cost %d describes, want 0: fence and dispatch share /call", s.describes)
+	}
+	if got := s.expectedBootIDs; len(got) != 2 || got[0] != "" || got[1] != "boot-9" {
+		t.Errorf("expected_boot_id wire values = %v, want [ boot-9]", got)
 	}
 	if len(s.calls) != 2 {
 		t.Fatalf("device calls = %v, want two", s.calls)
@@ -425,6 +439,42 @@ func TestATimedOutCommandIsNotRetryableButATimedOutReadIs(t *testing.T) {
 		if fe.Retryable {
 			t.Errorf("%s: a timed-out at-most-once verb is retryable; it would run twice", lane)
 		}
+	}
+}
+
+// Once POST /call is handed to net/http, a connection loss cannot prove that
+// halgw did not already write the endpoint frame.  This is distinct from a
+// regular worker outage: the command/admin answer must carry the at-most-once
+// ambiguity, while a query keeps its retryable worker-loss behaviour.
+func TestGatewayTransportLossAfterCallIsNotRetryableForWrites(t *testing.T) {
+	f := openFabric(t)
+	s := newFake(t, pad("ipad-b", "hal"))
+	a := register(t, f, s, Config{})
+	a.cfg.HTTP = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection reset after request write")
+	})}
+
+	for _, lane := range []string{CapCommand, CapAdmin} {
+		method := "media.play"
+		if lane == CapAdmin {
+			method = "system.reboot"
+		}
+		_, err := call(t, a, lane, map[string]any{
+			"endpoint": "hal://fleet/ipad-b/hal", "method": method})
+		var fe *fabric.Error
+		if !asFabric(err, &fe) || fe.Code != fabric.ErrInterruptedNonIdempotent.Code {
+			t.Fatalf("%s: err = %v, want INTERRUPTED_NON_IDEMPOTENT", lane, err)
+		}
+		if fe.Retryable {
+			t.Fatalf("%s transport ambiguity is retryable", lane)
+		}
+	}
+
+	_, err := call(t, a, CapQuery, map[string]any{
+		"endpoint": "hal://fleet/ipad-b/hal", "method": "time.now"})
+	var fe *fabric.Error
+	if !asFabric(err, &fe) || fe.Code != fabric.ErrWorkerLost.Code || !fe.Retryable {
+		t.Fatalf("query err = %v, want retryable WORKER_LOST", err)
 	}
 }
 

@@ -392,6 +392,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			ReplyType:           t.ReplyType,
 			CapabilityTimeoutMs: t.CapabilityTimeoutMS,
 			ContractFp:          t.ContractFP,
+			RunToken:            t.RunToken,
 		})
 		if err != nil {
 			return false, err

@@ -864,6 +864,7 @@ An adapter is a Go package with one `Register(f *fabric.Fabric, cfg)` that calls
 | `adapters/openai` | `llm.generate` | any OpenAI-compatible server: depths-mac `:8090` (mlx-dspark) and `:9931` (Llama.app), fedora-1 `:8081` | yes | one Provide per model the server lists; `server` and `model` attrs. Built as one adapter rather than `mlx` and `llamaapp` because the two differ only in a base URL, and residency is liveness here — the server holds every model it lists and evicts nothing |
 | `adapters/agentd` | `agent.run` | in-process (same binary) or `:4244` | **no** | a run is a Task in queue `agents`; tool calls become `Do`; approvals become `blocked` |
 | `adapters/halgw` | `device.query`, `device.command`, `device.admin` — the verb (`display.show`, `camera.ptz`, `sensors.read`) is a `method` field, not a capability name | `host/halgw` `:7476`, which owns nodehald/noderender/vizvim, the pool and at-most-once | `device.query` only | three names because §14 gates per NAME (§15.2): one `device.call` would put `time.now` behind the same human as `system.reboot`, one name per verb would put ~90 on every heartbeat. At-most-once, never retried (Invariant XII) |
+| `adapters/resourcebroker` | `host.resource` | in-process resourcebroker | no | one broker instance per worker, shared with local model adapters; byte-sized per-device capacity and residency operations use the pinned Command lane |
 | `adapters/deck` | exposes the fabric as MCP tools | control-deck `/api/tools/catalog` | — | the deck's `ToolManifestEntry` is generated from `Capability` |
 
 ### 15.1 Day one, end to end (40 lines)
@@ -2790,3 +2791,287 @@ Still open: observed latency from the tape feeding back into `Explain`'s
 scoring — the tape is the prerequisite, the scoring change is its own decision
 once there are enough rows to learn from. And cross-run dedupe of tool results
 remains permanently out of scope: the fingerprint groups, it never skips work.
+
+## 23. Integration blueprint: one durable agent-to-model-to-device path (2026-09-04)
+
+This section is the outcome of a ponytail review across `fabric`, `agentd`, the
+`realnode-fleet` checkout, and `ipad-lab/host/halgw`. It is the one plan for
+making those pieces a user-visible system. It does not replace the ownership
+split in NORTHSTAR; it makes the split real at the seams.
+
+### 23.1 Verdict
+
+**Keep halgw. Do not rewrite it wholesale before integration.** It is the
+anti-corruption layer around three physical transports, mixed firmware,
+connection pooling, the presentation lease, and at-most-once device calls.
+Fabric should place and fence work; halgw should continue to know how a pad or
+camera is actually spoken to.
+
+The present pieces are adjacent, not composed:
+
+```
+caller -> Fabric -> agent.run -> worker-local HTTP LLM -> agentd built-ins
+       -> Fabric -> llm.generate
+       -> Fabric -> device.{query,command,admin} -> halgw -> device
+```
+
+The target is one chain:
+
+```
+user / deck / MCP
+        |
+        v
+durable agent.run task + fenced agentd journal
+        |
+        +-> delegated child llm.generate task -> placed model -> token stream
+        |
+        +-> delegated child device.query / command / admin task
+                |             admin parks here for durable approval
+                v
+              halgw -> nodehald / noderender / vizvim -> physical device
+```
+
+Every child call is named by `{parent run, step, tool_call_id}` and linked to
+the parent task. A resumed agent retrieves the same child task/result; it does
+not submit a second model call or actuator command because its own journal was
+temporarily unreadable.
+
+### 23.2 Stop-ship correctness gates
+
+These precede new composition. Metrics are not a prerequisite.
+
+1. **Bind built-in tools to the per-run durable workspace.** The deployed worker
+   currently builds `facade.Builtins` once against the shared
+   `-agentd.workspace` (`cmd/fabric-worker/main.go`), while the adapter creates
+   and mirrors `<base>/.fabric-agentd/<task-hash>` (`adapters/agentd/workspace_gate.go`).
+   The prompt names the child but the tool closures retain the parent. Replace
+   `Config.Tools []Tool` with a per-attempt factory, constructed only after
+   `ws.root` exists. The real built-in `write_file`, `edit_file`, `read_file`,
+   `grep`, and `bash` must all use and mirror the same child root.
+
+2. **Make the agent journal fail closed.** A dedupe-read error must stop the
+   step before an LLM or tool call. A committed `TOOL_CALL_STARTED` row must be
+   a precondition for executing the tool. A terminal append error must be
+   returned, not discarded. After a non-idempotent effect, failure to persist
+   its result is `needs_review`, because the physical/external outcome is
+   ambiguous. `EndRun`, status, progress, and checkpoint events must not claim
+   success when their writes failed. An advisory snapshot may fail without
+   correctness loss, but its `CHECKPOINT_SAVED` event may only follow an actual
+   save.
+
+3. **Cancel standalone execution when its lease is lost.** The standalone
+   heartbeat currently exits on `ExtendLease` failure without cancelling the
+   active run. Renewal failure must cancel the run context, and standalone
+   journal writes need an owner/generation fence so an old and recovered worker
+   cannot both append.
+
+4. **Close standalone agentd's default network boundary.** Default to loopback.
+   Refuse a non-loopback bind without a bearer token, remove wildcard CORS, and
+   constrain a request-selected workspace to a configured root. The current
+   `0.0.0.0`, empty-token default plus caller-selected workspace and shell/file
+   tools is remote agent execution as the daemon user, not a local default.
+
+5. **Make a halgw boot fence atomic with dispatch.** The Go adapter currently
+   calls `/describe`, compares `boot_id`, then calls `/call`; a reconnect can
+   occur between the two. Add `expected_boot_id` to `/call`. Under one endpoint
+   lock, halgw verifies the current device/connection generation, sends once,
+   and returns the generation attached to that exact call. The Go adapter must
+   never label an already-completed call with a later `/describe` result.
+
+The gate is falsifiable: inject a failure at every journal read/write boundary,
+reconnect the device between fence and send, and kill a worker after a real
+built-in file write. No unjournaled effect runs, no completed effect repeats,
+and the resumed node sees exactly the private workspace the first node wrote.
+
+### 23.3 Harden halgw without replacing it
+
+Do these small changes before a new implementation language:
+
+1. Replace `HTTPServer` with `ThreadingHTTPServer`. Per-endpoint locks already
+   preserve serialization at the device; the HTTP process should not serialize
+   unrelated pads, `/list`, and `/describe` behind a 20–60 second operation.
+2. Reload `fleet.json` atomically on revision/mtime change. `REGISTRY` is built
+   only at process start today, so enrollment changes require a restart.
+3. Add Fabric capability withdrawal/replacement. After the reachable roster is
+   empty, the adapter currently clears its private list but cannot remove the
+   old advert; status can say a provider exists while every handler refuses it.
+   The store and placement view need a tombstone or atomic
+   `ReplaceCapabilityInstances`, not a log-only degraded state.
+4. Route only to a compatible door. A caller that names `time.now` should not be
+   placed on a render or camera endpoint. The agent/device client derives the
+   required `kind` from the reviewed verb table or a live description and sends
+   it as a placement attribute. Actuator calls must name an endpoint explicitly.
+5. Add `-halgw.token-file`; do not infer a service credential through `$HOME`.
+   The shipped systemd template deliberately does not choose `User` or `HOME`.
+6. When Go loses the gateway response after dispatching a command/admin call,
+   report `INTERRUPTED_NON_IDEMPOTENT` / effect unknown. Fabric already clamps a
+   non-idempotent task to one attempt, so it will not auto-run twice; the missing
+   part is telling the operator not to resubmit blindly.
+
+### 23.4 The delegated child-call boundary
+
+A Fabric worker principal is intentionally not a general client principal, and
+a worker-only `Fabric` has no coordinator store. Do not solve composition by
+granting every worker permission to submit or publish every command subject.
+
+Add one coordinator-mediated delegated-call operation with this contract:
+
+- caller proves its live parent `{task_id, lease_epoch, worker_id, run_token}`;
+- requested capability is allowed by the parent capability's delegation policy;
+- coordinator creates/returns a child task with `parent=<cell>/<task_id>`;
+- idempotency key is derived from the parent run and semantic step/tool key;
+- the child carries the parent's trace and a narrower principal;
+- losing the parent lease cancels its wait, not the already-durable child row;
+- resume looks up the child by idempotency key and observes the original result;
+- child admin approval remains a coordinator decision and cannot be answered by
+  the worker that requested it.
+
+This boundary is useful beyond agentd: a cell adapter, workflow, or future UI
+automation can compose capabilities without turning a worker credential into a
+fleet-wide ambient authority.
+
+### 23.5 Route agent LLM turns through Fabric
+
+Agentd needs a `ChatCompleter` interface instead of constructing one concrete
+HTTP client inside every loop. Keep the direct HTTP implementation for
+standalone mode and add a Fabric implementation backed by delegated
+`llm.generate` child tasks.
+
+The current LLM proto is too narrow for this: it must represent tool
+definitions, assistant tool calls, tool results, finish reason, usage, and the
+servers' optional reasoning content without flattening them into text. Extend
+the additive v0 wire before replacing the client. `RunRequest.model` must become
+the `model` placement constraint it already claims to be; it is currently
+ignored in favor of the worker's fixed config.
+
+The selected capability owns timeout policy. Agentd's fixed 60-second model
+deadline is shorter than llama-swap's documented 40–60 second cold swap plus
+generation. Carry separate queue/swap/generation deadlines or use the selected
+capability timeout; never make a healthy cold load indistinguishable from a
+wedged backend.
+
+The child LLM task's result is the durable response. Token streaming is a UX
+projection of that task, not a second durable truth: stream partial text through
+Fabric's Reliable/Block lane, assemble and commit the final response, then let
+agentd journal `LLM_CALL_COMPLETED` before executing any returned tool call.
+
+Routing hosted models this way also removes provider API keys from `agent.run`.
+The OpenAI-compatible worker owns its provider credential; a resumed agent on
+another node only needs authority to request `llm.generate`, not access to the
+coordinator's SQLite vault.
+
+### 23.6 Give agentd typed device tools
+
+Expose three tools, not one arbitrary escape hatch and not one tool per firmware
+verb:
+
+| agent tool | Fabric capability | delivery | policy |
+|---|---|---|---|
+| `device_query` | `device.query` | durable child or low-latency delegated query | read-only, idempotent |
+| `device_command` | `device.command` | durable child, one attempt | external/reversible, non-idempotent |
+| `device_admin` | `device.admin` | durable child, initially blocked | dangerous/destructive, non-idempotent, human approval |
+
+Each takes `endpoint`, `method`, `args`, and optional `boot_id`; the wrapper
+checks the reviewed lane table and live description before delegation. Unknown
+verbs fail into admin. The child task id is journaled as the tool receipt. A
+replay awaits the same child and never issues the physical command again.
+
+For admin, agentd parks while the child is blocked. The deck/MCP surface shows
+the endpoint, method, risk, parent run, and exact approval command. Approval
+releases the child once; rejection returns a durable tool failure to the parent.
+
+### 23.7 User surface and timeout recovery
+
+The minimum valuable journey is:
+
+1. user starts one run and selects a model constraint, not a host;
+2. Fabric shows which model/provider was selected and why;
+3. the agent queries a device through halgw;
+4. a normal device command executes once;
+5. an admin command appears in one approval queue and executes once after
+   approval;
+6. killing the agent node resumes the run elsewhere without recalling a
+   completed model turn or repeating a completed device command;
+7. the event stream ends explicitly and the same run/task identifiers remain
+   visible in CLI, HTTP, MCP, and the deck.
+
+`POST /call` also needs an idempotency key and must return `task_id` after submit
+even when Await times out. The task continues durably today, but HTTP/MCP drops
+the identifier on that error, leaving a user unable to inspect/cancel it and
+tempting a duplicate manual submission.
+
+### 23.8 Raw latency baseline and budgets
+
+These are review evidence, not a replacement for the metrics work:
+
+| path | observed | interpretation |
+|---|---:|---|
+| local Fabric `/status`, 30 reads | 0.00049 s min / 0.00058 s mean / 0.00086 s max | control HTTP is not the bottleneck |
+| local agentd `/health`, 30 reads | 0.00048 / 0.00058 / 0.00098 s | daemon HTTP is not the bottleneck |
+| local llama-swap `/v1/models`, 30 reads | 0.00014 / 0.00018 / 0.00043 s | model listing is cheap locally |
+| live halgw `/list`, devices unavailable | 4.02 s | two safe probe attempts dominate |
+| two concurrent halgw `/list` reads | 4.02 s and 8.04 s | single-threaded HTTP head-of-line blocking is real |
+| current live task ledger, local probe | 0.154 s end-to-end with a 0.150 s handler | about 4 ms fabric overhead in this sample |
+| current live task ledger, remote probes | 0.198–0.210 s with 0.156 s handlers | about 42–54 ms queue/placement/link overhead in these samples |
+| current live hosted LLM success | 1.016 s end-to-end | one sample; almost all backend generation |
+| prior real-fleet pinned `Do`, 50 calls | Pi p50 0.3 ms / p95 2.0 ms; Fedora p50 3.0 ms / p95 12.6 ms | direct command lane is already cheap |
+| prior kill/failover gate | first reap about 31.6–33.6 s | lease detection dominates recovery |
+| device evidence | cast p50 22.9 ms to glass; capture about 535 ms | physical/device work dominates its healthy path |
+
+First latency goal: stream the first useful token/event instead of waiting for
+the full LLM response. Second: remove gateway-wide head-of-line blocking. Do not
+trade either for unfenced execution. Record queue delay, model swap, TTFT,
+generation, tool time, workspace sync, approval wait, and recovery as separate
+boundaries when the metrics layer is ready.
+
+### 23.9 Delivery order and acceptance gates
+
+1. **Correctness repair:** per-attempt built-ins, fail-closed journal, standalone
+   lease cancellation/fencing, safe standalone bind.
+2. **Gateway hardening:** atomic boot fence+call, threaded HTTP, registry reload,
+   capability withdrawal, ambiguous-effect classification.
+3. **Composition primitive:** scoped delegated child calls with stable
+   idempotency and parent linkage.
+4. **Fleet LLM:** complete wire, Fabric `ChatCompleter`, model constraint,
+   backend-aware timeout, then tokens over the reliable stream.
+5. **Fleet tools:** query, command, admin; durable child receipts and one approval
+   path.
+6. **Portability:** remote secrets no longer needed for model calls; add a
+   Darwin secure-workspace implementation before advertising `agent.run` on the
+   Mac. Until then, only Linux workers may advertise it.
+7. **Operations:** canary/drain/update workflow, automated credential renewal,
+   and replicated coordinator recovery. These follow the end-to-end product
+   gate, not precede it.
+
+The final gate is NORTHSTAR's two-node kill test plus a real device:
+
+- a completed LLM turn is not recalled;
+- a completed built-in write is present on the survivor;
+- a completed device command is not resent;
+- an interrupted non-idempotent command is marked effect-unknown and parked;
+- `device_admin` remains blocked across coordinator/worker restart, and one
+  approval causes one physical send;
+- a stale boot id prevents the send under an adversarial reconnect;
+- cancellation reaches model, child task, stream, and device wait;
+- the user receives the same run id, child task ids, streamed tail, and terminal
+  event after failover.
+
+### 23.10 Go rewrite trigger and source of truth
+
+Reconsider a Go halgw only after the changes above if at least one is true:
+
+- the hardened gateway remains material in measured p95/p99 call latency;
+- cast or another high-rate stream must move through the gateway process;
+- Python cannot make generation-check plus one physical send atomic;
+- deployment/crash behavior, rather than a device, is a demonstrated outage
+  source.
+
+Until then, a rewrite risks re-learning the mixed-firmware and at-most-once
+rules already encoded in `halgw.py` without creating the missing agent/LLM/tool
+composition.
+
+This file is the design source. `../fabric-fleet` is a checkout of the
+`realnode-fleet` branch used for live-provider work, not a second blueprint.
+Hosted-provider changes on that branch and fixes on `main` must merge through
+normal commits before a release; neither checkout should receive a hand-kept
+copy of this section.

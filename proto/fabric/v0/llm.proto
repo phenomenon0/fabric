@@ -22,6 +22,37 @@ option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct litera
 message ChatMessage {
   string role = 1;
   string content = 2;
+  // Additive OpenAI-compatible fields needed by an agent loop. Keeping them
+  // on the shared llm.generate contract means a delegated turn is not
+  // flattened to text and can safely round-trip tool execution state.
+  string reasoning_content = 3;
+  string name = 4;
+  repeated ToolCall tool_calls = 5;
+  string tool_call_id = 6;
+}
+
+message FunctionCall {
+  string name = 1;
+  string arguments = 2;
+}
+
+message ToolCall {
+  string id = 1;
+  string type = 2;
+  FunctionCall function = 3;
+}
+
+message ToolFunctionDef {
+  string name = 1;
+  string description = 2;
+  // Canonical JSON Schema. bytes avoids pretending protobuf has the same
+  // open value model as JSON while keeping the capability language-neutral.
+  bytes parameters_json = 3;
+}
+
+message ToolDef {
+  string type = 1;
+  ToolFunctionDef function = 2;
 }
 
 message GenerateRequest {
@@ -44,11 +75,14 @@ message GenerateRequest {
   // value the backend can distinguish. temperature 0 has no separate encoding
   // and is not offered rather than being silently rewritten.
   float temperature = 4;
+  repeated ToolDef tools = 5;
+  string tool_choice = 6;
 }
 
 message Usage {
   uint32 prompt_tokens = 1;
   uint32 completion_tokens = 2;
+  uint32 total_tokens = 3;
 }
 
 message GenerateReply {
@@ -58,4 +92,10 @@ message GenerateReply {
   // no other way to learn which.
   string model = 2;
   Usage usage = 3;
+  // message is authoritative for agent turns; text remains the compatible
+  // convenience projection for existing plain-generation clients.
+  ChatMessage message = 4;
+  string finish_reason = 5;
+  string id = 6;
+  int64 created = 7;
 }

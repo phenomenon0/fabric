@@ -24,6 +24,7 @@ import (
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/resourcebroker"
 )
 
 // Config is §15.1's second line: where llama-swap listens and where its config
@@ -32,6 +33,11 @@ type Config struct {
 	URL        string // "http://127.0.0.1:8080"
 	ConfigPath string // "~/.config/llama-swap/config.yaml"
 	Log        *slog.Logger
+	// Broker is the one process-wide host authority owned by fabric-worker.
+	// Nil keeps programmatic test embedders compatible; the deployed worker
+	// always supplies it so generation cannot bypass host admission.
+	Broker *resourcebroker.Broker
+	Device string
 }
 
 const (
@@ -137,6 +143,9 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
+	}
+	if cfg.Device == "" {
+		cfg.Device = "gpu0"
 	}
 	models, err := LoadConfig(cfg.ConfigPath)
 	if err != nil {
@@ -299,6 +308,20 @@ func (a *adapter) refresh(ctx context.Context) (bool, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		return a.probeFailed(), err
 	}
+	if a.cfg.Broker != nil {
+		residents := make([]resourcebroker.Resident, 0, len(r.Running))
+		for _, row := range r.Running {
+			if row.State != "" && row.State != "ready" {
+				continue
+			}
+			if bytes := a.vram[row.Model]; bytes > 0 {
+				residents = append(residents, resourcebroker.Resident{Model: row.Model, Bytes: bytes})
+			}
+		}
+		if err := a.cfg.Broker.ReconcileResidentSet(a.cfg.Device, residents); err != nil {
+			return false, fmt.Errorf("host resource reconcile: %w", err)
+		}
+	}
 	now := map[string]bool{}
 	for _, e := range r.Running {
 		// "ready" is the only state that has answered a request; a model that
@@ -378,10 +401,41 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	var brokerLease string
+	if a.cfg.Broker != nil {
+		requestID := fmt.Sprintf("llm:%s:%d", fabric.CallID(ctx), fabric.CallEpoch(ctx))
+		if fabric.CallID(ctx) == "" {
+			requestID = fmt.Sprintf("llm:command:%d", time.Now().UnixNano())
+		}
+		admission, err := a.cfg.Broker.Acquire(resourcebroker.AcquireRequest{
+			ID: requestID, Device: a.cfg.Device, Model: model, Bytes: a.vram[model], TTL: -1,
+		})
+		if err != nil {
+			return nil, &fabric.Error{Code: fabric.ErrAdmissionRejected.Code,
+				Message: "llm.generate host admission: " + err.Error(), Retryable: true}
+		}
+		brokerLease = admission.Lease.ID
+		if err := a.cfg.Broker.Pin(brokerLease); err != nil {
+			a.cfg.Broker.Release(brokerLease)
+			return nil, fmt.Errorf("llm.generate host pin: %w", err)
+		}
+		defer func() {
+			_ = a.cfg.Broker.Unpin(brokerLease)
+			a.cfg.Broker.Release(brokerLease)
+		}()
+	}
 	// The reply names the alias placement chose, not llama.cpp's echo of the
 	// GGUF path on the serving host: openaiwire.Chat fills it from `model` for
 	// exactly that reason.
 	out, err := openaiwire.Chat(ctx, a.http, a.cfg.URL, model, in)
+	// Whether the request succeeded or failed, make the backend's complete
+	// observed set the next broker truth before releasing this active-use pin.
+	// A failed probe leaves the pending reservation conservative until expiry.
+	if a.cfg.Broker != nil {
+		if _, reconcileErr := a.refresh(context.WithoutCancel(ctx)); reconcileErr != nil {
+			a.log.Warn("fabric/llamaswap: post-generation broker reconcile", "model", model, "err", reconcileErr)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

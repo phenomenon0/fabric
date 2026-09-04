@@ -149,8 +149,12 @@ type Capability struct {
 	Cost      *Cost  `protobuf:"bytes,10,opt,name=cost" json:"cost,omitempty"` // absent = free
 	// Full names accompany the fingerprints so a refusal can identify the two
 	// types that disagree. The fingerprint remains the routing authority.
-	RequestType   string `protobuf:"bytes,11,opt,name=request_type,json=requestType" json:"request_type,omitempty"`
-	ReplyType     string `protobuf:"bytes,12,opt,name=reply_type,json=replyType" json:"reply_type,omitempty"`
+	RequestType string `protobuf:"bytes,11,opt,name=request_type,json=requestType" json:"request_type,omitempty"`
+	ReplyType   string `protobuf:"bytes,12,opt,name=reply_type,json=replyType" json:"reply_type,omitempty"`
+	// Explicit child-capability authority for a handler of this capability.
+	// Empty means it cannot delegate; this is a policy, not an ambient worker
+	// credential grant.
+	Delegates     []string `protobuf:"bytes,13,rep,name=delegates" json:"delegates,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -267,6 +271,13 @@ func (x *Capability) GetReplyType() string {
 		return x.ReplyType
 	}
 	return ""
+}
+
+func (x *Capability) GetDelegates() []string {
+	if x != nil {
+		return x.Delegates
+	}
+	return nil
 }
 
 type Advert struct {
@@ -406,7 +417,7 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\x04Cost\x12$\n" +
 	"\x0eper_call_micro\x18\x01 \x01(\x03R\fperCallMicro\x12$\n" +
 	"\x0eper_unit_micro\x18\x02 \x01(\x03R\fperUnitMicro\x12\x12\n" +
-	"\x04unit\x18\x03 \x01(\tR\x04unit\"\xd9\x03\n" +
+	"\x04unit\x18\x03 \x01(\tR\x04unit\"\xf7\x03\n" +
 	"\n" +
 	"Capability\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x126\n" +
@@ -427,7 +438,8 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	" \x01(\v2\x0f.fabric.v0.CostR\x04cost\x12!\n" +
 	"\frequest_type\x18\v \x01(\tR\vrequestType\x12\x1d\n" +
 	"\n" +
-	"reply_type\x18\f \x01(\tR\treplyType\x1a8\n" +
+	"reply_type\x18\f \x01(\tR\treplyType\x12\x1c\n" +
+	"\tdelegates\x18\r \x03(\tR\tdelegates\x1a8\n" +
 	"\n" +
 	"AttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +

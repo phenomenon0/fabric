@@ -91,6 +91,7 @@ func run() error {
 	queue := fs.String("queue", "interactive", "queue to score placement against, and submit to (describe/explain/call)")
 	httpAddr := fs.String("http", "127.0.0.1:4280", "fabricd's control surface, for the commands that write")
 	timeout := fs.Duration("timeout", 5*time.Minute, "how long call waits for a reply")
+	idempotencyKey := fs.String("idempotency-key", "", "stable key for retrying the same call without creating another task")
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
 	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, read directly by the commands that only ask")
@@ -121,7 +122,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		return callCmd(*httpAddr, *db, args[1], a, *queue, args[2], *timeout)
+		return callCmd(*httpAddr, *db, args[1], a, *queue, args[2], *timeout, *idempotencyKey)
 	case "workers":
 		return workers(*cellN, *url, *creds)
 	case "enroll":

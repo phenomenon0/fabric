@@ -35,6 +35,7 @@ import (
 	"time"
 
 	fabric "github.com/phenomenon0/fabric"
+	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
 )
 
@@ -104,11 +105,12 @@ func routes(f *fabric.Fabric, st *store.Store, log *slog.Logger) http.Handler {
 
 	mux.HandleFunc("POST /call", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Capability string            `json:"capability"`
-			Attrs      map[string]string `json:"attrs"`
-			Queue      string            `json:"queue"`
-			Request    json.RawMessage   `json:"request"`
-			TimeoutMS  int               `json:"timeout_ms"`
+			Capability     string            `json:"capability"`
+			Attrs          map[string]string `json:"attrs"`
+			Queue          string            `json:"queue"`
+			Request        json.RawMessage   `json:"request"`
+			TimeoutMS      int               `json:"timeout_ms"`
+			IdempotencyKey string            `json:"idempotency_key"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(w, http.StatusBadRequest, err)
@@ -124,8 +126,31 @@ func routes(f *fabric.Fabric, st *store.Store, log *slog.Logger) http.Handler {
 		if in.Queue != "" {
 			opts = append(opts, fabric.Queue(in.Queue))
 		}
+		if in.IdempotencyKey != "" {
+			opts = append(opts, fabric.Idempotency(in.IdempotencyKey))
+		}
 		v, err := fabric.Call(ctx, f, in.Capability, in.Attrs, in.Request, opts...)
-		reply(w, v, err)
+		replyCall(w, v, err)
+	})
+
+	// Host-resource operations are low-latency, node-pinned commands, not
+	// durable scheduled tasks. This authenticated coordinator surface lets the
+	// Deck use the worker-owned authority without learning NATS credentials.
+	mux.HandleFunc("POST /hosts/{node}/resource", func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.PathValue("node")) == "" {
+			fail(w, http.StatusBadRequest, errors.New("resource request needs a node"))
+			return
+		}
+		var in fabricv0.ResourceRequest
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		out, err := fabric.Do[*fabricv0.ResourceReply](ctx, f, "host.resource", &in,
+			fabric.Prefer(r.PathValue("node")))
+		reply(w, out, err)
 	})
 
 	// The two writes that already existed as CLI-only operations. §B.3.3's
@@ -189,9 +214,37 @@ func reply[T any](w http.ResponseWriter, v T, err error) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// replyCall preserves the durable task receipt even when only the synchronous
+// wait failed. Retrying without that id would invite a second physical effect;
+// the caller can instead inspect the task or repeat the same idempotency key.
+func replyCall(w http.ResponseWriter, v fabric.CallResult, err error) {
+	if err == nil {
+		reply(w, v, nil)
+		return
+	}
+	type callFailure struct {
+		fabric.CallResult
+		Error     string `json:"error"`
+		Code      string `json:"code,omitempty"`
+		Retryable bool   `json:"retryable"`
+	}
+	out := callFailure{CallResult: v, Error: err.Error()}
+	var e *fabric.Error
+	if errors.As(err, &e) {
+		out.Code = e.Code
+		out.Retryable = e.Retryable
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusFor(err))
+	_ = json.NewEncoder(w).Encode(out)
+}
+
 type none struct{}
 
 func statusFor(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
 	var e *fabric.Error
 	if !errors.As(err, &e) {
 		return http.StatusInternalServerError
@@ -199,6 +252,8 @@ func statusFor(err error) int {
 	switch e.Code {
 	case fabric.ErrNotFound.Code:
 		return http.StatusNotFound
+	case fabric.ErrTimeout.Code:
+		return http.StatusGatewayTimeout
 	case fabric.ErrSchemaMismatch.Code:
 		return http.StatusBadRequest
 	case fabric.ErrNoWorker.Code:
