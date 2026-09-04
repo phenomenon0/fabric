@@ -71,13 +71,16 @@ var standbyName = "fabricd-standby-" + runTag
 //     stays half black-holed for as long as the test lets it live. Measured
 //     below rather than worked around.
 //
-// ponytail: both coordinators share one SQLite file. §13.1 specifies a
-// replicated store (Litestream/rsync), not a shared one, and building that
-// replication is phase 8's other half. Sharing the file isolates the fence and
-// the takeover from the replication, which is the thing being tested here —
-// and it makes the test strictly harsher, because the stale leader's reaper
-// and placer write into the same ledger the new leader is using rather than
-// into a copy nobody reads.
+// ponytail: both coordinators share one SQLite file, and keep sharing it now
+// that §13.1 rule 3 is built (fabricd -replicate, replica/). Sharing isolates
+// the fence and the takeover — the thing this test is for — from the
+// replication, and it makes the test strictly harsher, because the stale
+// leader's reaper and placer write into the same ledger the new leader is
+// using rather than into a copy nobody reads. Replication is covered where it
+// can be made to fail: replica/replica_test.go over an in-process bus, and a
+// two-fabricd SIGKILL takeover on an external bus. Point the standby at its
+// own -db and give both -replicate to exercise the two together, once there is
+// a reason to test them coupled rather than separately.
 func TestFailover(t *testing.T) {
 	fo := setupFailover(t)
 

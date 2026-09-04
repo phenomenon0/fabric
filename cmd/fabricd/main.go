@@ -1,11 +1,12 @@
 // Command fabricd is the coordinator (BLUEPRINT §9.3): the SQLite ledger, the
 // scheduler, and the embedded NATS server every worker dials.
 //
-// One process, one ledger. §13.1's failover is not built — there is no standby
-// and no WAL shipping — but the fence it rests on is: fabricd holds
-// FABRIC_CELLS/coord.<cell> by CAS and stamps the epoch it won onto every
-// Assign, so a second fabricd on the same bus cannot quietly place work
-// alongside this one.
+// One process, one ledger, and §13.1's three mechanisms over it: fabricd holds
+// FABRIC_CELLS/coord.<cell> by CAS (rule 1), stamps the epoch it won onto every
+// Assign so a second fabricd on the same bus cannot quietly place work
+// alongside this one (rule 2), and — with -replicate — ships that ledger to the
+// bus's object store and restores from it on takeover (rule 3), so the standby
+// rule 1 elects inherits the cell's state instead of an empty database.
 package main
 
 import (
@@ -25,6 +26,7 @@ import (
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/cell"
 	"github.com/phenomenon0/fabric/enroll"
+	"github.com/phenomenon0/fabric/replica"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
 )
@@ -82,9 +84,20 @@ func run() error {
 		// How long that trail must be kept is an operator's policy, so 0 (keep
 		// forever) stays the default and the sweep does not run at all.
 		keep = flag.Duration("event-retention", 0, "prune the journal of tasks finalized longer ago than this; 0 keeps every row")
+		// §13.1 rule 3: the store is replicated, not shared. On this interval
+		// the leader ships a snapshot of the ledger to the bus's object store,
+		// and a coordinator restores from it on takeover — which is what makes
+		// the standby rule 1 elects something other than an empty database.
+		//
+		// Off by default because replication only means anything when the
+		// object store outlives the machine being replicated away from, i.e.
+		// with -nats pointing at a server this coordinator does not host. A
+		// single embedded fabricd shipping to itself would pay the snapshot
+		// and survive nothing.
+		replicate = flag.Duration("replicate", 0, "ship a ledger snapshot to the bus this often, and restore from one on takeover (§13.1); 0 disables replication")
 	)
 	flag.Parse()
-	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, natsURL: *natsURL, renew: *renew, keep: *keep}
+	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -110,6 +123,9 @@ type config struct {
 	// keep is how long a finalized task's journal is retained; 0 keeps it
 	// forever. See the -event-retention flag.
 	keep time.Duration
+	// replicate is the ledger snapshot interval; 0 disables both shipping and
+	// restore-on-takeover. See the -replicate flag.
+	replicate time.Duration
 }
 
 func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
@@ -121,12 +137,6 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	if err := bus.CheckToken("-cell", cfg.cell); err != nil {
 		return err
 	}
-	st, err := store.Open(cfg.db)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
 	bcfg := natsbus.Config{Cell: cfg.cell, Creds: cfg.creds}
 	if cfg.auth {
 		// A joiner hosts no server, so it has nothing to put in operator-trusted
@@ -189,6 +199,31 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		return fmt.Errorf("coordinator lease: %w", err)
 	}
 
+	// Between winning the lease and opening the ledger, and nowhere else.
+	// After, because a standby that restored while the old leader still held
+	// the lease would be copying a file that is still being written to; before,
+	// because Restore replaces that file on disk and a store already holding it
+	// open would keep serving the rows that used to be there.
+	if cfg.replicate > 0 {
+		p, err := replica.Restore(ctx, b, b, cfg.cell, cfg.db, log)
+		if err != nil {
+			// Refusing to start is the point. A coordinator that shrugs off a
+			// failed restore comes up leading the cell with whatever stale or
+			// empty ledger is on its own disk, and starts reaping and
+			// re-placing against it — which is the split brain the epoch
+			// prevents, arrived at through the back door.
+			return fmt.Errorf("restoring the replicated ledger: %w", err)
+		}
+		if p == nil {
+			log.Info("fabricd: no newer replica to restore", "db", cfg.db)
+		}
+	}
+	st, err := store.Open(cfg.db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
 	co := sched.New(sched.Config{
 		Store: st, Bus: b, Cell: cfg.cell, Now: time.Now,
 		Interval: sched.CycleEvery, CoordEpoch: lease.Epoch(), EventRetention: cfg.keep, Log: log,
@@ -208,6 +243,26 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		defer close(renewed)
 		renew(ctx, lease, cfg.renew, lost, log)
 	}()
+	if cfg.replicate > 0 {
+		// Shipping is started after the scheduler, not before: the first
+		// snapshot should contain whatever the takeover's REAP wrote, so that
+		// a coordinator failing over twice in a row does not lose the first
+		// takeover's decisions.
+		//
+		// Its errors reach the same channel as a lost renewal, because they
+		// mean the same thing. replica.Ship only returns when the pointer has
+		// moved to a higher epoch, which is another coordinator leading — the
+		// renewal will reach that conclusion too, within a TTL, and this just
+		// gets there sooner.
+		go func() {
+			if err := replica.Ship(ctx, b, b, cfg.cell, cfg.db, lease.Epoch(), cfg.replicate, log); err != nil {
+				select {
+				case lost <- err:
+				default:
+				}
+			}
+		}()
+	}
 	log.Info("fabricd: serving", "url", b.URL(), "db", cfg.db, "cell", cfg.cell, "coord_epoch", lease.Epoch())
 	select {
 	case <-ctx.Done():
