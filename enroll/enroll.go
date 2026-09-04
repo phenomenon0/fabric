@@ -164,6 +164,16 @@ type Permissions struct {
 // (and any fabricd -nats standby): every task lane incl. the per-worker
 // forms, the cell mailbox, both KV buckets and full JetStream API — the
 // coordinator is the process that creates buckets and streams.
+//
+// §13.2 federation is what makes the following reachable, but the hole is
+// pre-existing: "$KV.>" is not "this cell's two buckets", it is every bucket
+// in the account. A coordinator holding creds minted for cell "lab" can
+// publish "$KV.FABRIC_CELLS." + bus.KeyCoord("home") — a legal "$KV.>"
+// publish — and overwrite the PARENT's coordinator-lease value, in the very
+// bucket Invariant XV's fence is built on. "$O.>" has the same shape for the
+// object store. Both are narrowed to this cell's own keys, built from
+// bus.KeyWorkers/bus.KeyCells so the permission can never name a key the
+// bucket layout does not have (BLUEPRINT.md:1341's own gotcha).
 func CoordinatorPermissions(cell string) Permissions {
 	return Permissions{
 		Subscribe: []string{
@@ -179,10 +189,24 @@ func CoordinatorPermissions(cell string) Permissions {
 			// nil for a refused publish. $JS.API.> does not cover it: NATS
 			// matches a token at a time and ACK is not API.
 			"$JS.ACK.>",
-			"$KV.>",
-			"$O.>",
+			"$KV.FABRIC_WORKERS." + bus.KeyWorkers(cell) + ">",
+			"$KV.FABRIC_CELLS." + bus.KeyCells(cell) + ">",
+			"$O.FABRIC_OBJECTS.>",
 			inbox,
 		},
+		// Cell-scoping the KV/object lines above still leaves "$JS.API.>"
+		// itself account-wide JetStream admin (same reasoning as
+		// denyJetStreamAdmin below), and the coordinator is a worse holder of
+		// it than a worker: unlike a worker it also DOES need STREAM.CREATE
+		// and STREAM.UPDATE, because it is the process that calls
+		// CreateOrUpdateKeyValue (bus/nats/nats.go openKV, only when b.srv !=
+		// nil) to make the buckets in the first place. Denying those two
+		// would fail fabricd's own boot self-mint at the first bucket open.
+		// DELETE/PURGE/SNAPSHOT/RESTORE/MSG.DELETE/ACCOUNT.PURGE stay denied
+		// — those are exactly the verbs the escalation above needs: a
+		// coordinator minted for "lab" purging KV_FABRIC_CELLS account-wide
+		// via $JS.API, which no DenyPublish used to permit.
+		DenyPublish: denyCoordinatorJetStreamAdmin,
 	}
 }
 
@@ -257,6 +281,21 @@ var denyJetStreamAdmin = []string{
 	"$JS.API.STREAM.PURGE.>",
 	"$JS.API.STREAM.CREATE.>",
 	"$JS.API.STREAM.UPDATE.>",
+	"$JS.API.STREAM.SNAPSHOT.>",
+	"$JS.API.STREAM.RESTORE.>",
+	"$JS.API.STREAM.MSG.DELETE.>",
+	"$JS.API.ACCOUNT.PURGE.>",
+}
+
+// denyCoordinatorJetStreamAdmin is denyJetStreamAdmin minus STREAM.CREATE.>
+// and STREAM.UPDATE.>: the coordinator, unlike a worker, IS the bucket maker
+// (openKV calls CreateOrUpdateKeyValue when b.srv != nil), so those two verbs
+// must stay allowed. DELETE, PURGE, SNAPSHOT, RESTORE, MSG.DELETE and
+// ACCOUNT.PURGE stay denied — CoordinatorPermissions's doc comment above has
+// the escalation this closes.
+var denyCoordinatorJetStreamAdmin = []string{
+	"$JS.API.STREAM.DELETE.>",
+	"$JS.API.STREAM.PURGE.>",
 	"$JS.API.STREAM.SNAPSHOT.>",
 	"$JS.API.STREAM.RESTORE.>",
 	"$JS.API.STREAM.MSG.DELETE.>",

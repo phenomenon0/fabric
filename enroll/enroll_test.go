@@ -164,10 +164,41 @@ func TestCoordinatorClaims(t *testing.T) {
 			t.Fatalf("coordinator sub perms %v lack %s", uc.Permissions.Sub.Allow, want)
 		}
 	}
-	for _, want := range []string{"fabric.home.>", "$JS.API.>", "$JS.ACK.>", "$KV.>", "$O.>"} {
+	for _, want := range []string{
+		"fabric.home.>", "$JS.API.>", "$JS.ACK.>",
+		"$KV.FABRIC_WORKERS." + bus.KeyWorkers("home") + ">",
+		"$KV.FABRIC_CELLS." + bus.KeyCells("home") + ">",
+		"$O.FABRIC_OBJECTS.>",
+	} {
 		if !contains(uc.Permissions.Pub.Allow, want) {
 			t.Fatalf("coordinator pub perms %v lack %s", uc.Permissions.Pub.Allow, want)
 		}
+	}
+}
+
+// TestACoordinatorCannotWriteAnotherCellsLease is the §13.2 escalation gate:
+// CoordinatorPermissions("lab") must not hold a publish permission that
+// matches "home"'s coordinator-lease key in FABRIC_CELLS, because that key is
+// Invariant XV's fence — a coordinator that could overwrite it could hand a
+// partitioned "home" worker a stale epoch and never know it raised a foreign
+// cell's counter to get there. "$KV.>" (pre-fix) matches every bucket in the
+// account, "lab"'s own key included, so the assertion has to be honest NATS
+// wildcard matching (matchesAny/matchTokens, not strings.HasPrefix) or a
+// pattern that merely looks narrower than "$KV.>" would still pass it.
+func TestACoordinatorCannotWriteAnotherCellsLease(t *testing.T) {
+	p := CoordinatorPermissions("lab")
+	leak := "$KV.FABRIC_CELLS." + bus.KeyCoord("home")
+	if matchesAny(p.Publish, leak) {
+		t.Fatalf("lab's coordinator publish perms %v match %q, another cell's coordinator lease",
+			p.Publish, leak)
+	}
+	// The honest other direction: a fix that also refused "lab"'s own lease
+	// key would pass the assertion above by being too narrow instead of
+	// correctly scoped, and a coordinator that cannot renew its own lease
+	// fails Invariant XV a different way.
+	own := "$KV.FABRIC_CELLS." + bus.KeyCoord("lab")
+	if !matchesAny(p.Publish, own) {
+		t.Fatalf("lab's coordinator publish perms %v do not match its own lease key %q", p.Publish, own)
 	}
 }
 
