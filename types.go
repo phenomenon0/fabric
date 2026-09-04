@@ -5,6 +5,9 @@
 package fabric
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -50,6 +53,57 @@ func (r Resources) Sub(o Resources) Resources { return res.Sub(r, o) }
 // ponytail: the whole of nothing is available. If a caller ever needs "fraction
 // *used*" instead, it wants 1-Frac, not a second sense of this function.
 func (r Resources) Frac(total Resources, k string) float64 { return res.Frac(r, total, k) }
+
+// resourceUnits are the suffixes ParseResources accepts. Binary only: every
+// resource the blueprint names in bytes (§8.3's vram_bytes) is a hardware
+// quantity, and a card advertised as 24GB when it has 24GiB is a reservation
+// that fits on paper and OOMs on the node.
+var resourceUnits = map[string]int64{
+	"": 1, "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "Ti": 1 << 40,
+	"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40,
+}
+
+// ParseResources reads "vram_bytes=24GiB,cpu_milli=8000" into Resources.
+//
+// It exists because capacity a node does not declare is capacity placement
+// cannot use: §8's filter reads a key missing from Total as zero, so a GPU node
+// with no vram_bytes is refused every llm.generate on the machine it is meant
+// to serve. Nothing probes the card — reading VRAM means cgo or shelling out to
+// nvidia-smi, and on this fleet llama-swap is the arbiter anyway (Invariant
+// XI); the operator who wrote the unit file knows the number.
+//
+// Lives here, not in cmd/fabric-worker, because cmd/fabricd's §13.2 -parent-
+// resources flag needs it too and a function in package main is unreachable
+// from a second main.
+func ParseResources(s string) (Resources, error) {
+	out := Resources{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			return nil, fmt.Errorf("resource %q is not key=value", part)
+		}
+		digits := strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' })
+		suffix := ""
+		if digits >= 0 {
+			v, suffix = v[:digits], v[digits:]
+		}
+		mul, known := resourceUnits[suffix]
+		if !known {
+			return nil, fmt.Errorf("resource %q: unknown unit %q (want one of Ki/Mi/Gi/Ti[B])", part, suffix)
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("resource %q: %w", part, err)
+		}
+		out[k] = n * mul
+	}
+	return out, nil
+}
 
 // Cost is what a metered capability charges, in micro-USD (BLUEPRINT §8.5).
 // Zero for local hardware.

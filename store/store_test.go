@@ -654,6 +654,35 @@ func TestOpenAddsAColumnToAnOlderDatabase(t *testing.T) {
 	}
 }
 
+// Before this, Submission.Parent was set by nothing and read by nothing: the
+// column existed only via the ALTER in migrate.go and a raw UPDATE in
+// TestOpenAddsAColumnToAnOlderDatabase above. This is the test that fails if
+// Submit stops writing it, or scanTask's column order drifts from taskCols
+// and starts reading a neighboring column's value back as Parent.
+func TestParentRoundTripsThroughSubmitAndGet(t *testing.T) {
+	s := open(t)
+	id := submit(t, s, Submission{Idempotent: true, Parent: "child-cell/parent-task-1"})
+	got, err := s.Get(id)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Parent != "child-cell/parent-task-1" {
+		t.Errorf("Parent = %q, want %q", got.Parent, "child-cell/parent-task-1")
+	}
+
+	// A locally submitted task (no Parent) must read back empty, not the
+	// previous row's value or some sentinel — strOrNil(sub.Parent) has to
+	// write SQL NULL, not the empty string, for that to hold.
+	localID := submit(t, s, Submission{Idempotent: true})
+	local, err := s.Get(localID)
+	if err != nil {
+		t.Fatalf("get local: %v", err)
+	}
+	if local.Parent != "" {
+		t.Errorf("Parent of a local submit = %q, want empty", local.Parent)
+	}
+}
+
 // The journal is append-only and every writer is retried, so idempotence is the
 // index's job: agentd's dedupe trick keyed on (task_id, dedupe_key). Without it
 // a lease renewed every 10 s writes three RENEWED rows per 30 s lease and the

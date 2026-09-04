@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -156,53 +155,6 @@ func pick(names string) ([]string, error) {
 	return out, nil
 }
 
-// units are the suffixes -resources accepts. Binary only: every resource the
-// blueprint names in bytes (§8.3's vram_bytes) is a hardware quantity, and a
-// card advertised as 24GB when it has 24GiB is a reservation that fits on
-// paper and OOMs on the node.
-var units = map[string]int64{
-	"": 1, "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "Ti": 1 << 40,
-	"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40,
-}
-
-// parseResources reads "vram_bytes=24GiB,cpu_milli=8000" into §4.1's map.
-//
-// It exists because capacity a node does not declare is capacity placement
-// cannot use: §8's filter reads a key missing from Total as zero, so a GPU node
-// with no vram_bytes is refused every llm.generate on the machine it is meant
-// to serve. Nothing probes the card — reading VRAM means cgo or shelling out to
-// nvidia-smi, and on this fleet llama-swap is the arbiter anyway (Invariant
-// XI); the operator who wrote the unit file knows the number.
-func parseResources(s string) (fabric.Resources, error) {
-	out := fabric.Resources{}
-	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(part, "=")
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-		if !ok || k == "" || v == "" {
-			return nil, fmt.Errorf("resource %q is not key=value", part)
-		}
-		digits := strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' })
-		suffix := ""
-		if digits >= 0 {
-			v, suffix = v[:digits], v[digits:]
-		}
-		mul, known := units[suffix]
-		if !known {
-			return nil, fmt.Errorf("resource %q: unknown unit %q (want one of Ki/Mi/Gi/Ti[B])", part, suffix)
-		}
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("resource %q: %w", part, err)
-		}
-		out[k] = n * mul
-	}
-	return out, nil
-}
-
 // vramBytes reads -openai.vram through -resources' parser, because it is the
 // same quantity: a knob that took 16GiB in one flag and raw bytes in its
 // sibling is a 16-byte reservation at best and a 1.6 GiB over-book at worst.
@@ -211,7 +163,7 @@ func vramBytes(s string) (int64, error) {
 	if s == "" {
 		return 0, nil
 	}
-	r, err := parseResources("vram_bytes=" + s)
+	r, err := fabric.ParseResources("vram_bytes=" + s)
 	if err != nil {
 		return 0, fmt.Errorf("-openai.vram: %w", err)
 	}
@@ -298,7 +250,7 @@ func run() error {
 	// per-vendor code, and the number an operator types is the one they are
 	// willing to have booked.
 	total := fabric.Resources{"cpu_milli": int64(runtime.NumCPU()) * 1000}
-	extra, err := parseResources(*resFlag)
+	extra, err := fabric.ParseResources(*resFlag)
 	if err != nil {
 		return err
 	}

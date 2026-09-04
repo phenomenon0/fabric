@@ -7,6 +7,11 @@
 // alongside this one (rule 2), and — with -replicate — ships that ledger to the
 // bus's object store and restores from it on takeover (rule 3), so the standby
 // rule 1 elects inherits the cell's state instead of an empty database.
+//
+// With -parent, this cell is also §13.2's federation child: fabricd Attaches
+// its own store and coordinator to a second worker.Worker registered on the
+// PARENT cell's bus (adapters/cell.Register), so the parent's coordinator can
+// place work on this whole cell exactly as it would on any single node.
 package main
 
 import (
@@ -22,6 +27,8 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/phenomenon0/fabric"
+	celladapter "github.com/phenomenon0/fabric/adapters/cell"
 	"github.com/phenomenon0/fabric/bus"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/cell"
@@ -95,9 +102,39 @@ func run() error {
 		// single embedded fabricd shipping to itself would pay the snapshot
 		// and survive nothing.
 		replicate = flag.Duration("replicate", 0, "ship a ledger snapshot to the bus this often, and restore from one on takeover (§13.1); 0 disables replication")
+		// §13.2: empty means "no federation", the default for every cell that
+		// is not itself a device with a parent to report up to. Named, not
+		// inferred: nothing about a cell's own config says whether it has a
+		// parent, and guessing wrong either silently strands a device's
+		// capabilities inside its own cell or federates one that was never
+		// meant to be reachable from the parent's coordinator.
+		parent = flag.String("parent", "", "parent cell name (§13.2); empty disables federation")
+		// Defaults to -creds because the common case is one operator identity
+		// enrolled for both hops; named separately because the parent and
+		// child cells are not guaranteed to share an authority, and a bridge
+		// device commonly enrolls once per cell it touches.
+		parentCreds = flag.String("parent-creds", "", "NATS credentials file for the parent bus (§9.4); empty means -creds")
+		// The §13.2 envelope: what this whole cell is allowed to advertise
+		// upward, independent of what any single member node declares.
+		// Through fabric.ParseResources so an operator types the same
+		// "vram_bytes=24GiB" units -resources already accepts on
+		// cmd/fabric-worker, not a second syntax to learn.
+		parentResFlag = flag.String("parent-resources", "", "capacity this cell advertises to -parent, e.g. cpu_milli=4000,vram_bytes=24GiB")
 	)
 	flag.Parse()
-	cfg = config{db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate}
+	parentRes, err := fabric.ParseResources(*parentResFlag)
+	if err != nil {
+		return fmt.Errorf("-parent-resources: %w", err)
+	}
+	pc := *parentCreds
+	if pc == "" {
+		pc = *creds
+	}
+	cfg = config{
+		db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth,
+		natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate,
+		parent: *parent, parentCreds: pc, parentRes: parentRes,
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -126,6 +163,14 @@ type config struct {
 	// replicate is the ledger snapshot interval; 0 disables both shipping and
 	// restore-on-takeover. See the -replicate flag.
 	replicate time.Duration
+	// parent is the §13.2 parent cell name; empty disables federation.
+	// parentCreds is its NATS credentials file (defaults to creds, see -parent-
+	// creds). parentRes is the capacity envelope this cell advertises upward
+	// (see -parent-resources), parsed here rather than in serve so a test can
+	// hand it a config literal directly, the same way it hands renew/keep/
+	// replicate typed durations rather than flag strings.
+	parent, parentCreds string
+	parentRes           fabric.Resources
 }
 
 func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
@@ -137,6 +182,17 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	if err := bus.CheckToken("-cell", cfg.cell); err != nil {
 		return err
 	}
+	if cfg.parent != "" {
+		if err := bus.CheckToken("-parent", cfg.parent); err != nil {
+			return err
+		}
+		// Self-federation would put this cell's own advert in its own
+		// FABRIC_WORKERS bucket, so its own coordinator would place tasks on
+		// itself through the bridge — a loop, not federation.
+		if cfg.parent == cfg.cell {
+			return fmt.Errorf("-parent %q is the same as -cell: a cell cannot be its own parent", cfg.parent)
+		}
+	}
 	bcfg := natsbus.Config{Cell: cfg.cell, Creds: cfg.creds}
 	if cfg.auth {
 		// A joiner hosts no server, so it has nothing to put in operator-trusted
@@ -145,6 +201,14 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		// file minted on the coordinator host and shipped to it (§A.2.2).
 		if cfg.natsURL != "" {
 			return errors.New("-auth starts the embedded server; a -nats joiner is given its credentials with -creds")
+		}
+		// -parent's second natsbus.Open dials this same embedded server as a
+		// second principal (D3); §9.4's operator-trusted mode has no path for
+		// a coordinator to mint itself credentials to its own server twice
+		// over, and the deployment that actually wants an auth'd federated
+		// child embedding its own server is not one this change implements.
+		if cfg.parent != "" {
+			return errors.New("-auth together with -parent is not supported: that is the \"child embeds its own auth'd server\" topology, which this change does not implement")
 		}
 		a, credsPath, err := enroll.Coordinator(cfg.cell, cfg.db)
 		if err != nil {
@@ -175,6 +239,26 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		return err
 	}
 	defer b.Close()
+
+	// D3: a second *Bus, scoped Cell: cfg.parent, because natsbus Bus.bucket()
+	// (bus/nats/nats.go:792) checks every KV key's prefix against the one
+	// cell name this Bus was opened with — one connection cannot serve both
+	// cells' FABRIC_WORKERS/FABRIC_CELLS namespaces no matter how many
+	// physical NATS servers are involved. Same physical server as b either
+	// way: cfg.natsURL when b joined one, b.URL() when b just embedded one
+	// (which is also what lets a single test process run both fabricd's).
+	var parentBus *natsbus.Bus
+	if cfg.parent != "" {
+		parentURL := cfg.natsURL
+		if parentURL == "" {
+			parentURL = b.URL()
+		}
+		parentBus, err = natsbus.Open(ctx, natsbus.Config{URL: parentURL, Cell: cfg.parent, Creds: cfg.parentCreds})
+		if err != nil {
+			return fmt.Errorf("dialing parent cell %q: %w", cfg.parent, err)
+		}
+		defer parentBus.Close()
+	}
 
 	// The owner is host-and-boot, not just host: two fabricd started in
 	// sequence on the same machine are two leaders, and the epoch has to move
@@ -264,6 +348,31 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		}()
 	}
 	log.Info("fabricd: serving", "url", b.URL(), "db", cfg.db, "cell", cfg.cell, "coord_epoch", lease.Epoch())
+
+	if cfg.parent != "" {
+		// Attach, not Open: this process already holds cfg.cell's coordinator
+		// lease and built st/co directly (D3's "fabricd already has all
+		// four" — fabric.go's Attach doc). fabric.Open would CAS-claim the
+		// same lease a second time and lose to itself.
+		child, err := fabric.Attach(ctx, fabric.Config{Cell: cfg.cell, Store: cfg.db, Bus: b, Now: time.Now, Log: log}, st, co, lease.Epoch())
+		if err != nil {
+			return fmt.Errorf("attaching %s for federation: %w", cfg.cell, err)
+		}
+		defer child.Close()
+		bridge, err := celladapter.Register(ctx, celladapter.Config{
+			Parent: cfg.parent, Cell: cfg.cell, Node: hostname,
+			Bus: parentBus, Child: child, Resources: cfg.parentRes, Log: log,
+		})
+		if err != nil {
+			return fmt.Errorf("registering %s as a worker of %s: %w", cfg.cell, cfg.parent, err)
+		}
+		// Registered before the store, closed before it too (defer LIFO):
+		// tearing the bridge and its Attach'd Fabric down while st/co are
+		// still open lets Close's own in-flight relay finish landing its
+		// last AwaitBytes instead of reading from a closed store.
+		defer bridge.Close()
+		log.Info("fabricd: federated", "cell", cfg.cell, "parent", cfg.parent)
+	}
 	select {
 	case <-ctx.Done():
 		// Wait for the renew goroutine before handing the lease back. Both see

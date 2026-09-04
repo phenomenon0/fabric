@@ -165,7 +165,7 @@ func TestResourcesFlagParsesTheUnitsAnOperatorWillType(t *testing.T) {
 		{in: "vram_bytes=-1", wantE: "unknown unit"},
 	} {
 		t.Run(c.in, func(t *testing.T) {
-			got, err := parseResources(c.in)
+			got, err := fabric.ParseResources(c.in)
 			if c.wantE != "" {
 				if err == nil {
 					t.Fatalf("parseResources(%q) = %v, want an error naming %q", c.in, got, c.wantE)

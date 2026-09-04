@@ -74,6 +74,14 @@ type Fabric struct {
 	lease   *cell.Lease
 	renewed chan struct{}
 
+	// attached is true for a Fabric built by Attach, which wraps a store and
+	// coordinator it does not own (see Attach). epoch is the coord_epoch
+	// Attach was given for that lease; coordEpoch prefers it over
+	// f.lease.Epoch() because an attached Fabric has no lease of its own to
+	// read one from.
+	attached bool
+	epoch    uint64
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -192,6 +200,56 @@ func Open(ctx context.Context, cfg Config) (*Fabric, error) {
 	return f, nil
 }
 
+// Attach wraps a cell this process already leads in the Fabric surface,
+// without taking the lease Open would.
+//
+// Open with Config.Store calls leadCell (below), which CAS-claims the cell's
+// coordinator lease and hard-refuses with ErrHeld when the cell already has
+// one. cmd/fabricd already holds that lease by construction — it built the
+// store.Store and sched.Coordinator directly and IS the coordinator (D3) — so
+// it cannot fabric.Open its own cell to get the Submit surface: that would be
+// fabricd racing itself for the key it is already holding, and losing, since
+// leadCell does not know the holder is its own process.
+//
+// §13.2's federation adapter needs only four things to Submit — f.obj (§11
+// spill), f.st, f.coord (Ingest and nudge) and the coordinator epoch (D4) —
+// and fabricd already has all four. Attach takes no lease, starts no renew
+// goroutine, and Close (below) does not close the store or the coordinator:
+// this Fabric does not own them, the caller does, and it keeps running them
+// after Close returns.
+func Attach(ctx context.Context, cfg Config, st *store.Store, co *sched.Coordinator, epoch uint64) (*Fabric, error) {
+	if cfg.Cell == "" {
+		cfg.Cell = "home"
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.Bus == nil {
+		cfg.Bus = inproc.New()
+	}
+	if cfg.Objects == "" {
+		cfg.Objects = DefaultObjectDir(cfg.Store)
+	}
+
+	f := &Fabric{cfg: cfg, bus: cfg.Bus, attached: true, epoch: epoch}
+	f.ctx, f.cancel = context.WithCancel(ctx)
+
+	// Same ordering guarantee as Open (§11): the CAS has to be open before
+	// anything reaches Submit's spill.
+	obj, err := object.Open(cfg.Objects, objectBus(f.bus))
+	if err != nil {
+		f.cancel()
+		return nil, err
+	}
+	f.obj = obj
+	f.st = st
+	f.coord = co
+	return f, nil
+}
+
 // leadCell takes §13.1's coordinator lease before this Fabric starts placing.
 //
 // Open used to build sched.Config with no CoordEpoch, so its coordinator
@@ -281,7 +339,16 @@ func (f *Fabric) renew() {
 
 // coordEpoch is the epoch every Assign this coordinator sends is stamped with.
 // Zero without a lease, which is the single-process case §13.1 allows.
+//
+// Attach's Fabric holds no lease — f.lease stays nil, see Attach — so it is
+// checked first: falling through to the f.lease branch would read a lease
+// that was never claimed and silently stamp 0 on everything an attached
+// Fabric submits, which is exactly the ambiguous epoch §13.1 exists to rule
+// out.
 func (f *Fabric) coordEpoch() uint64 {
+	if f.attached {
+		return f.epoch
+	}
 	if f.lease == nil {
 		return 0
 	}
@@ -320,6 +387,12 @@ func (f *Fabric) Close() error {
 	f.cancel()
 	if f.w != nil {
 		f.w.Close()
+	}
+	// Attach wraps a store and coordinator it did not open — the caller still
+	// owns and is still running them (see Attach) — so closing them here
+	// would pull them out from under whoever called Attach.
+	if f.attached {
+		return nil
 	}
 	if f.coord != nil {
 		f.coord.Close()
@@ -489,6 +562,19 @@ func (f *Fabric) advertise() error {
 	return f.w.Heartbeat(f.ctx, f.cfg.Now())
 }
 
+// Workers returns every worker this cell's coordinator currently knows about
+// (store/store.go:299). §13.2's adapter builds its upward advert (D5) from
+// this rather than the KV bucket, because the store is already what
+// sched/coordinator.go:373 maintains and placement filters, and re-reading
+// the bucket instead would reintroduce TTL-expiry-produces-no-delete-event
+// (sched/coordinator.go:282) in a second place.
+func (f *Fabric) Workers() ([]*store.Worker, error) {
+	if f.st == nil {
+		return nil, &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
+	}
+	return f.st.Workers()
+}
+
 // ---- options -------------------------------------------------------------
 
 type TaskSpec struct {
@@ -504,6 +590,10 @@ type TaskSpec struct {
 	Scope          string
 	EstimatedUnits int64
 	MaxCost        int64
+	// Parent is §13.2's delegation handle, threaded verbatim into
+	// store.Submission.Parent — see store/tasks.go's Task.Parent for the
+	// "<cell>/<task_id>" format and D4 for why it is one hop, not a chain.
+	Parent string
 }
 
 type TaskOption func(*TaskSpec)
@@ -525,6 +615,10 @@ func NotBefore(t time.Time) TaskOption { return func(s *TaskSpec) { s.NotBefore 
 func EstimatedUnits(n int64) TaskOption { return func(s *TaskSpec) { s.EstimatedUnits = n } }
 func MaxCost(micro int64) TaskOption    { return func(s *TaskSpec) { s.MaxCost = micro } }
 func Idempotency(key string) TaskOption { return func(s *TaskSpec) { s.IdempotencyKey = key } }
+
+// Parent sets §13.2's delegation handle: the federation adapter's own
+// "<cell>/<task_id>" of the task whose handler is minting this one.
+func Parent(v string) TaskOption { return func(s *TaskSpec) { s.Parent = v } }
 
 func Attr(k, v string) TaskOption {
 	return func(s *TaskSpec) {
@@ -555,8 +649,37 @@ func Timeout(d time.Duration) CallOption { return func(s *CallSpec) { s.Timeout 
 
 // ---- submit / await ------------------------------------------------------
 
-// Submit durably enqueues a task and returns its id. It never runs anything:
-// admission, placement and the lease all happen in the coordinator's cycle.
+// Submit durably enqueues a task and returns its id. It marshals in and calls
+// SubmitRaw with the "batch" default queue — see SubmitRaw for what
+// submission actually does and why the queue argument exists there.
+func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...TaskOption) (TaskID, error) {
+	marshalled, err := proto.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	return SubmitRaw(ctx, f, cap, "batch", marshalled, opts...)
+}
+
+// SubmitRaw durably enqueues a task from already-marshalled bytes and returns
+// its id. It never runs anything: admission, placement and the lease all
+// happen in the coordinator's cycle.
+//
+// It is Submit's body, split off at the marshal, for §13.2's federation
+// adapter: a relay handler is a worker.Handler, which already receives an
+// Assign's payload as req []byte — decoding that into a proto.Message only
+// for Submit to re-marshal it would be pointless work on every relayed task.
+// Taking bytes here means the adapter gets §11's spill, §7's backpressure,
+// §14's approval gate and §17's byte counting exactly as a local Submit does,
+// instead of a second implementation of all four.
+//
+// queue is an explicit argument rather than a TaskOption default because
+// tasks_idem is UNIQUE on (queue_id, idempotency_key) (store/schema.sql:65).
+// D1's child-task key is "parent:" + parentCell + "/" + assignTaskID — no
+// epoch, no queue — so a retry of the same delegation has to land in the same
+// queue to collide with the row it is meant to dedupe against; a queue that
+// could vary per call for one capability would let two attempts at the same
+// delegation mint two rows instead of one. Pass a constant, or a pure
+// function of cap — never a caller-supplied value.
 //
 // A capability nobody currently advertises is NO_WORKER here rather than a row
 // that waits for a provider, and that is a deliberate ceiling. §5.2's task row
@@ -566,11 +689,11 @@ func Timeout(d time.Duration) CallOption { return func(s *CallSpec) { s.Timeout 
 // nullable fingerprint (and a placement filter that cannot run) or guessing a
 // schema on the caller's behalf. The error is retryable, so a caller that
 // expects the provider to arrive can retry; §21 records the choice.
-func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts ...TaskOption) (TaskID, error) {
+func SubmitRaw(ctx context.Context, f *Fabric, cap, queue string, in []byte, opts ...TaskOption) (TaskID, error) {
 	if f.st == nil {
 		return "", &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator (Config.Store is empty)"}
 	}
-	spec := TaskSpec{Queue: "batch"}
+	spec := TaskSpec{Queue: queue}
 	for _, o := range opts {
 		o(&spec)
 	}
@@ -611,15 +734,11 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 	if !adv.GetIdempotent() && attempts > 1 {
 		attempts = 1
 	}
-	marshalled, err := proto.Marshal(in)
-	if err != nil {
-		return "", err
-	}
 	// §11's spill rule, applied before the row is written: a request over
 	// 64 KiB becomes a 68-byte reference and the bytes go to the CAS. This is
 	// where Invariant III is actually enforced — the coordinator's SQLite file
 	// never sees the payload, so a 4 GB input costs the ledger nothing.
-	payload, ref, err := f.spill(ctx, marshalled)
+	payload, ref, err := f.spill(ctx, in)
 	if err != nil {
 		return "", err
 	}
@@ -661,6 +780,7 @@ func Submit(ctx context.Context, f *Fabric, cap string, in proto.Message, opts .
 		// §B.3.2 — until a remote submit subject exists (the §14 guard above);
 		// CoordEpoch is 0 on a single-process fabric with no lease.
 		CoordEpoch: f.coordEpoch(),
+		Parent:     spec.Parent,
 	})
 	if err != nil {
 		return "", err
@@ -814,8 +934,35 @@ func (f *Fabric) backpressure(queue string) error {
 // Await blocks until the task finishes and returns its typed result.
 func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error) {
 	var zero O
+	b, err := awaitBytes(ctx, f, id)
+	if err != nil {
+		return zero, err
+	}
+	out := zero.ProtoReflect().New().Interface().(O)
+	if err := proto.Unmarshal(b, out); err != nil {
+		return zero, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
+	}
+	return out, nil
+}
+
+// AwaitBytes is Await's raw-bytes sibling: it blocks until the task finishes
+// and returns the result exactly as the CAS or the row held it, unmarshalled
+// by nobody. §13.2's relay handler needs it because it has no O — the child
+// cell's reply type is whatever that cell's capability advertised, and the
+// parent-side adapter forwarding the reply back across the hop never decodes
+// it, only spills and relays it.
+func AwaitBytes(ctx context.Context, f *Fabric, id TaskID) ([]byte, error) {
+	return awaitBytes(ctx, f, id)
+}
+
+// awaitBytes is Await and AwaitBytes' shared wait loop. Everything up to the
+// point a result exists — the watch subscription, the state switch, every
+// error and hint — is identical whether the caller wants a proto.Message or
+// raw bytes; only what happens to the resolved payload differs, which is
+// Await's one line unmarshalling it.
+func awaitBytes(ctx context.Context, f *Fabric, id TaskID) ([]byte, error) {
 	if f.st == nil {
-		return zero, &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
+		return nil, &Error{Code: ErrNotFound.Code, Message: "fabric: this node has no coordinator"}
 	}
 	// Subscribe before the first read: a task that finishes between the read
 	// and the subscribe must not leave this blocked forever.
@@ -825,27 +972,19 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 	for {
 		t, err := f.st.Get(string(id))
 		if err != nil {
-			return zero, f.translate(err)
+			return nil, f.translate(err)
 		}
 		switch {
 		case t.State == StateSucceeded:
 			// A result over 64 KiB is in the CAS, not in the row (§11): the
 			// task table holds the reference and the caller fetches the bytes,
 			// which is what keeps a large reply out of the coordinator too.
-			b, err := f.unspill(ctx, t.Result, t.ResultRef)
-			if err != nil {
-				return zero, err
-			}
-			out := zero.ProtoReflect().New().Interface().(O)
-			if err := proto.Unmarshal(b, out); err != nil {
-				return zero, &Error{Code: ErrSchemaMismatch.Code, Message: err.Error()}
-			}
-			return out, nil
+			return f.unspill(ctx, t.Result, t.ResultRef)
 		case t.State == StateFailed, t.State == StateCancelled:
 			if e := ErrorFromProto(t.Error); e != nil {
-				return zero, e
+				return nil, e
 			}
-			return zero, &Error{Code: ErrWorkerLost.Code, Message: "task " + t.State + " with no error recorded"}
+			return nil, &Error{Code: ErrWorkerLost.Code, Message: "task " + t.State + " with no error recorded"}
 		case t.State == StateBlocked:
 			// The hint is the reason's, not one reason's: §14's approval block
 			// is now the common one, and telling an operator waiting on a
@@ -855,7 +994,7 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 			if t.BlockReason == BlockApprovalRequired {
 				hint = "waiting for a human (§14); release it with fabric.Resume or `fabric approve`"
 			}
-			return zero, &Error{
+			return nil, &Error{
 				Code: ErrBlocked.Code, Message: "task blocked: " + t.BlockReason,
 				Hint: hint,
 			}
@@ -870,15 +1009,15 @@ func Await[O proto.Message](ctx context.Context, f *Fabric, id TaskID) (O, error
 				// same wait forever (Invariant VIII: a failure is never
 				// invisible).
 				if ctx.Err() == nil {
-					return zero, &Error{
+					return nil, &Error{
 						Code: ErrWorkerLost.Code, Retryable: true,
 						Message: "task watch stopped: the journal could not be read",
 					}
 				}
-				return zero, awaitCtxErr(ctx)
+				return nil, awaitCtxErr(ctx)
 			}
 		case <-ctx.Done():
-			return zero, awaitCtxErr(ctx)
+			return nil, awaitCtxErr(ctx)
 		}
 	}
 }

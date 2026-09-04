@@ -57,6 +57,10 @@ type Task struct {
 	// change for the life of the row (B.3.4: the token dies with the run).
 	Principal string
 	RunToken  string
+	// Parent is §13.2's delegation handle: "<cell>/<task_id>" of the task that
+	// caused this one to be minted, empty for a locally submitted task. One
+	// hop, not a chain (D4).
+	Parent string
 }
 
 // Submission is what Submit inserts. The coordinator fills Requires, Idempotent
@@ -96,6 +100,10 @@ type Submission struct {
 	// which the admission cycle can admit and place a task a human has not
 	// approved yet.
 	BlockReason string
+	// Parent is §13.2's delegation handle: "<cell>/<task_id>" of the task that
+	// caused this one to be minted, set by the relay handler on a cross-cell
+	// delegate and left empty by every local Submit.
+	Parent string
 }
 
 // PrincipalCoordinator is §B.3.2's default submitter identity and §B.3.3's v0
@@ -158,21 +166,21 @@ func (sub Submission) claimOf(id string, now time.Time) RunClaim {
 const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request,
 	request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
 	block_reason, attempt, max_attempts, lease_owner, lease_epoch, lease_until, reserved_json, not_before,
-	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json, principal, run_token`
+	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json, principal, run_token, parent`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (*Task, error) {
 	var t Task
 	var attrs, requires, inputs, trace string
-	var reqRef, idem, block, owner, resRef, reserved, errJSON, principal, runToken sql.NullString
+	var reqRef, idem, block, owner, resRef, reserved, errJSON, principal, runToken, parent sql.NullString
 	var leaseUntil, notBefore, deadline, finalized sql.NullInt64
 	var created, updated int64
 	var idempotent int
 	err := row.Scan(&t.ID, &t.Queue, &t.Capability, &t.Scope, &attrs, &requires, &t.RequestFP, &t.Request,
 		&reqRef, &inputs, &idem, &idempotent, &t.Priority, &t.EstCostMicro, &t.CostMicro, &t.State,
 		&block, &t.Attempt, &t.MaxAttempts, &owner, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
-		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace, &principal, &runToken)
+		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace, &principal, &runToken, &parent)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +213,7 @@ func scanTask(row scanner) (*Task, error) {
 	t.RequestRef, t.IdempotencyKey, t.BlockReason = reqRef.String, idem.String, block.String
 	t.LeaseOwner, t.ResultRef, t.Idempotent = owner.String, resRef.String, idempotent == 1
 	t.Principal, t.RunToken = principal.String, runToken.String
+	t.Parent = parent.String
 	t.LeaseUntil, t.NotBefore = tm(leaseUntil), tm(notBefore)
 	t.Deadline, t.FinalizedAt = tm(deadline), tm(finalized)
 	t.CreatedAt, t.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
@@ -313,15 +322,15 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 	row := tx.QueryRow(`INSERT INTO tasks
 		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request, request_ref,
 		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, block_reason, attempt,
-		   max_attempts, not_before, deadline, created_at, updated_at, trace_json, principal, run_token)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)
+		   max_attempts, not_before, deadline, created_at, updated_at, trace_json, principal, run_token, parent)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING task_id`,
 		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, sub.RequestFP, sub.Request,
 		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
 		sub.EstCostMicro, state, strOrNil(sub.BlockReason), maxAttempts,
 		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now), trace,
-		claim.SubmitterPrincipal, runToken)
+		claim.SubmitterPrincipal, runToken, strOrNil(sub.Parent))
 	err = row.Scan(&id)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

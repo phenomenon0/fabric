@@ -324,6 +324,37 @@ func TestAuthOnAJoinerIsRefused(t *testing.T) {
 	}
 }
 
+// TestParentSameAsCellIsRefused is D3 misapplied: -parent naming this cell's
+// own -cell would put the cell's advert in its own FABRIC_WORKERS bucket, so
+// its own coordinator would place tasks on itself through the bridge instead
+// of ever reaching a real parent — a loop, not federation, and one worth
+// refusing at startup rather than diagnosing in a cell that appears to serve
+// itself.
+func TestParentSameAsCellIsRefused(t *testing.T) {
+	err := serve(t.Context(), func() {}, config{
+		db: filepath.Join(t.TempDir(), "fabric.db"), cell: "home", parent: "home",
+	}, quiet())
+	if err == nil || !strings.Contains(err.Error(), "-parent") {
+		t.Fatalf("serve(-cell home -parent home) = %v, want an error pointing at -parent", err)
+	}
+}
+
+// TestAuthWithParentIsRefused: -parent's second natsbus.Open dials this same
+// embedded server as a second principal (D3), and §9.4's operator-trusted
+// mode has no path for a coordinator to mint itself credentials to its own
+// server twice over — that is the "child embeds its own auth'd server"
+// topology this change does not implement. Silently ignoring -parent under
+// -auth would ship a cell that heartbeats and never federates, with no error
+// anywhere near the flag that caused it.
+func TestAuthWithParentIsRefused(t *testing.T) {
+	err := serve(t.Context(), func() {}, config{
+		db: filepath.Join(t.TempDir(), "fabric.db"), cell: "home", parent: "up", auth: true,
+	}, quiet())
+	if err == nil || !strings.Contains(err.Error(), "-parent") {
+		t.Fatalf("serve(-auth -parent) = %v, want an error pointing at -parent", err)
+	}
+}
+
 // waitFile blocks until path exists, failing loudly if serve returns first —
 // otherwise a coordinator that died at boot shows up as a timeout on a file.
 func waitFile(t *testing.T, path string, exit <-chan error) {

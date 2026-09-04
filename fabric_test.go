@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/adapters/probe"
 	"github.com/phenomenon0/fabric/bus"
@@ -98,6 +100,41 @@ func TestSubmitLeavesTheWholeJournal(t *testing.T) {
 		}
 	}
 
+}
+
+// SubmitRaw and AwaitBytes are Submit and Await's own bodies, split at the
+// proto boundary for §13.2's relay handler, which only ever holds wire bytes
+// (see SubmitRaw's doc comment). If either re-marshalled or re-unmarshalled
+// along the way, a byte-for-byte relayed payload would come back changed —
+// invisible on a message whose fields round-trip anyway, so this checks the
+// bytes themselves rather than a decoded field.
+func TestSubmitRawAndAwaitBytesRoundTripTheExactBytesGiven(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := open(t)
+
+	want, err := proto.Marshal(&fabricv0.Envelope{Id: "raw-hop"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	id, err := fabric.SubmitRaw(ctx, f, "test.echo", "batch", want)
+	if err != nil {
+		t.Fatalf("submitraw: %v", err)
+	}
+	// test.echo's handler returns a fresh Envelope carrying only Id, so the
+	// bytes the CAS/row hand back are that reply's, not want's — this proves
+	// AwaitBytes is reading the real result rather than echoing its input.
+	got, err := fabric.AwaitBytes(ctx, f, id)
+	if err != nil {
+		t.Fatalf("awaitbytes: %v", err)
+	}
+	var out fabricv0.Envelope
+	if err := proto.Unmarshal(got, &out); err != nil {
+		t.Fatalf("unmarshal reply: %v", err)
+	}
+	if out.GetId() != "raw-hop" {
+		t.Errorf("reply id = %q, want raw-hop: SubmitRaw's payload did not reach the handler intact", out.GetId())
+	}
 }
 
 // §4: a Command is "synchronous, at-most-once, no queue, no lease". Do answers

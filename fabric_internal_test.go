@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/phenomenon0/fabric/bus/inproc"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
@@ -335,3 +336,140 @@ func TestOneCapabilityFromTwoDisagreeingProviders(t *testing.T) {
 
 // errorAs is errors.As, named so the table above reads as one line.
 func errorAs(err error, out **Error) bool { return errors.As(err, out) }
+
+// §13.2's federation adapter marks a child task's delegation handle with
+// fabric.Parent so store.Task.Parent — and eventually D1's idempotency key —
+// is set without the adapter reaching past Submit into store.Submission
+// itself. A Parent option that silently drops on the floor between TaskSpec
+// and the row would leave every relayed child indistinguishable from a
+// locally submitted task.
+func TestParentOptionReachesTheStoredTask(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := openInternal(t, Capability{
+		Name: "test.echo", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return &fabricv0.Envelope{Id: in.GetId()}, nil
+	})
+
+	id, err := Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "child"},
+		Parent("edge/parent-task-1"))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	got, err := f.st.Get(string(id))
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Parent != "edge/parent-task-1" {
+		t.Errorf("Parent = %q, want %q: fabric.Parent did not reach the row",
+			got.Parent, "edge/parent-task-1")
+	}
+}
+
+// §13.2's adapter builds its upward advert (D5) from Workers() rather than
+// the KV bucket (see Workers' doc comment). If this read the wrong thing — an
+// empty slice, or something other than what the coordinator itself placement
+// filters — a parent cell would see a fabric with no capabilities to place
+// onto, silently.
+func TestWorkersReturnsTheProvidingWorkersAdvert(t *testing.T) {
+	f := openInternal(t, Capability{
+		Name: "test.echo", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return in, nil
+	})
+	ws, err := f.Workers()
+	if err != nil {
+		t.Fatalf("workers: %v", err)
+	}
+	if len(ws) != 1 {
+		t.Fatalf("len(workers) = %d, want 1", len(ws))
+	}
+	found := false
+	for _, c := range ws[0].Advert.GetCaps() {
+		if c.GetName() == "test.echo" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("workers[0].Advert caps = %v, want test.echo in it", ws[0].Advert.GetCaps())
+	}
+}
+
+// Attach exists because Open cannot serve this case (see Attach's doc
+// comment): a process that already leads a cell cannot Open a second Fabric
+// onto it without racing itself for the lease it is holding —
+// TestOpenLeadsACellOnlyByHoldingItsLease (streams_test.go) proves that
+// refusal from a stranger's side; this proves it from the leader's own side,
+// and that Attach is the way out of it. A Fabric built from the leading
+// process's own store and coordinator has to be able to Submit and Await into
+// that cell with no lease of its own, sharing the one the leader holds.
+func TestAttachSubmitsIntoACellItsOwnProcessAlreadyLeads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Not *inproc.Bus: leadCell only claims a real lease over a bus it does
+	// not recognise as private (see leadCell), so this has to be a distinct
+	// type wrapping one to reach the CAS path in-process, exactly as
+	// TestOpenLeadsACellOnlyByHoldingItsLease does.
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 1)}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	dir := t.TempDir()
+	cfg := Config{
+		Node: "omen", Cell: "home", Bus: b, Store: filepath.Join(dir, "fabric.db"),
+		Objects: filepath.Join(dir, "objects"), Resources: Resources{"cpu_milli": 4000},
+		Log: quiet,
+	}
+
+	lead, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { lead.Close() })
+	if err := Provide(lead, Capability{
+		Name: "test.echo", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(ctx context.Context, in *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return &fabricv0.Envelope{Id: in.GetId()}, nil
+	}); err != nil {
+		t.Fatalf("provide: %v", err)
+	}
+
+	// The failure Attach exists to route around: a second Open onto the same
+	// cell, from the same process, is refused exactly like a stranger's would
+	// be.
+	_, err = Open(ctx, cfg)
+	var fe *Error
+	if !errorAs(err, &fe) || fe.Code != ErrStaleCoordinator.Code {
+		t.Fatalf("a second Open onto a cell this process already leads = %v, want %s",
+			err, ErrStaleCoordinator.Code)
+	}
+
+	att, err := Attach(ctx, cfg, lead.st, lead.coord, lead.coordEpoch())
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	t.Cleanup(func() { att.Close() })
+
+	id, err := Submit(ctx, att, "test.echo", &fabricv0.Envelope{Id: "via-attach"})
+	if err != nil {
+		t.Fatalf("submit through attach: %v", err)
+	}
+	out, err := Await[*fabricv0.Envelope](ctx, att, id)
+	if err != nil {
+		t.Fatalf("await through attach: %v", err)
+	}
+	if out.GetId() != "via-attach" {
+		t.Errorf("result id = %q, want via-attach", out.GetId())
+	}
+
+	// Attach must not have taken lead's lease, and Close must not have
+	// released it either — lead is still the coordinator, and its own view of
+	// the task (through the one store they share) is the proof.
+	st, err := Status(lead, id)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.State != StateSucceeded {
+		t.Errorf("lead's own view of the task = %q, want succeeded: Attach and lead "+
+			"share one store, not two", st.State)
+	}
+}

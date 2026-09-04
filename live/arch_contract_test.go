@@ -343,7 +343,7 @@ func TestArchContract(t *testing.T) {
 	// Every node here was started with the identical "-resources
 	// disk_bytes=..." flag (see setupArch and archDiskBytesProbe's own doc),
 	// so this is not a cross-node comparison but a check against a known
-	// constant: parseResources (cmd/fabric-worker/main.go) is a plain
+	// constant: fabric.ParseResources (types.go) is a plain
 	// strconv.ParseInt into an int64, the wire type is int64 throughout
 	// (worker.proto's Resources.units), and Go's int on arm64 is 64-bit even
 	// on the Pi's kernel — so this is a regression tripwire on the type
