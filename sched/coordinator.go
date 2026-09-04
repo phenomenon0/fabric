@@ -107,6 +107,12 @@ type Coordinator struct {
 	// silently stopped working would still pass every functional test while a
 	// 4 GB input walked through the ledger.
 	bytesIn atomic.Uint64
+
+	// sick is the quarantine ledger, keyed by node. Only the cycle goroutine
+	// touches it — cycle() writes it after Reap, onComplete clears it, and
+	// every worker-originated handler is funnelled through serial() onto that
+	// same goroutine — so it needs no lock, like every other field here.
+	sick map[string]*health
 }
 
 // BytesIn is that counter. It is monotonic for the life of the process.
@@ -136,6 +142,7 @@ func New(cfg Config) *Coordinator {
 	return &Coordinator{
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
 		every: cfg.Interval, epoch: cfg.CoordEpoch, keep: cfg.EventRetention, log: cfg.Log,
+		sick:    map[string]*health{},
 		inbound: make(chan func()),
 		cycles:  make(chan chan error),
 		stopped: make(chan struct{}),
@@ -272,6 +279,11 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 		fail("reap", err)
 	} else if len(reaped) > 0 {
 		c.log.Info("fabric/sched: reaped", "n", len(reaped))
+		// Charge the nodes whose leases those were. An expiry is the one
+		// failure the coordinator can attribute to a machine rather than to a
+		// task: the worker held the lease and stopped renewing it, which is a
+		// statement about the process, not about the work.
+		c.expired(now, reaped)
 	}
 	if err := c.admit(now); err != nil {
 		fail("admit", err)
@@ -811,13 +823,25 @@ func (c *Coordinator) onComplete(m bus.Msg) error {
 		if err != nil {
 			return err
 		}
-		return c.st.Fail(now, msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), werr,
-			werr.GetRetryable(), store.Backoff(t.Attempt))
+		if err := c.st.Fail(now, msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), werr,
+			werr.GetRetryable(), store.Backoff(t.Attempt)); err != nil {
+			return err
+		}
+		// After the fence, never before it. A Complete that failed the fence is
+		// the late answer of an attempt the reaper already took away — which is
+		// the flap itself, not evidence against it — and clearing on one lets a
+		// node absolve itself of every expiry simply by finishing afterwards.
+		c.completed(msg.GetWorkerId())
+		return nil
 	}
 	// CostMicro is read as a pointer, not through GetCostMicro: explicit
 	// presence (§8.5) is the whole point of the field, and an adapter that
 	// reported nothing must leave the queue's spend at the estimate rather
 	// than correct it to zero.
-	return c.st.Commit(now, msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(),
-		msg.GetResult(), msg.GetResultRef(), msg.CostMicro)
+	if err := c.st.Commit(now, msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(),
+		msg.GetResult(), msg.GetResultRef(), msg.CostMicro); err != nil {
+		return err
+	}
+	c.completed(msg.GetWorkerId())
+	return nil
 }
