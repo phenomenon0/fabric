@@ -44,12 +44,20 @@ func main() {
 
 const usage = `usage: fabric [flags] <command>
 
+  status                           the whole cell in one read: workers, capabilities, queues, blocked
+  ls                               what is callable right now
+  describe <capability>            its contract, its price, and where it would run
+  explain  <capability>            where it would run, and why every other worker would refuse
   workers                          live adverts, over NATS
   blocked                          tasks waiting for a human (§14)
   approve <task-id>                release one of them
   reject  <task-id> <reason>       refuse it; the caller is told why
   quota   [queue [key=n ...]]      show or set a queue's resource ceiling (§7)
   enroll  <node>                   mint task-only §9.4 credentials for <node>'s worker
+
+describe and explain take -attr key=value (repeatable) to constrain the
+provider the way Submit will, and -queue to score against the quota a call
+would actually be charged.
 
 Use -cap <capability> before enroll (repeatable) to authorize only those
 Command subjects; for example:
@@ -69,6 +77,9 @@ func run() error {
 	creds := fs.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
 	var capabilities stringList
 	fs.Var(&capabilities, "cap", "command capability to authorize during enroll (repeatable; task-only when omitted)")
+	var attrs stringList
+	fs.Var(&attrs, "attr", "constrain a capability to key=value (repeatable; describe/explain)")
+	queue := fs.String("queue", "interactive", "queue to score placement against (describe/explain)")
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
 	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
@@ -99,13 +110,34 @@ func run() error {
 		fmt.Printf("wrote %s; ship it to %s over ssh/Tailscale and run fabric-worker with -creds %s (renew within %s)\n",
 			p, args[1], p, enroll.CredentialTTL)
 		return nil
-	case "blocked", "approve", "reject", "quota":
+	case "status", "ls", "describe", "explain", "blocked", "approve", "reject", "quota":
 		st, err := store.Open(*db)
 		if err != nil {
 			return err
 		}
 		defer st.Close()
 		switch args[0] {
+		// The reads open the ledger file rather than talking to fabricd,
+		// because fabric.Open with a Config.Store leads the cell: a CLI that
+		// opened the coordinator's DB the same way the coordinator does would
+		// contend for leadership just to answer a question. Reading is safe;
+		// writing from here would not be, which is what fabricd's HTTP is for.
+		case "status":
+			return statusCmd(st, time.Now())
+		case "ls":
+			return lsCmd(st, time.Now())
+		case "describe", "explain":
+			if len(args) != 2 {
+				return fmt.Errorf("usage: fabric [-attr k=v ...] [-queue q] %s <capability>", args[0])
+			}
+			a, err := attrMap(attrs)
+			if err != nil {
+				return err
+			}
+			if args[0] == "describe" {
+				return describeCmd(st, time.Now(), args[1], a, *queue)
+			}
+			return explainCmd(st, time.Now(), args[1], a, *queue)
 		case "blocked":
 			return blocked(st)
 		case "approve":
