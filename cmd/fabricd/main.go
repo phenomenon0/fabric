@@ -20,6 +20,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -120,6 +122,11 @@ func run() error {
 		// "vram_bytes=24GiB" units -resources already accepts on
 		// cmd/fabric-worker, not a second syntax to learn.
 		parentResFlag = flag.String("parent-resources", "", "capacity this cell advertises to -parent, e.g. cpu_milli=4000,vram_bytes=24GiB")
+		// The scrape surface. Empty by default and documented with a loopback
+		// example for the same reason -host is 127.0.0.1: this endpoint has no
+		// auth of its own and exposes queue depths and node names, so binding
+		// it anywhere reachable is something an operator asks for by name.
+		metrics = flag.String("metrics", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9100; empty starts no listener")
 	)
 	flag.Parse()
 	parentRes, err := fabric.ParseResources(*parentResFlag)
@@ -134,6 +141,7 @@ func run() error {
 		db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth,
 		natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate,
 		parent: *parent, parentCreds: pc, parentRes: parentRes,
+		metrics: *metrics,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -171,6 +179,9 @@ type config struct {
 	// replicate typed durations rather than flag strings.
 	parent, parentCreds string
 	parentRes           fabric.Resources
+	// metrics is the address the scrape listener binds; empty starts none.
+	// See the -metrics flag.
+	metrics string
 }
 
 // coordinatorCredentialRenewEvery renews the self-minted coordinator JWT well
@@ -327,6 +338,23 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	}
 	defer co.Close()
 
+	// Registered after co.Close so defer LIFO shuts the listener down FIRST:
+	// a scrape in flight is mid-read of the store's read pool, and closing the
+	// coordinator out from under it would race the pools away.
+	if cfg.metrics != "" {
+		srv, err := serveMetrics(cfg.metrics, co, log)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsShutdownGrace)
+			defer cancel()
+			if err := srv.Shutdown(ctx); err != nil {
+				log.Warn("fabricd: shutting down the metrics listener", "err", err)
+			}
+		}()
+	}
+
 	// Losing leadership is an exit, and it has to be an exit the shell can see:
 	// a coordinator that keeps running with a dead lease is the split brain the
 	// epoch exists to prevent, and reporting success on the way out would let a
@@ -418,6 +446,42 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		stop()
 		return fmt.Errorf("renew coordinator credentials: %w", err)
 	}
+}
+
+// metricsShutdownGrace bounds the wait for in-flight scrapes on the way out.
+// Short on purpose: a scrape is a handful of indexed reads off the read pool,
+// so anything still running at this point is a client that stopped reading,
+// and the shutdown path already has a lease to hand back.
+const metricsShutdownGrace = 2 * time.Second
+
+// serveMetrics starts the scrape listener and returns it for shutdown. It
+// listens synchronously so a taken port is a startup error the operator sees,
+// not a goroutine logging into the void while fabricd claims to be serving.
+func serveMetrics(addr string, co *sched.Coordinator, log *slog.Logger) (*http.Server, error) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if err := co.WriteMetrics(w); err != nil {
+			// WriteMetrics does every read before writing a byte, so an error
+			// here means nothing was written and a 500 is still honest.
+			http.Error(w, "collecting metrics", http.StatusInternalServerError)
+			log.Warn("fabricd: collecting metrics", "err", err)
+		}
+	})
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("-metrics %s: %w", addr, err)
+	}
+	// A listener with no header timeout is a slowloris parking spot, and this
+	// one runs inside the coordinator process.
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Warn("fabricd: metrics listener", "err", err)
+		}
+	}()
+	log.Info("fabricd: metrics", "addr", ln.Addr().String())
+	return srv, nil
 }
 
 // renewCoordinatorCredentials keeps fabricd's self-minted credential from

@@ -135,6 +135,12 @@ type Coordinator struct {
 	// every worker-originated handler is funnelled through serial() onto that
 	// same goroutine — so it needs no lock, like every other field here.
 	sick map[string]*health
+
+	// metrics is the scrape surface's counters. Separate from the fields above
+	// because it is the one part of this struct a second goroutine reads: the
+	// atomics inside it are what let /metrics answer without going through
+	// serial() and stalling every worker op behind a scrape.
+	metrics *metrics
 }
 
 // BytesIn is that counter. It is monotonic for the life of the process.
@@ -165,6 +171,7 @@ func New(cfg Config) *Coordinator {
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
 		every: cfg.Interval, epoch: cfg.CoordEpoch, keep: cfg.EventRetention, log: cfg.Log,
 		sick:      map[string]*health{},
+		metrics:   newMetrics(),
 		inbound:   make(chan func()),
 		cycles:    make(chan chan error),
 		nudges:    make(chan struct{}, 1),
@@ -391,6 +398,14 @@ func (c *Coordinator) closeCallbackGate() {
 // somewhere to put it.
 func (c *Coordinator) cycle(ctx context.Context) error {
 	now := c.now()
+	// Wall clock, not c.now(): this measures how long the single cycle
+	// goroutine was unavailable to workers, which is real elapsed time — the
+	// same reason placeBudget budgets on time.Now.
+	started := time.Now()
+	defer func() {
+		c.metrics.cycles.Add(1)
+		c.metrics.cycleNanos.Add(uint64(time.Since(started)))
+	}()
 	var firstErr error
 	fail := func(what string, err error) {
 		c.log.Error("fabric/sched: "+what, "err", err)
@@ -413,6 +428,7 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 		// statement about the process, not about the work.
 		c.expired(now, reaped)
 	}
+	c.publishQuarantined(now)
 	if err := c.admit(now); err != nil {
 		fail("admit", err)
 	}
@@ -635,6 +651,11 @@ func (c *Coordinator) checkWorker(op string, m bus.Msg, bodyWorker string, epoch
 // journalUnauthorized is the one call site of store.AppendUnauthorized for the
 // task-op lane: payload is the canonical JSON of the Tier 1 triple.
 func (c *Coordinator) journalUnauthorized(id string, epoch uint64, sw, bodyWorker, op string) error {
+	// Counted here rather than at the three call sites because this is where
+	// they meet, and because the count has to include the denials whose
+	// journal write fails below — the row is the record of the probe, not the
+	// gate on it, and the same is true of the counter.
+	c.metrics.unauth.add(op, 1)
 	payload, err := store.CanonJSON(unauthorizedPayload{
 		SubjectWorker: sw, BodyWorker: bodyWorker, Op: op, Epoch: epoch,
 	})
@@ -1022,6 +1043,7 @@ func (c *Coordinator) onComplete(m bus.Msg) error {
 		// the flap itself, not evidence against it — and clearing on one lets a
 		// node absolve itself of every expiry simply by finishing afterwards.
 		c.completed(msg.GetWorkerId())
+		c.metrics.completed.add(outcomeFailed, 1)
 		return nil
 	}
 	if len(msg.GetResult()) > object.MaxInline {
@@ -1051,5 +1073,6 @@ func (c *Coordinator) onComplete(m bus.Msg) error {
 		return err
 	}
 	c.completed(msg.GetWorkerId())
+	c.metrics.completed.add(outcomeSucceeded, 1)
 	return nil
 }

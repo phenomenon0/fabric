@@ -2553,3 +2553,112 @@ Still open, unchanged: the op-lane epoch fence (spec debt by decision), and the
 unbounded replay length itself — retention bounds the journal of tasks that are
 *over*, not the journal of one long-running agent, which is the compaction
 question the ratification row left ranked and deferred.
+
+### 2026-09-04 — a scrape surface, because both live-gate findings were invisible from outside the process
+
+fabric had no observability surface at all: no prometheus, no expvar, no
+`/metrics`, no pprof, no HTTP *server* anywhere, and `internal/telemetry` is
+propagator-only by deliberate design. That is not academic. The deposed leader
+on the op lane — 15 worker op timeouts, 4 of 12 tasks drained over a 45 s dwell
+— was measured by a purpose-written test, because nothing in a running fleet
+reports an op timeout. `placeBudget` exists precisely because a long cycle
+stalls every worker op, and there was no way to see a cycle's duration.
+
+`fabricd -metrics 127.0.0.1:9100` (empty default, so no listener unless an
+operator asks) serves Prometheus text format, hand-written, no new dependency.
+Coordinator only: the ledger already knows per-node worker health
+(`last_heartbeat_at`, `lease_node`, `reserved_json`) and a worker stall surfaces
+as a failed completion, so a second listener per node would be N scrape targets
+duplicating one.
+
+**Counters come from memory, gauges come from SQL.** A counter must never be
+derived from `task_events`, because `PruneEvents` deletes rows: a counter read
+off that table decreases, and `rate()` reads a decrease as a reset that never
+happened — the alert on "completions stopped" fires because the retention sweep
+ran, and the real outage it was written for is indistinguishable from the false
+one. `TestPruningTheJournalNeverMovesACounterBackwards` is that rule made
+executable, and the sweep in it has to delete a nonzero number of rows or the
+assertion holds for the boring reason.
+
+**The scrape goroutine never touches cycle-goroutine state.** `c.sick` and the
+`pass` maps carry no lock because one goroutine owns them (§8's `serial()`), so
+gauges come off `store`'s read pool — which exists for this ("r is a read-only
+pool so Watch, Await and the HTTP surface never queue behind the scheduler's
+writes") — and the one number that lives only in the cycle's head, how many
+nodes are quarantined, is published to an atomic at the end of every cycle
+rather than read. Published from `cycle()` and not from `expired()`: a
+quarantine window *ends* with no reaping to notice it, and a gauge that only
+moves when something expires would read 1 forever on a quiet fabric.
+
+**Every label value comes from a bounded set.** Queue ids are seeded, task
+states carry a CHECK, node names are the fleet, outcomes are literals in
+`sched/metrics.go`. Never `worker_id`: it is `<node>.<boot_id>` and mints a
+fresh value on every worker restart, so a series labelled by it grows without
+bound on exactly the flapping node that most needs watching.
+
+The names are a contract the same way the subject table is — a dashboard
+written against `fabric_tasks{queue,state}` breaks if one is renamed:
+
+| Metric | Type | Source |
+|---|---|---|
+| `fabric_sched_cycles_total` | counter | `cycle()` |
+| `fabric_sched_cycle_seconds_total` | counter | `cycle()`, wall clock; float, because a truncating integer counter reads 0 for hours on millisecond cycles |
+| `fabric_sched_place_budget_exhausted_total` | counter | `place.go`, where the Warn already fires |
+| `fabric_coordinator_bytes_in_total` | counter | existing `BytesIn()` (Invariant III's spill rule) |
+| `fabric_store_write_txns_total` | counter | existing `Txns()` (§5.3's RENEW batching) |
+| `fabric_nodes_quarantined_total` | counter | per node per cycle, beside the quarantine Warn |
+| `fabric_leases_expired_total{outcome}` | counter | the reaper's three-way CASE: `requeued` \| `blocked` \| `failed`, per **task** |
+| `fabric_assign_total{outcome}` | counter | `placed` \| `unreachable` \| `malformed` \| `refused` \| `stale_coordinator` |
+| `fabric_unauthorized_total{op}` | counter | `journalUnauthorized`, the one funnel all three §A.3.5/§A.3.6 denial sites meet at |
+| `fabric_tasks_completed_total{outcome}` | counter | `onComplete`'s two branches, past the fence |
+| `fabric_tasks{queue,state}` | gauge | `Store.TasksByQueueState()` |
+| `fabric_node_running{node}` | gauge | `Store.RunningByNode()`, off `tasks.lease_node` |
+| `fabric_node_reserved{node,resource}` | gauge | existing `Store.ReservedByNode()` |
+| `fabric_worker_heartbeat_age_seconds{node}` | gauge | freshest heartbeat on the machine |
+| `fabric_worker_draining{node}` | gauge | 1 only when *every* worker on the node is draining |
+| `fabric_nodes_quarantined` | gauge | published by the cycle |
+| `fabric_queue_weight`, `_max_running`, `_spent_micro{queue}` | gauge | `Store.Queues()`; budget exhaustion was invisible before |
+
+The two granularities in that table are the point of
+`TestExpiriesCountPerTaskAndQuarantinesCountPerNode`: a machine that dies
+holding four leases produces four expiries and **one** quarantine charge.
+Charging per task would quarantine on the first death, which is the ordinary
+event the threshold exists to look past.
+
+Writing the tests against the exposition **text** rather than against struct
+fields is what found the one real bug in the first draft: `_heartbeat_age` and
+`_draining` iterated over workers, so three adapters on one GPU emitted the same
+label set three times — and Prometheus rejects a scrape with a duplicate series
+*whole*, so one repeated line would have cost every other metric too. Label
+values are escaped by hand (`\`, `"`, `\n`) and emitted with `%s` inside literal
+quotes, never `%q`, which would escape the escaping a second time.
+
+Verified on real processes, not only in the harness — fabricd with
+`-metrics 127.0.0.1:9109`, a real worker over NATS, `probe.echo` in flight:
+
+| action | what the scrape said |
+|---|---|
+| two 120 s probes placed | `fabric_assign_total{outcome="placed"} 2`, `fabric_node_running{node="omen"} 2`, `fabric_node_reserved{node="omen",resource="cpu_milli"} 2000` |
+| `kill -9` the worker, wait past `LeaseTTL` | `fabric_leases_expired_total{outcome="requeued"} 2`, both tasks back to `eligible` |
+| two 3 s probes to completion | `fabric_tasks_completed_total{outcome="succeeded"} 2`, `fabric_sched_cycle_seconds_total 0.006078893` |
+| `POST /metrics` | 405 |
+
+Mutation-checked: point the quarantine counter at the expiry family and
+`TestExpiriesCountPerTaskAndQuarantinesCountPerNode` goes red; group
+`RunningByNode` by `lease_owner` and `TestNodeGaugesAreLabelledByNodeNotByWorkerID`
+reports three series where the fleet has one machine; read `c.sick` from the
+handler instead of the atomic and
+`TestScrapingNeverReadsTheCycleGoroutinesState` fails under `-race`.
+
+Skipped on purpose: histograms (`_seconds_total / _cycles_total` gives the mean
+per scrape via `rate()`, which is what `placeBudget` is judged against — add
+buckets when someone alerts on a percentile); `capability` as a label
+(operator-defined, unbounded in principle); a worker-side listener; an OTel
+exporter, which is a separate decision with its own dependency question; and
+`/debug/pprof`, a different endpoint with a different threat model that should
+never be folded into `-metrics`.
+
+Still open, unchanged: the op-lane epoch fence (spec debt by decision) — worth
+noting that `fabric_assign_total{outcome="unreachable"}` and
+`fabric_unauthorized_total` are the two series that would have shown the deposed
+leader in production rather than in a bespoke test.

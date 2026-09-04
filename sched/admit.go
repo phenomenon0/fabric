@@ -2,8 +2,9 @@ package sched
 
 import (
 	"fmt"
+	"maps"
 	"math"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/phenomenon0/fabric/internal/res"
@@ -174,7 +175,7 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, view *admissionVi
 				continue
 			}
 			impossible := false
-			for _, k := range sortedResourceKeys(q.Quota) {
+			for _, k := range slices.Sorted(maps.Keys(q.Quota)) {
 				lim := q.Quota[k]
 				if t.Requires[k] > lim {
 					if err := c.st.Hold(now, t.ID, &fabricv0.Error{
@@ -503,17 +504,8 @@ func conservativeFree(computed, advertised map[string]int64) map[string]int64 {
 	return out
 }
 
-func sortedResourceKeys(m map[string]int64) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 func exceededQuotaKey(quota, used, need map[string]int64) string {
-	for _, k := range sortedResourceKeys(quota) {
+	for _, k := range slices.Sorted(maps.Keys(quota)) {
 		lim := quota[k]
 		if used[k] < 0 || need[k] < 0 || used[k] > lim || need[k] > lim-used[k] {
 			return k
