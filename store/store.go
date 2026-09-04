@@ -135,7 +135,12 @@ func dsn(path string, readOnly bool) string {
 		// this path through url.URL would turn it into a different filename.
 		return "file::memory:?" + q.Encode()
 	}
-	return (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String()
+	// OmitHost, or String() writes "file://" before a path that does not start
+	// with a slash and SQLite reads the filename as an authority. The default
+	// -db of both binaries is the relative "fabric.db", so without this every
+	// stock invocation fails and every test here still passes: t.TempDir() is
+	// absolute, which is the one shape that survives the extra slashes.
+	return (&url.URL{Scheme: "file", OmitHost: true, Path: path, RawQuery: q.Encode()}).String()
 }
 
 // Close releases both pools, read pool first. Order matters: SQLite deletes
