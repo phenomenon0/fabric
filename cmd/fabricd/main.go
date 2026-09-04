@@ -109,6 +109,7 @@ func run() error {
 		// capabilities inside its own cell or federates one that was never
 		// meant to be reachable from the parent's coordinator.
 		httpAddr = flag.String("http", "127.0.0.1:4280", "loopback address for §22's control surface (status/describe/explain/call/approve); empty disables it")
+		tape     = flag.String("tape", "", "agentd base URL to forward finalized tasks to; \"auto\" uses AGENTD_URL/AGENTGO_PORT; empty disables it")
 		parent   = flag.String("parent", "", "parent cell name (§13.2); empty disables federation")
 		// Defaults to -creds because the common case is one operator identity
 		// enrolled for both hops; named separately because the parent and
@@ -133,6 +134,7 @@ func run() error {
 	}
 	cfg = config{
 		db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, httpAddr: *httpAddr,
+		tape:    tapeURL(*tape),
 		natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate,
 		parent: *parent, parentCreds: pc, parentRes: parentRes,
 	}
@@ -169,6 +171,10 @@ type config struct {
 	// path to Submit from outside the process: fabric.Open would race this
 	// coordinator for its own lease, so a CLI cannot write the ledger.
 	httpAddr string
+	// tape is L4: the agentd base URL finalized tasks are forwarded to, empty
+	// when nothing is being recorded. Off by default because a coordinator that
+	// posts to a daemon nobody asked for is a surprise, not observability.
+	tape string
 	// parent is the §13.2 parent cell name; empty disables federation.
 	// parentCreds is its NATS credentials file (defaults to creds, see -parent-
 	// creds). parentRes is the capacity envelope this cell advertises upward
@@ -379,6 +385,14 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 			return fmt.Errorf("control surface: %w", err)
 		}
 		defer shutdown()
+	}
+
+	if cfg.tape != "" {
+		wait, err := serveTape(ctx, st, tapeCursorPath(cfg.db), cfg.tape, log)
+		if err != nil {
+			return fmt.Errorf("tape: %w", err)
+		}
+		defer wait()
 	}
 
 	if cfg.parent != "" {

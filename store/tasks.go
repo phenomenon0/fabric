@@ -1655,6 +1655,22 @@ func (s *Store) Blocked(limit int) ([]*Task, error) {
 	return s.list(`WHERE state='blocked' ORDER BY created_at LIMIT ?`, limit)
 }
 
+// Finalized returns tasks that reached a terminal state after the cursor
+// (finalizedMS, afterID), oldest first. It exists for the tape forwarder, which
+// needs a total order it can resume from: finalized_at alone is milliseconds and
+// two tasks finishing in the same millisecond is ordinary, so the task id breaks
+// the tie and the pair is the cursor. Ordering by anything mutable — updated_at,
+// state — would let a row move behind a cursor that had already passed it.
+//
+// Terminal means finalized_at is set, which §5.2's CHECK ties to exactly
+// succeeded, failed and cancelled. `blocked` is deliberately absent: it has
+// finalized_at NULL because a human can still release it, and a forwarder that
+// treated it as an outcome would report a task as over while it is waiting.
+func (s *Store) Finalized(finalizedMS int64, afterID string, limit int) ([]*Task, error) {
+	return s.list(`WHERE finalized_at IS NOT NULL AND (finalized_at>? OR (finalized_at=? AND task_id>?))
+		ORDER BY finalized_at, task_id LIMIT ?`, finalizedMS, finalizedMS, afterID, limit)
+}
+
 func (s *Store) list(where string, args ...any) ([]*Task, error) {
 	rows, err := s.r.Query(`SELECT `+taskCols+` FROM tasks `+where, args...)
 	if err != nil {
