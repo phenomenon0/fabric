@@ -88,13 +88,23 @@ func toolVersions() string {
 
 func bufPath(t *testing.T) string {
 	t.Helper()
-	p, err := exec.LookPath("buf")
-	if err != nil {
-		// Deliberately fatal, not skipped: a skipped schema gate is an
-		// unguarded schema, which is the thing this phase exists to prevent.
-		t.Fatalf("the wire is unguarded: buf not on PATH: %v\ninstall: %s", err, bufInstall)
+	if p, err := exec.LookPath("buf"); err == nil {
+		return p
 	}
-	return p
+	// `go install` puts buf in GOPATH/bin, which is on no default shell's
+	// PATH. Look there before failing: an installed-but-unreachable buf is a
+	// gate that goes red for an environment reason, and a gate that is
+	// habitually red teaches everyone to ignore it.
+	if out, err := exec.Command("go", "env", "GOPATH").Output(); err == nil {
+		p := filepath.Join(strings.TrimSpace(string(out)), "bin", "buf")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	// Deliberately fatal, not skipped: a skipped schema gate is an
+	// unguarded schema, which is the thing this phase exists to prevent.
+	t.Fatalf("the wire is unguarded: buf is on neither PATH nor $(go env GOPATH)/bin\ninstall: %s\nor put $(go env GOPATH)/bin on PATH", bufInstall)
+	return ""
 }
 
 func runBuf(t *testing.T, args ...string) {
