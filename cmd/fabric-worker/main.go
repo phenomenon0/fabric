@@ -35,20 +35,22 @@ import (
 // than a closure over the flag pointers so pick's registry stays a plain map
 // that a test can drive without parsing flags.
 type opts struct {
-	swapURL    string
-	swapConf   string
-	oaiURL     string
-	oaiName    string
-	oaiVRAM    int64
-	oaiKey     string
-	oaiModels  []string
-	agentWS    string
-	agentLLM   string
-	agentMod   string
-	agentMax   int
-	halgwURL   string
-	halgwToken string
-	halgwAttrs string
+	swapURL     string
+	swapConf    string
+	oaiURL      string
+	oaiName     string
+	oaiVRAM     int64
+	oaiLocality string
+	oaiCostURL  string
+	oaiKey      string
+	oaiModels   []string
+	agentWS     string
+	agentLLM    string
+	agentMod    string
+	agentMax    int
+	halgwURL    string
+	halgwToken  string
+	halgwAttrs  string
 }
 
 // adapter is one entry of the registry: what it serves, and how it registers.
@@ -90,6 +92,7 @@ var adapters = map[string]adapter{
 	}},
 	"openai": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM,
+			Locality: o.oaiLocality, CostURL: o.oaiCostURL,
 			APIKey: o.oaiKey, Models: o.oaiModels})
 	}},
 	// agentd is §17 row 5: one agent.run task IS one agentd run, and the run's
@@ -294,6 +297,12 @@ func run() error {
 		// mlx and vllm on the LAN want no header at all, which is what empty
 		// means.
 		oaiKeyEnv = flag.String("openai.key-env", "", "environment variable holding the API key, e.g. OPENROUTER_API_KEY; empty sends no Authorization header")
+		// Phase 4b: locality is policy ("never egress" filters on it) and the
+		// cost URL feeds per-model pricing into the advert. Both optional: a
+		// local mlx row sets locality=local and no CostURL; openrouter sets
+		// cloud + its catalogue URL. Local hardware stays cost=0 per §8.5.
+		oaiLocality = flag.String("openai.locality", "", "local or cloud; what the advert claims about where bytes go (policy hook for §8 filters)")
+		oaiCostURL  = flag.String("openai.cost-url", "", "provider catalogue URL serving model -> {\"prompt\": $/1M, \"completion\": $/1M}")
 		// Required in practice for a catalogue: openrouter.ai/api/v1 lists 427
 		// models and this adapter advertises one capability per model, so
 		// without this the advert §6 heartbeats carries all 427.
@@ -381,6 +390,7 @@ func run() error {
 	o := opts{swapURL: *swapURL, swapConf: *swapConf,
 		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes,
 		oaiKey: os.Getenv(*oaiKeyEnv), oaiModels: splitList(*oaiModels),
+		oaiLocality: *oaiLocality, oaiCostURL: *oaiCostURL,
 		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax,
 		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr}
 	for _, name := range chosen {

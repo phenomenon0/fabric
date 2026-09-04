@@ -42,6 +42,17 @@ import (
 type Config struct {
 	URL    string // "http://127.0.0.1:8090"; no default — there is no canonical port
 	Server string // the `server` attr: "mlx", "vllm"; "" becomes "openai"
+	// Locality is what the advert says about where bytes go: "local" (mlx,
+	// vllm, llama-swap on the fleet LAN) or "cloud" (openrouter, cerebras).
+	// Empty keeps the advert silent (unknown is not free). §8's filter can
+	// then express "never egress" as locality=local without knowing vendors.
+	Locality string
+	// CostURL, when set, is where per-model pricing is fetched from on the
+	// refresh ticker: the provider's own catalogue. The document is a flat
+	// JSON map of model-id -> {"prompt": $/1M, "completion": $/1M}.
+	// Servers without a machine-readable price keep cost attrs absent.
+	// Local hardware stays cost=0 per §8.5.
+	CostURL string
 	// VRAM is the per-call reservation in bytes, and 0 (the default) means
 	// unknown, which is deliberately not the same as free. The node this
 	// adapter was written for is an M3 Ultra: its GPU memory IS its system
@@ -97,6 +108,11 @@ const (
 	// restart of the model server does not cost the fleet its residency scores,
 	// while a server that stays down stops attracting work.
 	probeGiveUp = 3
+
+	// costFetchTimeout bounds GET cfg.CostURL. Same argument as
+	// discoverTimeout: a wedged catalogue must not hold the poll past the
+	// interval it polls on.
+	costFetchTimeout = 5 * time.Second
 )
 
 type adapter struct {
@@ -109,6 +125,19 @@ type adapter struct {
 	// and fabric.ProvideAll against a live fabric cannot be made to fail.
 	publish func() error
 
+	// cost is the last price document fetched from cfg.CostURL: model id ->
+	// USD per 1M prompt/completion tokens. Survives a failed fetch so a
+	// wedged catalogue keeps its last-known prices instead of dropping the
+	// attr (the same discipline `models` has).
+	cost map[string]costRow
+	// ttfts is the last measured time-to-first-token in ms per model, set by
+	// generate() from real traffic (see ttft). Zero = never measured.
+	ttfts map[string]int
+	// ttftDirty is set when a new TTFT lands so the next tick republishes the
+	// advert — a measured latency is an attr a submit can filter on, and the
+	// model-list/prices refresh would otherwise never notice it changed.
+	ttftDirty bool
+
 	mu sync.Mutex
 	// models is the last list the server answered with; it survives a failed
 	// probe so a restarting server keeps its names. fails counts consecutive
@@ -117,6 +146,13 @@ type adapter struct {
 	// has just established.
 	models []string
 	fails  int
+}
+
+// costRow is one model's price in USD per 1M tokens, as fetched from a
+// provider catalogue. Zero means the catalogue did not price the model.
+type costRow struct {
+	prompt     float64
+	completion float64
 }
 
 // Register lists the server's models and advertises one `llm.generate` per
@@ -151,6 +187,8 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		hc.Transport = bearer{key: cfg.APIKey}
 	}
 	a := &adapter{cfg: cfg, f: f, http: hc}
+	a.cost = map[string]costRow{}
+	a.ttfts = map[string]int{}
 	a.publish = a.provide
 	if _, err := a.refresh(ctx); err != nil {
 		return err
@@ -202,11 +240,29 @@ func (a *adapter) tick(ctx context.Context, pending bool) bool {
 	if err != nil {
 		a.cfg.Log.Warn("fabric/openai: listing models", "url", a.cfg.URL, "err", err)
 	}
+	// Price documents move on the vendor's cadence, not the model list's, so
+	// they are re-read on the same tick only when a catalogue is configured.
+	// A price change is an advert change; a failed fetch keeps last-known
+	// prices (refreshCost only reports success changes).
+	if a.cfg.CostURL != "" {
+		costChanged, cerr := a.refreshCost(ctx)
+		if cerr != nil {
+			a.cfg.Log.Warn("fabric/openai: fetching prices", "url", a.cfg.CostURL, "err", cerr)
+		}
+		changed = changed || costChanged
+	}
 	// pending is the retry: refresh reports a change exactly once, on the tick
 	// it happens, so a publish that fails on that one tick would leave
 	// `loaded=true` on the wire for a dead server until the model list happened
 	// to move again — the failure this ticker exists to end.
-	if !changed && !pending {
+	// ttftDirty is set by recordTTFT: a measured latency is an advert change
+	// (the attr a submit filters on), so the tick that sees it republishes
+	// even when the model list and prices are quiet.
+	a.mu.Lock()
+	ttftDirty := a.ttftDirty
+	a.ttftDirty = false
+	a.mu.Unlock()
+	if !changed && !pending && !ttftDirty {
 		return false
 	}
 	if perr := a.publish(); perr != nil {
@@ -240,6 +296,57 @@ func (a *adapter) refresh(ctx context.Context) (bool, error) {
 	changed := a.fails >= probeGiveUp || !slices.Equal(models, a.models)
 	a.models, a.fails = models, 0
 	return changed, nil
+}
+
+// refreshCost re-reads cfg.CostURL and reports whether any advertised price
+// moved. The bool feeds the same publish-on-change discipline as refresh:
+// prices are republished only when they change, never on every tick. A failed
+// fetch keeps the last-known document — cost disappearing on a transient
+// network blip would make the advert flap between priced and unpriced.
+func (a *adapter) refreshCost(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, costFetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.CostURL, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("fabric/openai: GET %s: %w", a.cfg.CostURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("fabric/openai: GET %s: %s", a.cfg.CostURL, resp.Status)
+	}
+	var doc map[string]map[string]float64 // model -> {"prompt": $/1M, "completion": $/1M}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return false, fmt.Errorf("fabric/openai: GET %s: %w", a.cfg.CostURL, err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := make(map[string]costRow, len(doc))
+	changed := len(doc) != len(a.cost)
+	for model, p := range doc {
+		row := costRow{prompt: p["prompt"], completion: p["completion"]}
+		next[model] = row
+		if old, ok := a.cost[model]; !ok || old != row {
+			changed = true
+		}
+	}
+	a.cost = next
+	return changed, nil
+}
+
+// recordTTFT stores the last measured time-to-first-token for one model. The
+// number comes from generate()'s real traffic — no synthetic probe, no extra
+// cost, no added latency — because a real completion already pays the
+// connection and prefill cost, and its wall time is the honest number a
+// submit wanting "fastest warm model" should filter on.
+func (a *adapter) recordTTFT(model string, ms int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ttfts[model] = ms
+	a.ttftDirty = true
 }
 
 // discover is GET /v1/models. Only the ids are read: everything else the
@@ -309,17 +416,43 @@ func (a *adapter) caps() []fabric.Capability {
 	models, live := a.snapshot()
 	caps := make([]fabric.Capability, 0, len(models))
 	for _, m := range models {
+		attrs := map[string]string{
+			"server": a.cfg.Server,
+			"model":  m,
+			// The server holds every model it lists; it does not evict one
+			// to serve another. So residency is liveness here: true while
+			// the server is answering, false once it has missed
+			// probeGiveUp lists in a row.
+			"loaded": strconv.FormatBool(live),
+		}
+		// Phase 4b attrs: each is optional — absent means the adapter does
+		// not claim it, which is not the same as the negative.
+		if a.cfg.Locality != "" {
+			attrs["locality"] = a.cfg.Locality
+		}
+		// state names liveness the way a submit asks for it: warm while the
+		// server answers, cold after probeGiveUp misses. Distinct from
+		// `loaded` so a filter can say state=warm without knowing the
+		// adapter's internal name for the same fact.
+		if live {
+			attrs["state"] = "warm"
+		} else {
+			attrs["state"] = "cold"
+		}
+		a.mu.Lock()
+		ttft := a.ttfts[m]
+		row, priced := a.cost[m]
+		a.mu.Unlock()
+		if ttft > 0 {
+			attrs["ttft_ms"] = strconv.Itoa(ttft)
+		}
+		if priced && (row.prompt > 0 || row.completion > 0) {
+			attrs["cost_in"] = strconv.FormatFloat(row.prompt, 'f', 4, 64)
+			attrs["cost_out"] = strconv.FormatFloat(row.completion, 'f', 4, 64)
+		}
 		c := fabric.Capability{
-			Name: Cap,
-			Attrs: map[string]string{
-				"server": a.cfg.Server,
-				"model":  m,
-				// The server holds every model it lists; it does not evict one
-				// to serve another. So residency is liveness here: true while
-				// the server is answering, false once it has missed
-				// probeGiveUp lists in a row.
-				"loaded": strconv.FormatBool(live),
-			},
+			Name:  Cap,
+			Attrs: attrs,
 			// Generation has no side effect to undo and a lost lease may be
 			// re-run: the same prompt costs the same electricity twice and
 			// nothing else.
@@ -356,13 +489,34 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	started := time.Now()
 	out, err := openaiwire.Chat(ctx, a.http, a.cfg.URL, model, in)
 	if err != nil {
 		return nil, err
 	}
-	// §8.5: local hardware is free, and saying so is not the same as saying
-	// nothing. A reported zero corrects the queue's window from the estimate;
-	// silence would leave the estimate standing.
-	fabric.ReportCost(ctx, 0)
+	// TTFT is measured on the real request path: wall time to the reply.
+	// openaiwire.Chat is one completion round-trip, so the closest honest
+	// proxy to time-to-first-token is total wall time — dominated by the
+	// same prefill the first token pays. Recorded so the next caps()
+	// advertises ttft_ms without any synthetic probe traffic.
+	a.recordTTFT(model, int(time.Since(started)/time.Millisecond))
+	a.mu.Lock()
+	row, priced := a.cost[model]
+	a.mu.Unlock()
+	// §8.5 holds for locality=local: zero is the honest answer and saying so
+	// corrects the queue's window from the estimate; silence would leave the
+	// estimate standing. A metered row (locality=cloud, or a price fetched
+	// from cfg.CostURL) reports usage × per-token price. ReportCost's unit is
+	// micro-dollars (int64) — the queue's budget window never sees a float —
+	// so the USD figure is scaled by 1e6 before reporting.
+	cost := int64(0)
+	if a.cfg.Locality == "cloud" || priced {
+		if usage := out.GetUsage(); usage != nil {
+			usd := float64(usage.GetPromptTokens())*row.prompt/1e6 +
+				float64(usage.GetCompletionTokens())*row.completion/1e6
+			cost = int64(usd * 1e6)
+		}
+	}
+	fabric.ReportCost(ctx, cost)
 	return out, nil
 }
