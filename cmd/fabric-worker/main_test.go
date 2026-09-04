@@ -13,6 +13,7 @@ import (
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
 	"github.com/phenomenon0/fabric/adapters/openai"
 	"github.com/phenomenon0/fabric/adapters/probe"
+	resourceadapter "github.com/phenomenon0/fabric/adapters/resourcebroker"
 )
 
 // -adapters is what decides whether this process is an ollama node or a
@@ -32,6 +33,7 @@ func TestPickRefusesAnAdapterListThatWouldServeNothing(t *testing.T) {
 		{"whitespace and a trailing comma", " probe , ", 1, ""},
 		{"the pair omen runs", "probe,llamaswap", 2, ""},
 		{"the pair depths-mac runs", "probe,openai", 2, ""},
+		{"the local resource ledger", "probe,resourcebroker", 2, ""},
 		// halgw claims three names of its own, so it composes with anything.
 		// It is paired with probe on purpose: with the fleet off the network
 		// halgw provides nothing, and probe is what keeps the node visible.
@@ -253,11 +255,12 @@ func TestTheAdapterTableDescribesTheAdaptersThatExist(t *testing.T) {
 	// The names each package registers, taken from the package, not retyped.
 	// halgw is three because §14 gates per name (§15.2).
 	code := map[string][]string{
-		"probe":     {probe.Cap},
-		"llamaswap": {llamaswap.Cap},
-		"openai":    {openai.Cap},
-		"agentd":    {agentdadapter.Cap},
-		"halgw":     {halgw.CapQuery, halgw.CapCommand, halgw.CapAdmin},
+		"probe":          {probe.Cap},
+		"llamaswap":      {llamaswap.Cap},
+		"openai":         {openai.Cap},
+		"agentd":         {agentdadapter.Cap},
+		"halgw":          {halgw.CapQuery, halgw.CapCommand, halgw.CapAdmin},
+		"resourcebroker": {resourceadapter.Cap},
 		// cell is §13.2's federation bridge: it re-advertises the child cell's
 		// capabilities and has none of its own, which is why it has no row.
 		"cell": nil,

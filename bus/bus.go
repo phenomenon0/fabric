@@ -141,8 +141,8 @@ type Bus interface {
 // hook (§9.4: a worker subscribes only to its own assignments), and it is the
 // one thing a permission file has to be able to name.
 //
-// The six worker-originated task ops (START/RENEW/PROGRESS/COMPLETE/
-// RUNAPPEND/RUNREAD) are per-worker for the same reason (§9.4, §21:1118): the
+// The worker-originated task ops (START/RENEW/PROGRESS/COMPLETE/RUNAPPEND/
+// RUNREAD/BLOCK/DELEGATE) are per-worker for the same reason (§9.4, §21:1118): the
 // coordinator is a NATS client and never learns another client's authenticated
 // identity, so the only way the server itself can refuse a forged Complete —
 // a body claiming another worker's id, whose task_id and epoch are visible on
@@ -174,7 +174,8 @@ func SubjComplete(cell, worker string) string { return SubjTaskOp(cell, "complet
 func SubjRunAppend(cell, worker string) string {
 	return SubjTaskOp(cell, "runappend", worker)
 }
-func SubjRunRead(cell, worker string) string { return SubjTaskOp(cell, "runread", worker) }
+func SubjRunRead(cell, worker string) string  { return SubjTaskOp(cell, "runread", worker) }
+func SubjDelegate(cell, worker string) string { return SubjTaskOp(cell, "delegate", worker) }
 
 // SubjBlock is §14's handler-level approval gate: the lease holder parking its
 // own task. It is a task op like the rest — same per-worker subject shape, so

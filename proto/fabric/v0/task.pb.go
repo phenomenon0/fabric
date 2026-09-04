@@ -66,7 +66,11 @@ type Assign struct {
 	// Fingerprint of the complete non-instance Capability contract (attrs and
 	// requires excluded). It closes the re-registration gap between placement
 	// selecting an instance and the worker accepting its grant.
-	ContractFp    []byte `protobuf:"bytes,13,opt,name=contract_fp,json=contractFp" json:"contract_fp,omitempty"`
+	ContractFp []byte `protobuf:"bytes,13,opt,name=contract_fp,json=contractFp" json:"contract_fp,omitempty"`
+	// The parent run claim copied from the durable task row. Worker-originated
+	// delegated child requests carry it beside task_id/epoch/worker_id so a
+	// handler cannot use a sibling attempt's visible lease tuple.
+	RunToken      string `protobuf:"bytes,14,opt,name=run_token,json=runToken" json:"run_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -190,6 +194,13 @@ func (x *Assign) GetContractFp() []byte {
 		return x.ContractFp
 	}
 	return nil
+}
+
+func (x *Assign) GetRunToken() string {
+	if x != nil {
+		return x.RunToken
+	}
+	return ""
 }
 
 type AssignAck struct {
@@ -1154,11 +1165,198 @@ func (x *Block) GetReason() string {
 	return ""
 }
 
+// Delegate is the one scoped worker->coordinator child-task lane. The parent
+// attempt proves itself with the same fence as every task op plus its durable
+// run claim; capability is authorized against that parent's advertised
+// Capability.delegates policy. semantic_key is chosen by the handler and is
+// combined with parent identity by the coordinator for durable dedupe.
+type Delegate struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	TaskId      string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId" json:"task_id,omitempty"`
+	Epoch       uint64                 `protobuf:"varint,2,opt,name=epoch" json:"epoch,omitempty"`
+	WorkerId    string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId" json:"worker_id,omitempty"`
+	RunToken    string                 `protobuf:"bytes,4,opt,name=run_token,json=runToken" json:"run_token,omitempty"`
+	Capability  string                 `protobuf:"bytes,5,opt,name=capability" json:"capability,omitempty"`
+	Request     []byte                 `protobuf:"bytes,6,opt,name=request" json:"request,omitempty"`
+	SemanticKey string                 `protobuf:"bytes,7,opt,name=semantic_key,json=semanticKey" json:"semantic_key,omitempty"`
+	// attrs constrain the delegated capability exactly as Submit attrs do. In
+	// particular, model selects the advertised model instance rather than
+	// leaving a child task to bind to an arbitrary provider of the same name.
+	Attrs         map[string]string `protobuf:"bytes,8,rep,name=attrs" json:"attrs,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Delegate) Reset() {
+	*x = Delegate{}
+	mi := &file_fabric_v0_task_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Delegate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Delegate) ProtoMessage() {}
+
+func (x *Delegate) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Delegate.ProtoReflect.Descriptor instead.
+func (*Delegate) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *Delegate) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *Delegate) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *Delegate) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+func (x *Delegate) GetRunToken() string {
+	if x != nil {
+		return x.RunToken
+	}
+	return ""
+}
+
+func (x *Delegate) GetCapability() string {
+	if x != nil {
+		return x.Capability
+	}
+	return ""
+}
+
+func (x *Delegate) GetRequest() []byte {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+func (x *Delegate) GetSemanticKey() string {
+	if x != nil {
+		return x.SemanticKey
+	}
+	return ""
+}
+
+func (x *Delegate) GetAttrs() map[string]string {
+	if x != nil {
+		return x.Attrs
+	}
+	return nil
+}
+
+// DelegateReply is a bounded poll response. A parent context cancellation
+// stops the polling worker only; the child task row already created by a prior
+// request remains durable and the same request on resume returns that row.
+type DelegateReply struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ChildTaskId   string                 `protobuf:"bytes,1,opt,name=child_task_id,json=childTaskId" json:"child_task_id,omitempty"`
+	Done          bool                   `protobuf:"varint,2,opt,name=done" json:"done,omitempty"`
+	Result        []byte                 `protobuf:"bytes,3,opt,name=result" json:"result,omitempty"`
+	ResultRef     string                 `protobuf:"bytes,4,opt,name=result_ref,json=resultRef" json:"result_ref,omitempty"`
+	Error         *Error                 `protobuf:"bytes,5,opt,name=error" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DelegateReply) Reset() {
+	*x = DelegateReply{}
+	mi := &file_fabric_v0_task_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DelegateReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DelegateReply) ProtoMessage() {}
+
+func (x *DelegateReply) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_task_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DelegateReply.ProtoReflect.Descriptor instead.
+func (*DelegateReply) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_task_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *DelegateReply) GetChildTaskId() string {
+	if x != nil {
+		return x.ChildTaskId
+	}
+	return ""
+}
+
+func (x *DelegateReply) GetDone() bool {
+	if x != nil {
+		return x.Done
+	}
+	return false
+}
+
+func (x *DelegateReply) GetResult() []byte {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *DelegateReply) GetResultRef() string {
+	if x != nil {
+		return x.ResultRef
+	}
+	return ""
+}
+
+func (x *DelegateReply) GetError() *Error {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
 var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
 	"\n" +
-	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb6\x04\n" +
+	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd3\x04\n" +
 	"\x06Assign\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12;\n" +
@@ -1177,7 +1375,8 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"reply_type\x18\v \x01(\tR\treplyType\x122\n" +
 	"\x15capability_timeout_ms\x18\f \x01(\rR\x13capabilityTimeoutMs\x12\x1f\n" +
 	"\vcontract_fp\x18\r \x01(\fR\n" +
-	"contractFp\x1a;\n" +
+	"contractFp\x12\x1b\n" +
+	"\trun_token\x18\x0e \x01(\tR\brunToken\x1a;\n" +
 	"\rCapAttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc0\x01\n" +
@@ -1252,7 +1451,29 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
 	"\tworker_id\x18\x03 \x01(\tR\bworkerId\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reasonBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xc0\x02\n" +
+	"\bDelegate\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x1b\n" +
+	"\tworker_id\x18\x03 \x01(\tR\bworkerId\x12\x1b\n" +
+	"\trun_token\x18\x04 \x01(\tR\brunToken\x12\x1e\n" +
+	"\n" +
+	"capability\x18\x05 \x01(\tR\n" +
+	"capability\x12\x18\n" +
+	"\arequest\x18\x06 \x01(\fR\arequest\x12!\n" +
+	"\fsemantic_key\x18\a \x01(\tR\vsemanticKey\x124\n" +
+	"\x05attrs\x18\b \x03(\v2\x1e.fabric.v0.Delegate.AttrsEntryR\x05attrs\x1a8\n" +
+	"\n" +
+	"AttrsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa6\x01\n" +
+	"\rDelegateReply\x12\"\n" +
+	"\rchild_task_id\x18\x01 \x01(\tR\vchildTaskId\x12\x12\n" +
+	"\x04done\x18\x02 \x01(\bR\x04done\x12\x16\n" +
+	"\x06result\x18\x03 \x01(\fR\x06result\x12\x1d\n" +
+	"\n" +
+	"result_ref\x18\x04 \x01(\tR\tresultRef\x12&\n" +
+	"\x05error\x18\x05 \x01(\v2\x10.fabric.v0.ErrorR\x05errorBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
 var (
 	file_fabric_v0_task_proto_rawDescOnce sync.Once
@@ -1266,7 +1487,7 @@ func file_fabric_v0_task_proto_rawDescGZIP() []byte {
 	return file_fabric_v0_task_proto_rawDescData
 }
 
-var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_fabric_v0_task_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_fabric_v0_task_proto_goTypes = []any{
 	(*Assign)(nil),                // 0: fabric.v0.Assign
 	(*AssignAck)(nil),             // 1: fabric.v0.AssignAck
@@ -1281,26 +1502,31 @@ var file_fabric_v0_task_proto_goTypes = []any{
 	(*RunRead)(nil),               // 10: fabric.v0.RunRead
 	(*RunReadReply)(nil),          // 11: fabric.v0.RunReadReply
 	(*Block)(nil),                 // 12: fabric.v0.Block
-	nil,                           // 13: fabric.v0.Assign.CapAttrsEntry
-	(*timestamppb.Timestamp)(nil), // 14: google.protobuf.Timestamp
-	(*Envelope)(nil),              // 15: fabric.v0.Envelope
-	(*Resources)(nil),             // 16: fabric.v0.Resources
-	(*Error)(nil),                 // 17: fabric.v0.Error
+	(*Delegate)(nil),              // 13: fabric.v0.Delegate
+	(*DelegateReply)(nil),         // 14: fabric.v0.DelegateReply
+	nil,                           // 15: fabric.v0.Assign.CapAttrsEntry
+	nil,                           // 16: fabric.v0.Delegate.AttrsEntry
+	(*timestamppb.Timestamp)(nil), // 17: google.protobuf.Timestamp
+	(*Envelope)(nil),              // 18: fabric.v0.Envelope
+	(*Resources)(nil),             // 19: fabric.v0.Resources
+	(*Error)(nil),                 // 20: fabric.v0.Error
 }
 var file_fabric_v0_task_proto_depIdxs = []int32{
-	14, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
-	15, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
-	16, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
-	13, // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
-	16, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
-	17, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
+	17, // 0: fabric.v0.Assign.lease_until:type_name -> google.protobuf.Timestamp
+	18, // 1: fabric.v0.Assign.task:type_name -> fabric.v0.Envelope
+	19, // 2: fabric.v0.Assign.reserve:type_name -> fabric.v0.Resources
+	15, // 3: fabric.v0.Assign.cap_attrs:type_name -> fabric.v0.Assign.CapAttrsEntry
+	19, // 4: fabric.v0.AssignAck.free:type_name -> fabric.v0.Resources
+	20, // 5: fabric.v0.AssignAck.error:type_name -> fabric.v0.Error
 	4,  // 6: fabric.v0.Renew.leases:type_name -> fabric.v0.LeaseRef
-	17, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
-	8,  // [8:8] is the sub-list for method output_type
-	8,  // [8:8] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	20, // 7: fabric.v0.Complete.error:type_name -> fabric.v0.Error
+	16, // 8: fabric.v0.Delegate.attrs:type_name -> fabric.v0.Delegate.AttrsEntry
+	20, // 9: fabric.v0.DelegateReply.error:type_name -> fabric.v0.Error
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_fabric_v0_task_proto_init() }
@@ -1321,7 +1547,7 @@ func file_fabric_v0_task_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_v0_task_proto_rawDesc), len(file_fabric_v0_task_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

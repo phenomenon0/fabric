@@ -54,6 +54,10 @@ message Assign {
   // requires excluded). It closes the re-registration gap between placement
   // selecting an instance and the worker accepting its grant.
   bytes contract_fp = 13;
+  // The parent run claim copied from the durable task row. Worker-originated
+  // delegated child requests carry it beside task_id/epoch/worker_id so a
+  // handler cannot use a sibling attempt's visible lease tuple.
+  string run_token = 14;
 }
 
 message AssignAck {
@@ -213,4 +217,34 @@ message Block {
   uint64 epoch = 2;
   string worker_id = 3;
   string reason = 4;  // becomes tasks.block_reason; what the human is shown
+}
+
+// Delegate is the one scoped worker->coordinator child-task lane. The parent
+// attempt proves itself with the same fence as every task op plus its durable
+// run claim; capability is authorized against that parent's advertised
+// Capability.delegates policy. semantic_key is chosen by the handler and is
+// combined with parent identity by the coordinator for durable dedupe.
+message Delegate {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+  string run_token = 4;
+  string capability = 5;
+  bytes request = 6;
+  string semantic_key = 7;
+  // attrs constrain the delegated capability exactly as Submit attrs do. In
+  // particular, model selects the advertised model instance rather than
+  // leaving a child task to bind to an arbitrary provider of the same name.
+  map<string, string> attrs = 8;
+}
+
+// DelegateReply is a bounded poll response. A parent context cancellation
+// stops the polling worker only; the child task row already created by a prior
+// request remains durable and the same request on resume returns that row.
+message DelegateReply {
+  string child_task_id = 1;
+  bool done = 2;
+  bytes result = 3;
+  string result_ref = 4;
+  Error error = 5;
 }

@@ -228,7 +228,11 @@ type Capability struct {
 	Risk       Risk
 	SideEffect SideEffect
 	Timeout    time.Duration
-	Redact     func(proto.Message) proto.Message // for logs
+	// Delegates is the explicit allow-list of child capabilities handlers for
+	// this capability may request through DelegateBytes. Empty means no
+	// delegation; workers never receive ambient authority to submit work.
+	Delegates []string
+	Redact    func(proto.Message) proto.Message // for logs
 }
 
 // The eight task states (BLUEPRINT §5.1) and the thirteen task_event types

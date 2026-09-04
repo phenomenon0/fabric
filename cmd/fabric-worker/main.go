@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,29 +29,34 @@ import (
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
 	"github.com/phenomenon0/fabric/adapters/openai"
 	"github.com/phenomenon0/fabric/adapters/probe"
+	resourceadapter "github.com/phenomenon0/fabric/adapters/resourcebroker"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
+	"github.com/phenomenon0/fabric/resourcebroker"
 )
 
 // opts is what the adapters read off the command line. It is a struct rather
 // than a closure over the flag pointers so pick's registry stays a plain map
 // that a test can drive without parsing flags.
 type opts struct {
-	swapURL     string
-	swapConf    string
-	oaiURL      string
-	oaiName     string
-	oaiVRAM     int64
-	oaiLocality string
-	oaiCostURL  string
-	oaiKey      string
-	oaiModels   []string
-	agentWS     string
-	agentLLM    string
-	agentMod    string
-	agentMax    int
-	halgwURL    string
-	halgwToken  string
-	halgwAttrs  string
+	swapURL         string
+	swapConf        string
+	swapDevice      string
+	oaiURL          string
+	oaiName         string
+	oaiVRAM         int64
+	oaiLocality     string
+	oaiCostURL      string
+	oaiKey          string
+	oaiModels       []string
+	agentWS         string
+	agentLLM        string
+	agentMod        string
+	agentMax        int
+	halgwURL        string
+	halgwToken      string
+	halgwAttrs      string
+	resourceDevices string
+	resourceBroker  *resourcebroker.Broker
 }
 
 // adapter is one entry of the registry: what it serves, and how it registers.
@@ -88,7 +94,9 @@ var adapters = map[string]adapter{
 		return probe.Register(f)
 	}},
 	"llamaswap": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
-		return llamaswap.Register(ctx, f, llamaswap.Config{URL: o.swapURL, ConfigPath: o.swapConf})
+		return llamaswap.Register(ctx, f, llamaswap.Config{
+			URL: o.swapURL, ConfigPath: o.swapConf, Broker: o.resourceBroker, Device: o.swapDevice,
+		})
 	}},
 	"openai": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM,
@@ -109,11 +117,10 @@ var adapters = map[string]adapter{
 			return fmt.Errorf("-agentd.workspace is required (the root a run's file tools are jailed to)")
 		}
 		if o.agentMod == "" {
-			return fmt.Errorf("-agentd.model is required (the model name -agentd.llm-base is asked for)")
+			return fmt.Errorf("-agentd.model is required (the llm.generate placement constraint)")
 		}
-		tools, err := facade.Builtins(o.agentWS)
-		if err != nil {
-			return err
+		if o.agentLLM != "" {
+			slog.Warn("fabric-worker: -agentd.llm-base is deprecated and ignored; agent.run delegates llm.generate")
 		}
 		// Deliberately no LLMAPIKey / VaultDB / VaultWrapKey. The vault is
 		// reached through a second pool over the coordinator's SQLite file,
@@ -124,10 +131,12 @@ var adapters = map[string]adapter{
 		// that failure depend on topology instead of on configuration.
 		return agentdadapter.Register(ctx, f, agentdadapter.Config{
 			WorkspaceRoot: o.agentWS,
-			LLMBaseURL:    o.agentLLM,
 			LLMModel:      o.agentMod,
 			MaxSteps:      o.agentMax,
-			Tools:         tools,
+			// Builtins captures the workspace root in its file tools. The
+			// adapter invokes this factory only after it has created this run's
+			// private durable child of agentWS, never against agentWS itself.
+			ToolFactory: facade.Builtins,
 		})
 	}},
 	// halgw is §15's fleet, and it is three capability names rather than forty
@@ -152,6 +161,12 @@ var adapters = map[string]adapter{
 				URL: o.halgwURL, Token: o.halgwToken, Attrs: attrs,
 			})
 		}},
+	// resourcebroker is one host-local residency ledger. It has one command
+	// name because its operations share one broker instance and must observe a
+	// single serialized view of each device's byte capacity.
+	"resourcebroker": {serves: []string{resourceadapter.Cap}, register: func(_ context.Context, f *fabric.Fabric, o opts) error {
+		return resourceadapter.Register(f, o.resourceBroker)
+	}},
 }
 
 // halgwAttrs reads the operator-authored file named by -halgw.attrs:
@@ -267,7 +282,7 @@ func run() error {
 		node    = flag.String("node", host, "node name; the worker id is <node>.<boot>")
 		cellN   = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds   = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai, agentd, halgw)")
+		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai, agentd, halgw, resourcebroker)")
 		maxc    = flag.Uint("max-concurrency", 4, "most tasks to run at once")
 		resFlag = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
 		// Off by default, and it has to be: only a handler that calls
@@ -278,10 +293,11 @@ func run() error {
 		// worker.Drain. Kept comfortably under systemd's 90 s default
 		// TimeoutStopSec, since a drain the supervisor SIGKILLs through is a
 		// drain that bought nothing.
-		drain    = flag.Duration("drain-timeout", 30*time.Second, "on SIGTERM, wait this long for in-flight attempts before shutting down; 0 shuts down immediately")
-		swapURL  = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
-		swapConf = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
-		oaiURL   = flag.String("openai.base", "", "OpenAI-compatible server base URL, e.g. http://127.0.0.1:8090")
+		drain      = flag.Duration("drain-timeout", 30*time.Second, "on SIGTERM, wait this long for in-flight attempts before shutting down; 0 shuts down immediately")
+		swapURL    = flag.String("llama-swap", "", "llama-swap base URL (default http://127.0.0.1:8080)")
+		swapConf   = flag.String("llama-swap-config", "", "llama-swap config.yaml (default ~/.config/llama-swap/config.yaml)")
+		swapDevice = flag.String("llama-swap-device", "gpu0", "host.resource device used by this llama-swap instance")
+		oaiURL     = flag.String("openai.base", "", "OpenAI-compatible server base URL, e.g. http://127.0.0.1:8090")
 		// Empty, not "openai": openai.Register owns the fallback, and a default
 		// written in both places is one value with two definitions.
 		oaiName = flag.String("openai.server", "", "name that server goes by in the advert's server attr (default \"openai\")")
@@ -311,11 +327,10 @@ func run() error {
 		// bash and write_file are confined to, and the wrong guess is not a
 		// misconfiguration, it is an escape.
 		agentWS = flag.String("agentd.workspace", "", "workspace root a run's file tools are jailed to (required by -adapters agentd)")
-		// llama-swap's OpenAI surface on this node, which every machine in
-		// §15's fleet already runs; the /v1 suffix is part of the base URL
-		// agentd's client expects (internal/core/llm_client.go).
-		agentLLM = flag.String("agentd.llm-base", "http://127.0.0.1:8080/v1", "OpenAI-compatible base URL a run's LLM calls go to")
-		agentMod = flag.String("agentd.model", "", "model name to ask -agentd.llm-base for (required by -adapters agentd)")
+		// Retained so old unit files still start. The worker never gives agentd
+		// a backend URL: every turn is a scoped llm.generate child task.
+		agentLLM = flag.String("agentd.llm-base", "", "deprecated compatibility flag; fabric-worker always delegates llm.generate")
+		agentMod = flag.String("agentd.model", "", "model constraint for delegated llm.generate (required by -adapters agentd)")
 		// A ceiling, not a target: a RunRequest carrying its own max_steps
 		// overrides this per task (adapters/agentd/agentd.go). It exists so a
 		// prompt that never converges costs a bounded number of model calls.
@@ -331,6 +346,11 @@ func run() error {
 		// token on the command line is in ps output for every user on the box.
 		halgwTok  = flag.String("halgw.token", "", "X-Fleet-Token; empty reads ~/.config/fleethub.token")
 		halgwAttr = flag.String("halgw.attrs", "", "JSON file of per-endpoint advert attrs, e.g. {\"ipad-e\":{\"bias.media\":\"-533ms\"}}")
+		// Device names are local labels used only by host.resource; each value
+		// is a byte capacity parsed with the same binary suffixes as -resources.
+		// This stays separate from -resources' aggregate vram_bytes because a
+		// caller has to reserve one concrete loader device, not a sum of cards.
+		resourceDevices = flag.String("resource.devices", "", "host.resource device capacities, e.g. gpu0=24GiB,gpu1=24GiB (required by resourcebroker/llamaswap unless -resources has vram_bytes)")
 	)
 	flag.Parse()
 	log := slog.Default()
@@ -360,6 +380,29 @@ func run() error {
 		return err
 	}
 
+	// Exactly one broker is made before any adapter registers. Keeping the
+	// pointer in opts is intentional: a model adapter can reserve and reconcile
+	// through this very instance rather than maintaining a parallel VRAM view.
+	var resourceBroker *resourcebroker.Broker
+	for _, name := range chosen {
+		if name != "resourcebroker" && name != "llamaswap" {
+			continue
+		}
+		deviceSpec := *resourceDevices
+		if deviceSpec == "" && total["vram_bytes"] > 0 {
+			deviceSpec = *swapDevice + "=" + strconv.FormatInt(total["vram_bytes"], 10)
+		}
+		devices, err := fabric.ParseResources(deviceSpec)
+		if err != nil {
+			return fmt.Errorf("-resource.devices: %w", err)
+		}
+		resourceBroker, err = resourceadapter.New(resourceadapter.Config{Devices: devices})
+		if err != nil {
+			return fmt.Errorf("-resource.devices: %w", err)
+		}
+		break
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -387,12 +430,14 @@ func run() error {
 	}
 	defer f.Close()
 
-	o := opts{swapURL: *swapURL, swapConf: *swapConf,
+	o := opts{swapURL: *swapURL, swapConf: *swapConf, swapDevice: *swapDevice,
 		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes,
 		oaiKey: os.Getenv(*oaiKeyEnv), oaiModels: splitList(*oaiModels),
 		oaiLocality: *oaiLocality, oaiCostURL: *oaiCostURL,
 		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax,
 		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr}
+	o.resourceDevices = *resourceDevices
+	o.resourceBroker = resourceBroker
 	for _, name := range chosen {
 		if err := adapters[name].register(ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)

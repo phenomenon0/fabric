@@ -1,0 +1,105 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "google/protobuf/go_features.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;
+
+// ResourceRequest and ResourceReply are the local host-residency control
+// contract. They deliberately use bytes for every capacity and model size:
+// a model loader cannot safely translate a count, a percentage, or a vendor
+// memory unit after the placement decision has already been made.
+//
+// This is a Command-only contract. The broker is local to a worker process;
+// callers that require a particular host use fabric.Prefer on host.resource.
+enum ResourceOperation {
+  RESOURCE_OPERATION_UNSPECIFIED = 0;
+  RESOURCE_OPERATION_SNAPSHOT = 1;
+  RESOURCE_OPERATION_ACQUIRE = 2;
+  RESOURCE_OPERATION_RECONCILE = 3;
+  RESOURCE_OPERATION_PIN = 4;
+  RESOURCE_OPERATION_TOUCH = 5;
+  RESOURCE_OPERATION_UNPIN = 6;
+  RESOURCE_OPERATION_RELEASE = 7;
+  RESOURCE_OPERATION_REPORT_OOM = 8;
+}
+
+message ResourceDeviceCapacity {
+  string device = 1;
+  int64 capacity_bytes = 2;
+}
+
+message ResourceResident {
+  string model = 1;
+  int64 bytes = 2;
+}
+
+message ResourceAcquire {
+  string id = 1;
+  string device = 2;
+  string model = 3;
+  // Zero leases an already-known model at the broker's authoritative size;
+  // a cold/new model must supply a positive estimate.
+  int64 bytes = 4;
+  // Zero selects the worker's configured default. Negative means no expiry.
+  int64 ttl_ms = 5;
+}
+
+message ResourceReconcile {
+  string device = 1;
+  repeated ResourceResident residents = 2;
+}
+
+message ResourceLease {
+  string id = 1;
+  string request_id = 2;
+  string device = 3;
+  string model = 4;
+  int64 bytes = 5;
+  // Zero is a non-expiring lease.
+  int64 expires_unix_ms = 6;
+  uint32 pinned = 7;
+  bool valid = 8;
+}
+
+message ResourceModel {
+  string model = 1;
+  int64 bytes = 2;
+  bool resident = 3;
+  bool pending = 4;
+  uint32 leases = 5;
+}
+
+message ResourceDeviceSnapshot {
+  string device = 1;
+  int64 capacity_bytes = 2;
+  int64 used_bytes = 3;
+  int64 free_bytes = 4;
+  repeated ResourceModel models = 5;
+}
+
+message ResourceRequest {
+  ResourceOperation operation = 1;
+  ResourceAcquire acquire = 2;
+  ResourceReconcile reconcile = 3;
+  // The target lease for pin, touch, unpin, and release.
+  string lease_id = 4;
+  // The TTL for touch; zero selects the configured default and negative means
+  // no expiry, matching ResourceAcquire.ttl_ms.
+  int64 ttl_ms = 5;
+  string device = 6;
+  string model = 7;
+}
+
+message ResourceReply {
+  repeated ResourceDeviceSnapshot devices = 1;
+  repeated ResourceLease leases = 2;
+  ResourceLease lease = 3;
+  // cold_pending, adopted_resident, or joined_pending for acquire.
+  string acquisition = 4;
+  // The leases invalidated by report_oom, sorted by id.
+  repeated string invalidated_lease_ids = 5;
+}

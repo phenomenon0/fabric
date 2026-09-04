@@ -27,11 +27,18 @@ const (
 // translating into a second vocabulary here would only mean translating back
 // in each adapter.
 type ChatMessage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Role          string                 `protobuf:"bytes,1,opt,name=role" json:"role,omitempty"`
-	Content       string                 `protobuf:"bytes,2,opt,name=content" json:"content,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Role    string                 `protobuf:"bytes,1,opt,name=role" json:"role,omitempty"`
+	Content string                 `protobuf:"bytes,2,opt,name=content" json:"content,omitempty"`
+	// Additive OpenAI-compatible fields needed by an agent loop. Keeping them
+	// on the shared llm.generate contract means a delegated turn is not
+	// flattened to text and can safely round-trip tool execution state.
+	ReasoningContent string      `protobuf:"bytes,3,opt,name=reasoning_content,json=reasoningContent" json:"reasoning_content,omitempty"`
+	Name             string      `protobuf:"bytes,4,opt,name=name" json:"name,omitempty"`
+	ToolCalls        []*ToolCall `protobuf:"bytes,5,rep,name=tool_calls,json=toolCalls" json:"tool_calls,omitempty"`
+	ToolCallId       string      `protobuf:"bytes,6,opt,name=tool_call_id,json=toolCallId" json:"tool_call_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ChatMessage) Reset() {
@@ -78,6 +85,260 @@ func (x *ChatMessage) GetContent() string {
 	return ""
 }
 
+func (x *ChatMessage) GetReasoningContent() string {
+	if x != nil {
+		return x.ReasoningContent
+	}
+	return ""
+}
+
+func (x *ChatMessage) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ChatMessage) GetToolCalls() []*ToolCall {
+	if x != nil {
+		return x.ToolCalls
+	}
+	return nil
+}
+
+func (x *ChatMessage) GetToolCallId() string {
+	if x != nil {
+		return x.ToolCallId
+	}
+	return ""
+}
+
+type FunctionCall struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name" json:"name,omitempty"`
+	Arguments     string                 `protobuf:"bytes,2,opt,name=arguments" json:"arguments,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FunctionCall) Reset() {
+	*x = FunctionCall{}
+	mi := &file_fabric_v0_llm_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FunctionCall) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FunctionCall) ProtoMessage() {}
+
+func (x *FunctionCall) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_llm_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FunctionCall.ProtoReflect.Descriptor instead.
+func (*FunctionCall) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *FunctionCall) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *FunctionCall) GetArguments() string {
+	if x != nil {
+		return x.Arguments
+	}
+	return ""
+}
+
+type ToolCall struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id" json:"id,omitempty"`
+	Type          string                 `protobuf:"bytes,2,opt,name=type" json:"type,omitempty"`
+	Function      *FunctionCall          `protobuf:"bytes,3,opt,name=function" json:"function,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ToolCall) Reset() {
+	*x = ToolCall{}
+	mi := &file_fabric_v0_llm_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ToolCall) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ToolCall) ProtoMessage() {}
+
+func (x *ToolCall) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_llm_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ToolCall.ProtoReflect.Descriptor instead.
+func (*ToolCall) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ToolCall) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ToolCall) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *ToolCall) GetFunction() *FunctionCall {
+	if x != nil {
+		return x.Function
+	}
+	return nil
+}
+
+type ToolFunctionDef struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Name        string                 `protobuf:"bytes,1,opt,name=name" json:"name,omitempty"`
+	Description string                 `protobuf:"bytes,2,opt,name=description" json:"description,omitempty"`
+	// Canonical JSON Schema. bytes avoids pretending protobuf has the same
+	// open value model as JSON while keeping the capability language-neutral.
+	ParametersJson []byte `protobuf:"bytes,3,opt,name=parameters_json,json=parametersJson" json:"parameters_json,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ToolFunctionDef) Reset() {
+	*x = ToolFunctionDef{}
+	mi := &file_fabric_v0_llm_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ToolFunctionDef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ToolFunctionDef) ProtoMessage() {}
+
+func (x *ToolFunctionDef) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_llm_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ToolFunctionDef.ProtoReflect.Descriptor instead.
+func (*ToolFunctionDef) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ToolFunctionDef) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ToolFunctionDef) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *ToolFunctionDef) GetParametersJson() []byte {
+	if x != nil {
+		return x.ParametersJson
+	}
+	return nil
+}
+
+type ToolDef struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          string                 `protobuf:"bytes,1,opt,name=type" json:"type,omitempty"`
+	Function      *ToolFunctionDef       `protobuf:"bytes,2,opt,name=function" json:"function,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ToolDef) Reset() {
+	*x = ToolDef{}
+	mi := &file_fabric_v0_llm_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ToolDef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ToolDef) ProtoMessage() {}
+
+func (x *ToolDef) ProtoReflect() protoreflect.Message {
+	mi := &file_fabric_v0_llm_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ToolDef.ProtoReflect.Descriptor instead.
+func (*ToolDef) Descriptor() ([]byte, []int) {
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ToolDef) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *ToolDef) GetFunction() *ToolFunctionDef {
+	if x != nil {
+		return x.Function
+	}
+	return nil
+}
+
 type GenerateRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Messages []*ChatMessage         `protobuf:"bytes,1,rep,name=messages" json:"messages,omitempty"`
@@ -98,14 +359,16 @@ type GenerateRequest struct {
 	// IMPLICIT in this module, so a caller that wants determinism asks for a
 	// value the backend can distinguish. temperature 0 has no separate encoding
 	// and is not offered rather than being silently rewritten.
-	Temperature   float32 `protobuf:"fixed32,4,opt,name=temperature" json:"temperature,omitempty"`
+	Temperature   float32    `protobuf:"fixed32,4,opt,name=temperature" json:"temperature,omitempty"`
+	Tools         []*ToolDef `protobuf:"bytes,5,rep,name=tools" json:"tools,omitempty"`
+	ToolChoice    string     `protobuf:"bytes,6,opt,name=tool_choice,json=toolChoice" json:"tool_choice,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GenerateRequest) Reset() {
 	*x = GenerateRequest{}
-	mi := &file_fabric_v0_llm_proto_msgTypes[1]
+	mi := &file_fabric_v0_llm_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -117,7 +380,7 @@ func (x *GenerateRequest) String() string {
 func (*GenerateRequest) ProtoMessage() {}
 
 func (x *GenerateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_v0_llm_proto_msgTypes[1]
+	mi := &file_fabric_v0_llm_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -130,7 +393,7 @@ func (x *GenerateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GenerateRequest.ProtoReflect.Descriptor instead.
 func (*GenerateRequest) Descriptor() ([]byte, []int) {
-	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{1}
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GenerateRequest) GetMessages() []*ChatMessage {
@@ -161,17 +424,32 @@ func (x *GenerateRequest) GetTemperature() float32 {
 	return 0
 }
 
+func (x *GenerateRequest) GetTools() []*ToolDef {
+	if x != nil {
+		return x.Tools
+	}
+	return nil
+}
+
+func (x *GenerateRequest) GetToolChoice() string {
+	if x != nil {
+		return x.ToolChoice
+	}
+	return ""
+}
+
 type Usage struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	PromptTokens     uint32                 `protobuf:"varint,1,opt,name=prompt_tokens,json=promptTokens" json:"prompt_tokens,omitempty"`
 	CompletionTokens uint32                 `protobuf:"varint,2,opt,name=completion_tokens,json=completionTokens" json:"completion_tokens,omitempty"`
+	TotalTokens      uint32                 `protobuf:"varint,3,opt,name=total_tokens,json=totalTokens" json:"total_tokens,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Usage) Reset() {
 	*x = Usage{}
-	mi := &file_fabric_v0_llm_proto_msgTypes[2]
+	mi := &file_fabric_v0_llm_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -183,7 +461,7 @@ func (x *Usage) String() string {
 func (*Usage) ProtoMessage() {}
 
 func (x *Usage) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_v0_llm_proto_msgTypes[2]
+	mi := &file_fabric_v0_llm_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -196,7 +474,7 @@ func (x *Usage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Usage.ProtoReflect.Descriptor instead.
 func (*Usage) Descriptor() ([]byte, []int) {
-	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{2}
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Usage) GetPromptTokens() uint32 {
@@ -213,21 +491,34 @@ func (x *Usage) GetCompletionTokens() uint32 {
 	return 0
 }
 
+func (x *Usage) GetTotalTokens() uint32 {
+	if x != nil {
+		return x.TotalTokens
+	}
+	return 0
+}
+
 type GenerateReply struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Text  string                 `protobuf:"bytes,1,opt,name=text" json:"text,omitempty"`
 	// The model that actually answered, which is not always the one asked for:
 	// an empty request model is resolved to the resident one, and the caller has
 	// no other way to learn which.
-	Model         string `protobuf:"bytes,2,opt,name=model" json:"model,omitempty"`
-	Usage         *Usage `protobuf:"bytes,3,opt,name=usage" json:"usage,omitempty"`
+	Model string `protobuf:"bytes,2,opt,name=model" json:"model,omitempty"`
+	Usage *Usage `protobuf:"bytes,3,opt,name=usage" json:"usage,omitempty"`
+	// message is authoritative for agent turns; text remains the compatible
+	// convenience projection for existing plain-generation clients.
+	Message       *ChatMessage `protobuf:"bytes,4,opt,name=message" json:"message,omitempty"`
+	FinishReason  string       `protobuf:"bytes,5,opt,name=finish_reason,json=finishReason" json:"finish_reason,omitempty"`
+	Id            string       `protobuf:"bytes,6,opt,name=id" json:"id,omitempty"`
+	Created       int64        `protobuf:"varint,7,opt,name=created" json:"created,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GenerateReply) Reset() {
 	*x = GenerateReply{}
-	mi := &file_fabric_v0_llm_proto_msgTypes[3]
+	mi := &file_fabric_v0_llm_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -239,7 +530,7 @@ func (x *GenerateReply) String() string {
 func (*GenerateReply) ProtoMessage() {}
 
 func (x *GenerateReply) ProtoReflect() protoreflect.Message {
-	mi := &file_fabric_v0_llm_proto_msgTypes[3]
+	mi := &file_fabric_v0_llm_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -252,7 +543,7 @@ func (x *GenerateReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GenerateReply.ProtoReflect.Descriptor instead.
 func (*GenerateReply) Descriptor() ([]byte, []int) {
-	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{3}
+	return file_fabric_v0_llm_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *GenerateReply) GetText() string {
@@ -276,27 +567,83 @@ func (x *GenerateReply) GetUsage() *Usage {
 	return nil
 }
 
+func (x *GenerateReply) GetMessage() *ChatMessage {
+	if x != nil {
+		return x.Message
+	}
+	return nil
+}
+
+func (x *GenerateReply) GetFinishReason() string {
+	if x != nil {
+		return x.FinishReason
+	}
+	return ""
+}
+
+func (x *GenerateReply) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *GenerateReply) GetCreated() int64 {
+	if x != nil {
+		return x.Created
+	}
+	return 0
+}
+
 var File_fabric_v0_llm_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_llm_proto_rawDesc = "" +
 	"\n" +
-	"\x13fabric/v0/llm.proto\x12\tfabric.v0\x1a!google/protobuf/go_features.proto\";\n" +
+	"\x13fabric/v0/llm.proto\x12\tfabric.v0\x1a!google/protobuf/go_features.proto\"\xd2\x01\n" +
 	"\vChatMessage\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x18\n" +
-	"\acontent\x18\x02 \x01(\tR\acontent\"\x9c\x01\n" +
+	"\acontent\x18\x02 \x01(\tR\acontent\x12+\n" +
+	"\x11reasoning_content\x18\x03 \x01(\tR\x10reasoningContent\x12\x12\n" +
+	"\x04name\x18\x04 \x01(\tR\x04name\x122\n" +
+	"\n" +
+	"tool_calls\x18\x05 \x03(\v2\x13.fabric.v0.ToolCallR\ttoolCalls\x12 \n" +
+	"\ftool_call_id\x18\x06 \x01(\tR\n" +
+	"toolCallId\"@\n" +
+	"\fFunctionCall\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
+	"\targuments\x18\x02 \x01(\tR\targuments\"c\n" +
+	"\bToolCall\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x123\n" +
+	"\bfunction\x18\x03 \x01(\v2\x17.fabric.v0.FunctionCallR\bfunction\"p\n" +
+	"\x0fToolFunctionDef\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12'\n" +
+	"\x0fparameters_json\x18\x03 \x01(\fR\x0eparametersJson\"U\n" +
+	"\aToolDef\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x126\n" +
+	"\bfunction\x18\x02 \x01(\v2\x1a.fabric.v0.ToolFunctionDefR\bfunction\"\xe7\x01\n" +
 	"\x0fGenerateRequest\x122\n" +
 	"\bmessages\x18\x01 \x03(\v2\x16.fabric.v0.ChatMessageR\bmessages\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1d\n" +
 	"\n" +
 	"max_tokens\x18\x03 \x01(\rR\tmaxTokens\x12 \n" +
-	"\vtemperature\x18\x04 \x01(\x02R\vtemperature\"Y\n" +
+	"\vtemperature\x18\x04 \x01(\x02R\vtemperature\x12(\n" +
+	"\x05tools\x18\x05 \x03(\v2\x12.fabric.v0.ToolDefR\x05tools\x12\x1f\n" +
+	"\vtool_choice\x18\x06 \x01(\tR\n" +
+	"toolChoice\"|\n" +
 	"\x05Usage\x12#\n" +
 	"\rprompt_tokens\x18\x01 \x01(\rR\fpromptTokens\x12+\n" +
-	"\x11completion_tokens\x18\x02 \x01(\rR\x10completionTokens\"a\n" +
+	"\x11completion_tokens\x18\x02 \x01(\rR\x10completionTokens\x12!\n" +
+	"\ftotal_tokens\x18\x03 \x01(\rR\vtotalTokens\"\xe2\x01\n" +
 	"\rGenerateReply\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12&\n" +
-	"\x05usage\x18\x03 \x01(\v2\x10.fabric.v0.UsageR\x05usageBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
+	"\x05usage\x18\x03 \x01(\v2\x10.fabric.v0.UsageR\x05usage\x120\n" +
+	"\amessage\x18\x04 \x01(\v2\x16.fabric.v0.ChatMessageR\amessage\x12#\n" +
+	"\rfinish_reason\x18\x05 \x01(\tR\ffinishReason\x12\x0e\n" +
+	"\x02id\x18\x06 \x01(\tR\x02id\x12\x18\n" +
+	"\acreated\x18\a \x01(\x03R\acreatedBBZ6github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0\x92\x03\a\xd2>\x02\x10\x01\b\x02b\beditionsp\xe9\a"
 
 var (
 	file_fabric_v0_llm_proto_rawDescOnce sync.Once
@@ -310,21 +657,30 @@ func file_fabric_v0_llm_proto_rawDescGZIP() []byte {
 	return file_fabric_v0_llm_proto_rawDescData
 }
 
-var file_fabric_v0_llm_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_fabric_v0_llm_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_fabric_v0_llm_proto_goTypes = []any{
 	(*ChatMessage)(nil),     // 0: fabric.v0.ChatMessage
-	(*GenerateRequest)(nil), // 1: fabric.v0.GenerateRequest
-	(*Usage)(nil),           // 2: fabric.v0.Usage
-	(*GenerateReply)(nil),   // 3: fabric.v0.GenerateReply
+	(*FunctionCall)(nil),    // 1: fabric.v0.FunctionCall
+	(*ToolCall)(nil),        // 2: fabric.v0.ToolCall
+	(*ToolFunctionDef)(nil), // 3: fabric.v0.ToolFunctionDef
+	(*ToolDef)(nil),         // 4: fabric.v0.ToolDef
+	(*GenerateRequest)(nil), // 5: fabric.v0.GenerateRequest
+	(*Usage)(nil),           // 6: fabric.v0.Usage
+	(*GenerateReply)(nil),   // 7: fabric.v0.GenerateReply
 }
 var file_fabric_v0_llm_proto_depIdxs = []int32{
-	0, // 0: fabric.v0.GenerateRequest.messages:type_name -> fabric.v0.ChatMessage
-	2, // 1: fabric.v0.GenerateReply.usage:type_name -> fabric.v0.Usage
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2, // 0: fabric.v0.ChatMessage.tool_calls:type_name -> fabric.v0.ToolCall
+	1, // 1: fabric.v0.ToolCall.function:type_name -> fabric.v0.FunctionCall
+	3, // 2: fabric.v0.ToolDef.function:type_name -> fabric.v0.ToolFunctionDef
+	0, // 3: fabric.v0.GenerateRequest.messages:type_name -> fabric.v0.ChatMessage
+	4, // 4: fabric.v0.GenerateRequest.tools:type_name -> fabric.v0.ToolDef
+	6, // 5: fabric.v0.GenerateReply.usage:type_name -> fabric.v0.Usage
+	0, // 6: fabric.v0.GenerateReply.message:type_name -> fabric.v0.ChatMessage
+	7, // [7:7] is the sub-list for method output_type
+	7, // [7:7] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_fabric_v0_llm_proto_init() }
@@ -338,7 +694,7 @@ func file_fabric_v0_llm_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fabric_v0_llm_proto_rawDesc), len(file_fabric_v0_llm_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   4,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

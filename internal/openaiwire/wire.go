@@ -27,11 +27,16 @@ type ChatRequest struct {
 	Messages    []ChatMessage `json:"messages"`
 	MaxTokens   uint32        `json:"max_tokens,omitempty"`
 	Temperature float32       `json:"temperature,omitempty"`
+	Tools       []ToolDef     `json:"tools,omitempty"`
+	ToolChoice  string        `json:"tool_choice,omitempty"`
 }
 
 type ChatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Name       string     `json:"name,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
 	// Reasoning is llama.cpp's / mlx's reasoning_content, which several of this
 	// fleet's models fill instead of content: a thinking model that hits
 	// max_tokens mid-thought answers with an empty content and its whole
@@ -41,17 +46,43 @@ type ChatMessage struct {
 	Reasoning string `json:"reasoning_content,omitempty"`
 }
 
+type FunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+
+type ToolFunctionDef struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+type ToolDef struct {
+	Type     string          `json:"type"`
+	Function ToolFunctionDef `json:"function"`
+}
+
 // chatResponse stays unexported: the stubs write their replies as JSON literals
 // and only Chat ever decodes one, so exporting it would be API surface for
 // nobody. ChatRequest and ChatMessage are the half the stubs really read.
 type chatResponse struct {
+	ID      string `json:"id"`
+	Created int64  `json:"created"`
 	Model   string `json:"model"`
 	Choices []struct {
-		Message ChatMessage `json:"message"`
+		Message      ChatMessage `json:"message"`
+		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
 		PromptTokens     uint32 `json:"prompt_tokens"`
 		CompletionTokens uint32 `json:"completion_tokens"`
+		TotalTokens      uint32 `json:"total_tokens"`
 	} `json:"usage"`
 }
 
@@ -66,9 +97,27 @@ type chatResponse struct {
 // exactly the case another attempt may survive; a 4xx is not, because asking
 // again with the same body gets the same answer.
 func Chat(ctx context.Context, hc *http.Client, base, model string, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
-	body := ChatRequest{Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature()}
+	body := ChatRequest{Model: model, MaxTokens: in.GetMaxTokens(), Temperature: in.GetTemperature(), ToolChoice: in.GetToolChoice()}
 	for _, m := range in.GetMessages() {
-		body.Messages = append(body.Messages, ChatMessage{Role: m.GetRole(), Content: m.GetContent()})
+		wm := ChatMessage{
+			Role: m.GetRole(), Content: m.GetContent(), Reasoning: m.GetReasoningContent(),
+			Name: m.GetName(), ToolCallID: m.GetToolCallId(),
+		}
+		for _, tc := range m.GetToolCalls() {
+			wm.ToolCalls = append(wm.ToolCalls, ToolCall{ID: tc.GetId(), Type: tc.GetType(), Function: FunctionCall{
+				Name: tc.GetFunction().GetName(), Arguments: tc.GetFunction().GetArguments(),
+			}})
+		}
+		body.Messages = append(body.Messages, wm)
+	}
+	for _, tool := range in.GetTools() {
+		params := json.RawMessage(tool.GetFunction().GetParametersJson())
+		if len(params) == 0 {
+			params = json.RawMessage(`{}`)
+		}
+		body.Tools = append(body.Tools, ToolDef{Type: tool.GetType(), Function: ToolFunctionDef{
+			Name: tool.GetFunction().GetName(), Description: tool.GetFunction().GetDescription(), Parameters: params,
+		}})
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -100,16 +149,25 @@ func Chat(ctx context.Context, hc *http.Client, base, model string, in *fabricv0
 		return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
 			Message: url + " returned no choices"}
 	}
-	text := out.Choices[0].Message.Content
+	choice := out.Choices[0]
+	text := choice.Message.Content
 	if text == "" {
-		text = out.Choices[0].Message.Reasoning
+		text = choice.Message.Reasoning
+	}
+	message := &fabricv0.ChatMessage{
+		Role: choice.Message.Role, Content: choice.Message.Content, ReasoningContent: choice.Message.Reasoning,
+		Name: choice.Message.Name, ToolCallId: choice.Message.ToolCallID,
+	}
+	for _, tc := range choice.Message.ToolCalls {
+		message.ToolCalls = append(message.ToolCalls, &fabricv0.ToolCall{Id: tc.ID, Type: tc.Type,
+			Function: &fabricv0.FunctionCall{Name: tc.Function.Name, Arguments: tc.Function.Arguments}})
 	}
 	return &fabricv0.GenerateReply{
-		Text:  text,
-		Model: model,
+		Text: text, Model: model, Message: message, FinishReason: choice.FinishReason, Id: out.ID, Created: out.Created,
 		Usage: &fabricv0.Usage{
 			PromptTokens:     out.Usage.PromptTokens,
 			CompletionTokens: out.Usage.CompletionTokens,
+			TotalTokens:      out.Usage.TotalTokens,
 		},
 	}, nil
 }

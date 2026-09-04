@@ -568,6 +568,36 @@ func ReportProgress(ctx context.Context, fraction float32, note string) {
 	worker.ReportProgress(ctx, fraction, note)
 }
 
+// DelegateBytes is the handler-context API for one scoped durable child task.
+// The parent capability must have declared the target in Capability.Delegates;
+// callers cannot use a worker credential as ambient submit authority. Results
+// are raw because the child capability's reply schema belongs to its provider.
+func DelegateBytes(ctx context.Context, capability string, request []byte, semanticKey string) ([]byte, error) {
+	return DelegateBytesWithAttrs(ctx, capability, request, semanticKey, nil)
+}
+
+// DelegateBytesWithAttrs is DelegateBytes with target capability constraints.
+// attrs is forwarded to the scheduler and participates in selecting the child
+// capability contract; use it to retain a parent-selected model.
+func DelegateBytesWithAttrs(ctx context.Context, capability string, request []byte, semanticKey string, attrs map[string]string) ([]byte, error) {
+	b, err := worker.DelegateBytesWithAttrs(ctx, capability, request, semanticKey, attrs)
+	if err != nil {
+		return nil, translateWorkerError(err)
+	}
+	return b, nil
+}
+
+// translateWorkerError keeps the handler-facing API in fabric's public error
+// vocabulary while worker owns the wire-level RemoteError type to avoid an
+// import cycle.
+func translateWorkerError(err error) error {
+	var remote *worker.RemoteError
+	if errors.As(err, &remote) {
+		return ErrorFromProto(remote.E)
+	}
+	return err
+}
+
 // capProto is the advert form of a Capability. Provide and ProvideStream both
 // build it, and a second copy would be a second place for the fingerprints to
 // stop matching what the handler actually decodes (§10).
@@ -584,6 +614,7 @@ func capProto(cap Capability, zi, zo proto.Message) *fabricv0.Capability {
 		ReplyFp:     fp.FingerprintOf(zo),
 		RequestType: string(zi.ProtoReflect().Descriptor().FullName()),
 		ReplyType:   string(zo.ProtoReflect().Descriptor().FullName()),
+		Delegates:   append([]string(nil), cap.Delegates...),
 		Cost: &fabricv0.Cost{
 			PerCallMicro: cap.Cost.PerCall,
 			PerUnitMicro: cap.Cost.PerUnit,

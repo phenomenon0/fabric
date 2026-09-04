@@ -37,17 +37,23 @@ toolchain:
 	fi
 
 # Old top-level names are ignored for compatibility, but are ambiguous: they
-# may be binaries from another commit. Builds go under dist/ instead, and this
-# gate refuses to run while an old name is present without deleting it.
+# may be binaries from another commit. Builds go under dist/ instead.
+#
+# A stray one is moved there rather than refused. `go build ./cmd/fabricd`
+# writes ./fabricd by default, so this is what happens to anyone who builds a
+# command by hand instead of through `make build` — and a gate that stops on
+# it teaches people to skip the gate. Moved, never deleted: the binary may be
+# the only copy of an interesting build, and dist/ is gitignored, so the
+# working tree is as clean afterwards as it was before.
 check-artifacts:
-	@bad=0; \
-	for name in fabric fabricd fabric-worker; do \
-		if [ -e "$$name" ]; then \
-			echo "refusing to build: stale top-level $$name exists; move it aside (the file is not deleted)" >&2; \
-			bad=1; \
+	@for name in fabric fabricd fabric-worker; do \
+		if [ -f "$$name" ]; then \
+			mkdir -p $(BUILD_DIR); \
+			dest="$(BUILD_DIR)/$$name.stray-$$(date +%Y%m%d-%H%M%S)"; \
+			mv -- "$$name" "$$dest" || exit 1; \
+			echo "moved stray top-level $$name to $$dest (not deleted)" >&2; \
 		fi; \
-	done; \
-	test "$$bad" -eq 0
+	done
 
 clean-build:
 	./scripts/check-clean-build.sh

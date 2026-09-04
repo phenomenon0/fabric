@@ -50,23 +50,17 @@
 // The renderer has a per-process boot_id and the host has a lease_epoch, but
 // the device carries no epoch on the wire: a verb planned before a reboot will
 // happily execute after it, against a process that has forgotten every asset,
-// lease and scene it was promised. The fabric half of the fence is here — a
-// request may carry `boot_id`, and the call is refused with LEASE_LOST before
-// dispatch if the endpoint's boot_id has moved. Every reply carries the
-// current boot_id, so a caller reads it once and fences everything after.
-// Fencing is opt-in; reading the fence back is not. A successful call always
-// costs one extra /describe so the reply can carry a boot_id, because a caller
-// has to read the fence somewhere before it can send one. That hop is loopback
-// to halgw, which caches its description on (boot_id, build) rather than a TTL,
-// so it is not a probe of the device. A fenced call re-uses the boot_id it just
-// verified instead of asking twice.
+// lease and scene it was promised. The fabric sends an `expected_boot_id` on
+// the one /call request. halgw validates it and writes the device frame while
+// holding that endpoint's generation lock, so there is no describe/call gap to
+// race a reboot. Every /call reply carries the boot_id captured by that atomic
+// section, so callers fence the next call without a second loopback request.
 package halgw
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -363,7 +357,6 @@ func (a *adapter) provide() error {
 
 func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (*structpb.Struct, error) {
 	return func(ctx context.Context, in *structpb.Struct) (*structpb.Struct, error) {
-		var fenced string // the boot_id this call was checked against, if any
 		fields := in.GetFields()
 		method := fields["method"].GetStringValue()
 		if method == "" {
@@ -411,23 +404,12 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 				Hint:    "halgw's /list no longer reports it; the advert is stale until the next refresh"}
 		}
 
-		if want := fields["boot_id"].GetStringValue(); want != "" {
-			got, err := a.bootID(ctx, ep)
-			if err != nil {
-				return nil, err
-			}
-			if got != want {
-				// Before dispatch, deliberately: the point of the fence is that
-				// the verb does not reach a process that has forgotten what it
-				// was promised.
-				return nil, &fabric.Error{Code: fabric.ErrLeaseLost.Code, Field: "boot_id",
-					Message: fmt.Sprintf("fabric/halgw: %s rebooted: boot_id %s, not %s", ep, got, want),
-					Hint:    "re-stage assets and re-acquire the scene; the reply's boot_id is the new fence"}
-			}
-			fenced = want
-		}
-
 		body := map[string]any{"endpoint": ep, "method": method}
+		if want := fields["boot_id"].GetStringValue(); want != "" {
+			// This must travel with dispatch.  Asking /describe here and /call
+			// below created a reboot window in which a stale scene was accepted.
+			body["expected_boot_id"] = want
+		}
 		if args := fields["args"].GetStructValue(); args != nil {
 			body["args"] = args.AsMap()
 		}
@@ -437,49 +419,52 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 		var res struct {
 			OK     bool           `json:"ok"`
 			MS     float64        `json:"ms"`
+			BootID string         `json:"boot_id"`
+			Fence  bool           `json:"fence"`
 			Result map[string]any `json:"result"`
 			Error  halErr         `json:"error"`
 		}
 		if err := a.post(ctx, "/call", body, &res); err != nil {
-			return nil, err
+			return nil, callTransportError(lane, ep+" "+method, err)
 		}
 		if !res.OK {
+			if res.Fence {
+				// A busy answer for a fenced /call is halgw's pre-dispatch boot
+				// fence refusal, not a presentation lease conflict.  Keep both
+				// identities in the message the gateway supplied.
+				return nil, &fabric.Error{Code: fabric.ErrLeaseLost.Code, Field: "boot_id",
+					Message: "fabric/halgw: " + ep + " rebooted: " + res.Error.Message,
+					Hint:    "re-stage assets and re-acquire the scene; the reply's boot_id is the new fence"}
+			}
 			return nil, res.Error.toFabric(lane, ep+" "+method)
 		}
 		out := map[string]any{"endpoint": ep, "method": method, "ms": res.MS}
 		if res.Result != nil {
 			out["result"] = res.Result
 		}
-		// A fenced call already read and verified this; asking again would be a
-		// second round trip for an answer that cannot have changed without the
-		// call itself having failed.
-		if fenced != "" {
-			out["boot_id"] = fenced
-		} else if id, err := a.bootID(ctx, ep); err == nil && id != "" {
-			// Best effort: the call succeeded, and failing it now because the
-			// device would not restate its boot_id would throw away work that
-			// already happened on hardware.
-			out["boot_id"] = id
+		if res.BootID != "" {
+			out["boot_id"] = res.BootID
 		}
 		return structpb.NewStruct(out)
 	}
 }
 
-// bootID is the fence's reading. halgw caches its description on
-// (boot_id, build) rather than a TTL, so this is a loopback round trip and not
-// a probe of the device on every call.
-func (a *adapter) bootID(ctx context.Context, ep string) (string, error) {
-	var out struct {
-		BootID string `json:"boot_id"`
-		Error  halErr `json:"error"`
+// callTransportError handles the one ambiguity the HTTP client cannot answer:
+// after a POST /call returns a transport error, the gateway may already have
+// written the frame to hardware.  Queries remain retryable.  Commands and
+// admin calls are at-most-once and therefore must not be reported as a generic
+// retryable worker loss, which would invite a duplicate external effect.
+func callTransportError(lane, what string, err error) error {
+	if lane == CapQuery {
+		return err
 	}
-	if err := a.post(ctx, "/describe", map[string]any{"endpoint": ep}, &out); err != nil {
-		return "", err
+	fe, ok := err.(*fabric.Error)
+	if !ok || fe.Code != fabric.ErrWorkerLost.Code {
+		return err
 	}
-	if out.Error.Category != "" {
-		return "", out.Error.toFabric(CapQuery, "describe "+ep)
-	}
-	return out.BootID, nil
+	return &fabric.Error{Code: fabric.ErrInterruptedNonIdempotent.Code,
+		Message: "fabric/halgw: " + what + ": gateway transport interrupted; dispatch may have happened",
+		Hint:    "at-most-once: do not re-send; inspect device state before recovery"}
 }
 
 // ---- errors --------------------------------------------------------------

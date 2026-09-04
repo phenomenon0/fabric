@@ -492,3 +492,40 @@ func TestACatalogueIsNarrowedToTheAllowlistAndTheKeyReachesBothRequests(t *testi
 		}
 	}
 }
+
+func TestCloudPlacementAttrsArePresentInitiallyWithoutLeakingProviderKeyToCostURL(t *testing.T) {
+	ctx := t.Context()
+	provider := newServer(t, "z-ai/glm-4.6")
+	var costAuth string
+	prices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		costAuth = r.Header.Get("Authorization")
+		json.NewEncoder(w).Encode(map[string]any{
+			"z-ai/glm-4.6": map[string]float64{"prompt": 0.4, "completion": 1.75},
+		})
+	}))
+	t.Cleanup(prices.Close)
+
+	f := openFabric(t)
+	if err := Register(ctx, f, Config{
+		URL: provider.URL, Server: "openrouter", Locality: "cloud", CostURL: prices.URL,
+		APIKey: "provider-secret", Models: []string{"z-ai/glm-4.6"}, Log: quiet(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	caps := llmCaps(f.Advert())
+	if len(caps) != 1 {
+		t.Fatalf("llm capabilities = %d, want 1", len(caps))
+	}
+	attrs := caps[0].GetAttrs()
+	for key, want := range map[string]string{
+		"model": "z-ai/glm-4.6", "locality": "cloud", "state": "warm",
+		"cost_in": "0.4000", "cost_out": "1.7500",
+	} {
+		if got := attrs[key]; got != want {
+			t.Errorf("attr %s = %q, want %q (all attrs: %v)", key, got, want, attrs)
+		}
+	}
+	if costAuth != "" {
+		t.Errorf("pricing endpoint received Authorization header; provider credentials crossed origins")
+	}
+}

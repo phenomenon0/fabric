@@ -229,14 +229,15 @@ func attrMap(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
-// callCmd is the one verb that writes, so it is the one verb that does not open
-// the ledger: fabric.Open with a Config.Store CAS-claims the cell's coordinator
-// lease, which fabricd is already holding. Reads are safe from a second
-// process, writes are not, so `call` is an HTTP client of the coordinator.
-func callCmd(httpAddr, db, name string, attrs map[string]string, queue, req string, timeout time.Duration) error {
+// callCmd, like every other verb that writes, is an HTTP client of the
+// coordinator: fabric.Open with a Config.Store CAS-claims the cell's
+// coordinator lease, which fabricd is already holding. Reads are safe from a
+// second process, writes are not (§13.1 rule 3).
+func callCmd(httpAddr, db, name string, attrs map[string]string, queue, req string, timeout time.Duration, idempotencyKey string) error {
 	body, _ := json.Marshal(map[string]any{
 		"capability": name, "attrs": attrs, "queue": queue,
 		"request": json.RawMessage(req), "timeout_ms": timeout.Milliseconds(),
+		"idempotency_key": idempotencyKey,
 	})
 	var out struct {
 		TaskID  string          `json:"TaskID"`
@@ -295,6 +296,12 @@ func do(method, httpAddr, db, path string, body []byte, timeout time.Duration, o
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
+		// Preserve structured error bodies for callers such as MCP. A timed-out
+		// call includes its durable TaskID in this body, which is the recovery
+		// handle even though the HTTP status is non-success.
+		if out != nil {
+			_ = json.Unmarshal(raw, out)
+		}
 		var e struct {
 			Error string `json:"error"`
 			Code  string `json:"code"`

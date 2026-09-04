@@ -100,7 +100,7 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 	if remaining := time.Until(time.Unix(u1.Expires, 0)); remaining <= 0 || remaining > CredentialTTL {
 		t.Fatalf("worker credential lifetime = %s, want a positive bounded lifetime no greater than %s", remaining, CredentialTTL)
 	}
-	// Publish: the seven per-worker op lanes (spec A.3.2), the JetStream API
+	// Publish: the per-worker op lanes (spec A.3.2), the JetStream API
 	// with its destructive verbs denied below, and its own advert key. There
 	// is no shared inbox: replies go out under Permissions.Resp.
 	wantPub := []string{
@@ -110,7 +110,7 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 		"$O.FABRIC_OBJECTS.C.>",
 		"$O.FABRIC_OBJECTS.M.>",
 	}
-	for _, op := range []string{"start", "renew", "progress", "complete", "runappend", "runread", "block"} {
+	for _, op := range []string{"start", "renew", "progress", "complete", "runappend", "runread", "block", "delegate"} {
 		wantPub = append(wantPub, bus.SubjTaskOp(cell, op, worker))
 	}
 	if !eq(u1.Permissions.Pub.Allow, wantPub) {

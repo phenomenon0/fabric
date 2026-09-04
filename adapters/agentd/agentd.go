@@ -34,16 +34,29 @@ import (
 // set), which LLM to call, and which tools exist.
 type Config struct {
 	WorkspaceRoot string
-	LLMBaseURL    string
-	LLMModel      string
+	// LLMBaseURL is a compatibility escape hatch for in-process tests and
+	// standalone embedders. Leave it empty in fabric-worker: then every turn is
+	// a scoped llm.generate child task and cannot bypass placement or host VRAM
+	// admission.
+	LLMBaseURL string
+	LLMModel   string
 	// LLMAPIKey keys the LLM client of a keyed-provider run. A keyed run's
 	// fresh start stores the key in the secrets vault (spec C.3) before the
 	// loop begins; a resumed attempt on another node restores it from the
 	// vault instead of trusting this node's config (which may not have one).
 	LLMAPIKey string
 	MaxSteps  int
-	Tools     []facade.Tool
-	Log       *slog.Logger
+	// Tools is the static compatibility path for embedders whose tools do not
+	// hold a workspace root. Built-in file tools must instead be supplied by
+	// ToolFactory, because a run's actual root is the private durable child
+	// created for its task below, not WorkspaceRoot's shared base directory.
+	Tools []facade.Tool
+	// ToolFactory is called once per task attempt, after newWorkspaceSync has
+	// resolved and opened that attempt's private durable workspace. Its result
+	// is used for both the loop and recovery's idempotency classification. When
+	// present it takes precedence over Tools.
+	ToolFactory ToolFactory
+	Log         *slog.Logger
 
 	// VaultDB is the coordinator ledger's SQLite path when a run in fabric
 	// (ledger) mode keeps its secrets in the coordinator store's run_secrets
@@ -59,6 +72,18 @@ type Config struct {
 	// agentd standalone reads) are consulted; empty material disables the
 	// vault and a keyed start fails closed.
 	VaultWrapKey []byte
+}
+
+// ToolFactory builds the tools for one agent.run attempt. workspaceRoot is
+// always the private root owned by that run, never Config.WorkspaceRoot's
+// shared worker base directory.
+type ToolFactory func(workspaceRoot string) ([]facade.Tool, error)
+
+func (c Config) toolsForWorkspace(workspaceRoot string) ([]facade.Tool, error) {
+	if c.ToolFactory != nil {
+		return c.ToolFactory(workspaceRoot)
+	}
+	return c.Tools, nil
 }
 
 // Register advertises `agent.run` on this node. The capability is idempotent
@@ -80,6 +105,7 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		Name:       Cap,
 		Idempotent: true,
 		Attrs:      map[string]string{"runtime": "agentd"},
+		Delegates:  []string{"llm.generate"},
 	}, func(runCtx context.Context, in *fabricv0.RunRequest) (*fabricv0.RunReply, error) {
 		taskID := fabric.CallID(runCtx)
 		if taskID == "" {
@@ -111,6 +137,14 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 			return nil, err
 		}
 		defer ws.close()
+		// Build root-bound tools only after the attempt's durable workspace is
+		// known. In particular, facade.Builtins captures this root in its file
+		// tools, so constructing it from cfg.WorkspaceRoot would let every run
+		// operate on the worker's shared base directory.
+		tools, err := cfg.toolsForWorkspace(ws.root)
+		if err != nil {
+			return nil, fmt.Errorf("agentd: tools for workspace %s: %w", ws.root, err)
+		}
 
 		// C.3 secrets vault: a second pool over the coordinator ledger when
 		// this node can reach it and the attempt may need it — a keyed fresh
@@ -131,7 +165,7 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		}
 
 		if isResumable(info) {
-			res, err := resumeRun(runCtx, store, cfg, ws, vault, in, maxSteps, taskID, info, log)
+			res, err := resumeRun(runCtx, store, cfg, tools, ws, vault, in, maxSteps, taskID, info, log)
 			if err != nil {
 				return nil, err
 			}
@@ -152,16 +186,21 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 				return nil, fmt.Errorf("agentd: store run secret for %s: %w", taskID, err)
 			}
 		}
+		model := in.GetModel()
+		if model == "" {
+			model = cfg.LLMModel
+		}
 		loop, err := facade.NewAgentLoop(facade.AgentLoopConfig{
 			WorkspaceRoot: ws.root,
 			LLM: facade.LLMClientConfig{
-				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey, Timeout: 60 * time.Second,
+				BaseURL: cfg.LLMBaseURL, Model: model, APIKey: apiKey, Timeout: 60 * time.Second,
 			},
+			Completer:              completerFor(cfg, model),
 			Mode:                   facade.ModeAuto,
 			MaxSteps:               maxSteps,
 			StepTimeout:            2 * time.Minute,
 			CheckpointStepInterval: 1, // advisory; LedgerStore drops snapshots
-			Tools:                  facade.NewRegistry(cfg.Tools...),
+			Tools:                  facade.NewRegistry(tools...),
 			WorkspaceSync:          ws.sync, // D.2: make the workspace durable with the run
 		}, store)
 		if err != nil {
@@ -216,12 +255,12 @@ func parked(st facade.RunStatus) bool {
 // manifests name — after replay decided what will re-run, before the loop
 // acts) and a keyed run's LLM key is restored from the ledger vault into the
 // rebuilt LLM client. Only then does the loop resume.
-func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, ws *workspaceSync, vault *coordinatorVault, in *fabricv0.RunRequest, maxSteps int, taskID string, info *facade.RunInfo, log *slog.Logger) (*facade.RunResult, error) {
+func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, tools []facade.Tool, ws *workspaceSync, vault *coordinatorVault, in *fabricv0.RunRequest, maxSteps int, taskID string, info *facade.RunInfo, log *slog.Logger) (*facade.RunResult, error) {
 	// The recovery classifies interrupted tools by idempotency from ITS tool
 	// registry — an empty registry reads as "everything non-idempotent" and
 	// every interruption would park in needs_review instead of being re-run.
 	rc := facade.DefaultRecoveryConfig()
-	rc.Tools = facade.NewRegistry(cfg.Tools...)
+	rc.Tools = facade.NewRegistry(tools...)
 	rs := facade.NewRecoveryService(store,
 		facade.NewCheckpointManager(store, facade.DefaultCheckpointConfig()), rc)
 
@@ -266,16 +305,21 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, ws *works
 				apiKey = *restored
 			}
 		}
+		model := in.GetModel()
+		if model == "" {
+			model = cfg.LLMModel
+		}
 		loop, err := facade.NewAgentLoop(facade.AgentLoopConfig{
 			WorkspaceRoot: ws.root,
 			LLM: facade.LLMClientConfig{
-				BaseURL: cfg.LLMBaseURL, Model: cfg.LLMModel, APIKey: apiKey, Timeout: 60 * time.Second,
+				BaseURL: cfg.LLMBaseURL, Model: model, APIKey: apiKey, Timeout: 60 * time.Second,
 			},
+			Completer:              completerFor(cfg, model),
 			Mode:                   facade.ModeAuto,
 			MaxSteps:               maxSteps,
 			StepTimeout:            2 * time.Minute,
 			CheckpointStepInterval: 1, // advisory; LedgerStore drops snapshots
-			Tools:                  facade.NewRegistry(cfg.Tools...),
+			Tools:                  facade.NewRegistry(tools...),
 			WorkspaceSync:          ws.sync, // D.2: keep the workspace durable through the resume
 		}, store)
 		if err != nil {
@@ -324,6 +368,13 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, ws *works
 	log.Info("agentd resume", "task", taskID, "success", final.Success,
 		"steps", final.StepsUsed, "tools", final.ToolsCalled, "error", redactJournalText(final.Error))
 	return final, nil
+}
+
+func completerFor(cfg Config, model string) facade.ChatCompleter {
+	if cfg.LLMBaseURL != "" {
+		return nil
+	}
+	return newFabricCompleter(model)
 }
 
 // runReply is an egress boundary as well as the ledger is a persistence

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,9 +96,21 @@ func TestAnInterruptedRunResumesFromTheLedgerOnTheNextAttempt(t *testing.T) {
 			return "ok", nil
 		},
 	}
+	workspaceBase := t.TempDir()
+	var rootsMu sync.Mutex
+	var toolRoots []string
 	if err := agentd.Register(ctx, f, agentd.Config{
-		WorkspaceRoot: t.TempDir(), LLMBaseURL: llm.URL, LLMModel: "fake", MaxSteps: 5,
-		Tools: []facade.Tool{touch},
+		WorkspaceRoot: workspaceBase, LLMBaseURL: llm.URL, LLMModel: "fake", MaxSteps: 5,
+		// A root-bound factory is what the worker uses for facade.Builtins.
+		// Record its input so this test proves both the fresh attempt and the
+		// recovered attempt receive the run's private durable root rather than
+		// the worker's shared workspace base.
+		ToolFactory: func(root string) ([]facade.Tool, error) {
+			rootsMu.Lock()
+			toolRoots = append(toolRoots, root)
+			rootsMu.Unlock()
+			return []facade.Tool{touch}, nil
+		},
 	}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -141,5 +155,21 @@ func TestAnInterruptedRunResumesFromTheLedgerOnTheNextAttempt(t *testing.T) {
 	}
 	if n := toolCalls.Load(); n != 2 {
 		t.Errorf("tool invocations = %d, want 2 (interrupted attempt + one re-run)", n)
+	}
+
+	rootsMu.Lock()
+	roots := append([]string(nil), toolRoots...)
+	rootsMu.Unlock()
+	if len(roots) != 2 {
+		t.Fatalf("tool factory calls = %d, want 2 (fresh and resumed attempt)", len(roots))
+	}
+	privatePrefix := filepath.Join(workspaceBase, ".fabric-agentd") + string(filepath.Separator)
+	for i, root := range roots {
+		if root == workspaceBase || !strings.HasPrefix(root, privatePrefix) {
+			t.Errorf("tool factory root[%d] = %q, want a private run root below %q", i, root, privatePrefix)
+		}
+	}
+	if roots[0] != roots[1] {
+		t.Errorf("fresh root %q != resumed root %q; one run must keep one durable private workspace", roots[0], roots[1])
 	}
 }

@@ -61,7 +61,7 @@ func privateInbox(user string) string { return privateInboxPrefix + user + ".>" 
 // The op token of each worker-originated task op, in the order the seven
 // SubjTaskOp helpers build them (§A.3.2). One table, so the permission
 // strings and the coordinator's wildcard subscriptions cannot drift.
-var taskOps = []string{"start", "renew", "progress", "complete", "runappend", "runread", "block"}
+var taskOps = []string{"start", "renew", "progress", "complete", "runappend", "runread", "block", "delegate"}
 
 // Authority is one operator plus its system and business accounts. It is what
 // fabricd's first boot self-mints (§A.2.1) and what `fabric enroll` uses to

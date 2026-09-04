@@ -61,13 +61,15 @@ type Config struct {
 	// Booking an invented number there would refuse work the machine can run.
 	// A discrete-GPU server behind this adapter sets it and gets §8's filter.
 	VRAM int64
-	// APIKey is sent as `Authorization: Bearer` on every request, and empty
-	// means send no header at all — mlx and vllm on the LAN want no auth and a
-	// bare `Bearer ` would be a 401 rather than a no-op. It is set on a
+	// APIKey is sent as `Authorization: Bearer` on every provider request, and
+	// empty means send no header at all — mlx and vllm on the LAN want no auth
+	// and a bare `Bearer ` would be a 401 rather than a no-op. It is set on a
 	// RoundTripper rather than threaded through internal/openaiwire because
 	// both requests this adapter makes (the model list and the completion) go
 	// through the same *http.Client, so the transport is the one place that
-	// covers both without changing a signature llamaswap also calls.
+	// covers both without changing a signature llamaswap also calls. CostURL
+	// deliberately uses a separate client so a provider key is never disclosed
+	// to an unrelated pricing endpoint.
 	APIKey string
 	// Models is an allowlist, and empty means advertise everything the server
 	// lists. It exists because this adapter advertises one capability per
@@ -116,9 +118,10 @@ const (
 )
 
 type adapter struct {
-	cfg  Config
-	f    *fabric.Fabric
-	http *http.Client
+	cfg      Config
+	f        *fabric.Fabric
+	http     *http.Client
+	costHTTP *http.Client
 
 	// publish is a.provide, replaced only by tests. poll's retry is the one
 	// path in this package whose behaviour is defined by a *failed* publish,
@@ -186,12 +189,21 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	if cfg.APIKey != "" {
 		hc.Transport = bearer{key: cfg.APIKey}
 	}
-	a := &adapter{cfg: cfg, f: f, http: hc}
+	a := &adapter{cfg: cfg, f: f, http: hc, costHTTP: &http.Client{Timeout: costFetchTimeout}}
 	a.cost = map[string]costRow{}
 	a.ttfts = map[string]int{}
 	a.publish = a.provide
 	if _, err := a.refresh(ctx); err != nil {
 		return err
+	}
+	// Fetch once before the first advert so a restarted metered worker does not
+	// temporarily present its cloud models as unpriced. Pricing is advisory:
+	// an unavailable catalogue keeps the provider usable and the next poll
+	// retries it.
+	if cfg.CostURL != "" {
+		if _, err := a.refreshCost(ctx); err != nil {
+			cfg.Log.Warn("fabric/openai: fetching initial prices", "url", cfg.CostURL, "err", err)
+		}
 	}
 	models, _ := a.snapshot()
 	// Named but not served, warned once here and never on the ticker: a
@@ -310,7 +322,7 @@ func (a *adapter) refreshCost(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	resp, err := a.http.Do(req)
+	resp, err := a.costHTTP.Do(req)
 	if err != nil {
 		return false, fmt.Errorf("fabric/openai: GET %s: %w", a.cfg.CostURL, err)
 	}
@@ -460,9 +472,8 @@ func (a *adapter) caps() []fabric.Capability {
 			Risk:       fabric.RiskReadOnly,
 			SideEffect: fabric.SideEffectNone,
 			Timeout:    callTimeout,
-			// Cost stays zero: local hardware is free (§8.5). A hosted
-			// OpenAI-compatible endpoint behind this adapter is §15's metered
-			// row and needs a price per token, which is phase 4b.
+			// The concrete per-token price is advertised in attrs; generate
+			// reports the measured micro-dollar total for queue accounting.
 		}
 		if a.cfg.VRAM > 0 {
 			c.Requires = fabric.Resources{"vram_bytes": a.cfg.VRAM}
