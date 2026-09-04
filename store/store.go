@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 
+	"github.com/phenomenon0/fabric/internal/res"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
 
@@ -63,6 +66,11 @@ type Store struct {
 	// ERROR ("sql: database is closed", or "disk I/O error" once the file is
 	// gone) on the happy path, which is how a real one gets skimmed past.
 	closed atomic.Bool
+	// done is closed with Store.Close so a watcher using a caller-owned
+	// background context cannot remain parked forever on its in-process wake
+	// channel after the database pools have gone away.
+	done      chan struct{}
+	closeOnce sync.Once
 
 	mu    sync.Mutex
 	subs  map[int]chan struct{}
@@ -101,7 +109,7 @@ func Open(path string) (*Store, error) {
 		w.Close()
 		return nil, err
 	}
-	s := &Store{w: w, r: r, subs: map[int]chan struct{}{}}
+	s := &Store{w: w, r: r, done: make(chan struct{}), subs: map[int]chan struct{}{}}
 	if err := s.seedQueues(); err != nil {
 		s.Close()
 		return nil, err
@@ -109,8 +117,9 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// dsn builds the connection string. It is built from a path this process chose,
-// never from user input: _pragma= values execute unvalidated.
+// dsn builds a SQLite URI from the path. Escaping the path is required even
+// though normal callers choose it locally: a filename containing '?' or '&'
+// must remain a filename, not become an extra pragma or connection option.
 func dsn(path string, readOnly bool) string {
 	q := url.Values{}
 	q.Set("_txlock", "immediate")
@@ -121,7 +130,12 @@ func dsn(path string, readOnly bool) string {
 	if readOnly {
 		q.Set("mode", "ro")
 	}
-	return "file:" + path + "?" + q.Encode()
+	if path == ":memory:" {
+		// SQLite's named in-memory URI uses the double-colon spelling. Escaping
+		// this path through url.URL would turn it into a different filename.
+		return "file::memory:?" + q.Encode()
+	}
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String()
 }
 
 // Close releases both pools, read pool first. Order matters: SQLite deletes
@@ -131,11 +145,15 @@ func dsn(path string, readOnly bool) string {
 // to the database — which is a t.TempDir cleanup racing a live handle, not a
 // test bug.
 func (s *Store) Close() error {
-	s.closed.Store(true)
-	err := s.r.Close()
-	if err2 := s.w.Close(); err == nil {
-		err = err2
-	}
+	var err error
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		close(s.done)
+		err = s.r.Close()
+		if err2 := s.w.Close(); err == nil {
+			err = err2
+		}
+	})
 	return err
 }
 
@@ -152,6 +170,11 @@ type Queue struct {
 	SpentMicro      int64
 	WindowStartedAt *int64
 }
+
+// MaxBudgetWindowMS is also the maximum RetryAfterMs the wire contract can
+// represent. Keeping persisted windows within it prevents duration and uint32
+// wraparound when a budget refusal is returned to a submitter.
+const MaxBudgetWindowMS = int64(^uint32(0))
 
 // DefaultQueues is §7's table. Weights are the ratio the stride scheduler
 // serves them in; max_running is the local cap.
@@ -185,6 +208,17 @@ func (s *Store) seedQueues() error {
 // SetQueue writes queue policy (weight, limits, quota, budget). It is the only
 // way tests and operators change a queue; DefaultQueues is just the seed.
 func (s *Store) SetQueue(q Queue) error {
+	if q.ID == "" || q.Weight <= 0 || math.IsNaN(q.Weight) || math.IsInf(q.Weight, 0) ||
+		(q.MaxRunning != nil && *q.MaxRunning < 0) ||
+		(q.MaxPending != nil && *q.MaxPending < 0) ||
+		(q.BudgetMicro != nil && *q.BudgetMicro < 0) ||
+		(q.BudgetWindowMS != nil && (*q.BudgetWindowMS <= 0 || *q.BudgetWindowMS > MaxBudgetWindowMS)) ||
+		!res.Valid(q.Quota) {
+		return fmt.Errorf("fabric/store: invalid queue limits or resources for %q", q.ID)
+	}
+	if (q.BudgetMicro == nil) != (q.BudgetWindowMS == nil) {
+		return fmt.Errorf("fabric/store: queue %q budget and budget window must be set together", q.ID)
+	}
 	quota, err := marshalRes(q.Quota)
 	if err != nil {
 		return err
@@ -246,6 +280,9 @@ type Worker struct {
 // UpsertWorker records a heartbeat. The advert is stored whole so placement can
 // read capabilities, attributes and fingerprints without a second table.
 func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
+	if err := ValidateWorkerIdentity(ad.GetWorkerId(), ad.GetNode(), ad.GetBootId()); err != nil {
+		return err
+	}
 	blob, err := proto.Marshal(ad)
 	if err != nil {
 		return err
@@ -253,6 +290,14 @@ func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
 	total, err := marshalRes(ad.GetTotal().GetUnits())
 	if err != nil {
 		return err
+	}
+	if _, err := marshalRes(ad.GetFree().GetUnits()); err != nil {
+		return fmt.Errorf("fabric/store: invalid worker free resources: %w", err)
+	}
+	for k, v := range ad.GetFree().GetUnits() {
+		if v > ad.GetTotal().GetUnits()[k] {
+			return fmt.Errorf("fabric/store: worker free resource %q (%d) exceeds total (%d)", k, v, ad.GetTotal().GetUnits()[k])
+		}
 	}
 	draining := 0
 	if ad.GetDraining() {
@@ -264,6 +309,25 @@ func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
 		  last_heartbeat_at=excluded.last_heartbeat_at, draining=excluded.draining`,
 		ad.GetWorkerId(), ad.GetNode(), ad.GetBootId(), blob, total, ms(now), draining)
 	return err
+}
+
+// ValidateWorkerIdentity enforces the durable worker identity tuple used by
+// leases and bus subjects: worker_id is exactly node.boot_id. Empty or unsafe
+// components are rejected before an advert can influence placement.
+func ValidateWorkerIdentity(workerID, node, bootID string) error {
+	if workerID == "" || node == "" || bootID == "" {
+		return errors.New("fabric/store: worker identity requires non-empty worker_id, node, and boot_id")
+	}
+	for what, value := range map[string]string{"worker_id": workerID, "node": node, "boot_id": bootID} {
+		if strings.ContainsAny(value, "*> \t\r\n") || strings.HasPrefix(value, ".") || strings.HasSuffix(value, ".") || strings.Contains(value, "..") {
+			return fmt.Errorf("fabric/store: worker %s contains an unsafe subject token", what)
+		}
+	}
+	want := node + "." + bootID
+	if workerID != want {
+		return fmt.Errorf("fabric/store: worker_id %q must equal node.boot_id %q", workerID, want)
+	}
+	return nil
 }
 
 // DeleteWorker drops one advert. The transport reporting a key as gone — a
@@ -331,6 +395,9 @@ func marshalRes(r map[string]int64) (string, error) {
 	if r == nil {
 		r = map[string]int64{}
 	}
+	if !res.Valid(r) {
+		return "", errors.New("fabric/store: resource vectors require non-empty keys and non-negative values")
+	}
 	b, err := json.Marshal(r)
 	return string(b), err
 }
@@ -345,6 +412,9 @@ func unmarshalRes(s string) (map[string]int64, error) {
 	}
 	if r == nil {
 		r = map[string]int64{}
+	}
+	if !res.Valid(r) {
+		return nil, errors.New("fabric/store: stored resource vector has an empty key or negative value")
 	}
 	return r, nil
 }

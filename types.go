@@ -114,7 +114,28 @@ type Cost struct {
 }
 
 // Estimate is what admission compares against MaxCost and the queue budget.
-func (c Cost) Estimate(units int64) int64 { return c.PerCall + c.PerUnit*units }
+// Invalid or overflowing estimates saturate instead of wrapping negative and
+// bypassing a ceiling. Submit uses estimate directly so it can return a coded
+// validation error rather than accepting the saturated value.
+func (c Cost) Estimate(units int64) int64 {
+	if v, ok := c.estimate(units); ok {
+		return v
+	}
+	return int64(^uint64(0) >> 1)
+}
+
+// estimate is the checked form used at admission. Cost and unit counts are
+// non-negative; false means malformed pricing or signed overflow.
+func (c Cost) estimate(units int64) (int64, bool) {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if c.PerCall < 0 || c.PerUnit < 0 || units < 0 {
+		return 0, false
+	}
+	if c.PerUnit != 0 && units > (maxInt64-c.PerCall)/c.PerUnit {
+		return 0, false
+	}
+	return c.PerCall + c.PerUnit*units, true
+}
 
 // WorkerID is "<node>.<boot_id>": a changed boot_id is a different worker and
 // invalidates every reservation it held.

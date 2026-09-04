@@ -1,7 +1,6 @@
 package sched
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -20,6 +19,8 @@ import (
 	"github.com/phenomenon0/fabric/store"
 )
 
+const placementScanLimit = 64
+
 // place is §8: PICK (§7) → filter → score → the ACK round-trip → LEASE, one
 // task at a time. The coordinator chooses and the worker's ACK is the
 // reservation (Invariant II): a worker that self-claimed could not know about
@@ -36,6 +37,10 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	reservedNodes, err := c.st.ReservedByNode()
+	if err != nil {
+		return err
+	}
 	running, err := c.st.RunningByWorker()
 	if err != nil {
 		return err
@@ -49,7 +54,8 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 	// with no ADMISSION_REJECTED anywhere, which is §17 row 4a's headline
 	// criterion unreachable. Admission stays the cheap pre-filter; this is the
 	// fence.
-	p := pass{workers: workers, reserved: reserved, running: running,
+	p := pass{workers: workers, reserved: reserved, nodeReserved: reservedNodes,
+		nodeTotal: resourcesByNode(now, workers), nodeAdvertisedFree: freeByNode(now, workers), running: running,
 		quotas: map[string]map[string]int64{}}
 	queues, err := c.st.Queues()
 	if err != nil {
@@ -60,13 +66,6 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 			p.quotas[q.ID] = q.Quota
 		}
 	}
-	// Fleet-wide reserved_json, the same sum and the same ceiling admission
-	// compares against (§21, phase 4 round 1), updated in place as this pass
-	// books: two tasks admitted in one cycle must not both spend the last GiB.
-	if p.used, err = c.st.Reserved(); err != nil {
-		return err
-	}
-
 	// Wall clock, not c.now(): this bounds how long the single cycle goroutine
 	// is unavailable to workers, which is real elapsed time. The injectable
 	// clock is frozen in tests and jumped by hand, so budgeting on it would be
@@ -88,7 +87,7 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 		if q == "" {
 			return nil
 		}
-		ts, err := c.st.Eligible(q, 1)
+		ts, err := c.st.Eligible(q, placementScanLimit)
 		if err != nil {
 			return err
 		}
@@ -96,15 +95,25 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 			skip[q] = true
 			continue
 		}
-		placed, err := c.assign(ctx, now, deadline, ts[0], &p)
-		if err != nil {
-			return err
+		placedAny := false
+		for _, task := range ts {
+			if !time.Now().Before(deadline) {
+				return nil
+			}
+			placed, err := c.assign(ctx, now, deadline, task, &p)
+			if err != nil {
+				return err
+			}
+			if !placed {
+				continue
+			}
+			placedAny = true
+			break
 		}
-		if !placed {
-			// ponytail: the queue is skipped for this cycle rather than
-			// walking its backlog. Nothing this queue holds is placeable if
-			// its head is not, unless capabilities differ within one queue;
-			// when they do, drop the skip and walk the batch.
+		if !placedAny {
+			// A capability-diverse queue must not be head-of-line blocked by
+			// one task no current worker can run. The scan is bounded so a
+			// pathological backlog cannot monopolize the coordinator.
 			skip[q] = true
 			continue
 		}
@@ -124,11 +133,13 @@ var errSuperseded = errors.New("fabric/sched: a worker refused this coordinator 
 // the cycle from the table and mutated as the pass books, never carried across
 // cycles (§8, K8s #106361).
 type pass struct {
-	workers  []*store.Worker
-	reserved map[string]map[string]int64
-	running  map[string]int64
-	quotas   map[string]map[string]int64
-	used     map[string]int64
+	workers            []*store.Worker
+	reserved           map[string]map[string]int64
+	nodeReserved       map[string]map[string]int64
+	nodeTotal          map[string]map[string]int64
+	nodeAdvertisedFree map[string]map[string]int64
+	running            map[string]int64
+	quotas             map[string]map[string]int64
 }
 
 type candidate struct {
@@ -151,6 +162,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 	quota := p.quotas[t.Queue]
 	var cands []candidate
 	var maxCost float64
+	quotaBlocked := false
 	for _, w := range p.workers {
 		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
 			continue
@@ -162,15 +174,25 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		// the resident model is often the biggest, that is the normal case: the
 		// task stayed eligible with error_json NULL and nobody was told why.
 		free := res.Sub(w.Total, p.reserved[w.ID])
+		nodeID := workerNode(w)
+		nodeFree := res.Sub(p.nodeTotal[nodeID], p.nodeReserved[nodeID])
+		nodeFree = conservativeFree(nodeFree, p.nodeAdvertisedFree[nodeID])
 		cp := CapOf(w.Advert, t.Capability, t.Attrs, func(c *fabricv0.Capability) bool {
 			// A fingerprint mismatch is not a near miss: the two sides disagree
 			// about the shape of the request, and sending it anyway is how a
 			// silent field-number reuse becomes a wrong answer (§10).
-			if !bytes.Equal(c.GetRequestFp(), t.RequestFP) {
+			if !taskCapabilityMatches(t, c) {
 				return false
 			}
 			need := res.Max(t.Requires, c.GetRequires().GetUnits())
-			return res.Fits(free, need) && underQuota(quota, p.used, need)
+			if !res.Fits(free, need) || !res.Fits(nodeFree, need) {
+				return false
+			}
+			if !underQuota(quota, p.nodeReserved[nodeID], need) {
+				quotaBlocked = true
+				return false
+			}
+			return true
 		})
 		if cp == nil {
 			continue
@@ -182,6 +204,15 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		}
 	}
 	if len(cands) == 0 {
+		if quotaBlocked {
+			if err := c.st.HoldEligible(now, t.ID, &fabricv0.Error{
+				Code: "ADMISSION_REJECTED", Retryable: true,
+				RetryAfterMs: retryAfterMs,
+				Message:      "queue " + t.Queue + " has no room on a candidate node within its quota",
+			}); err != nil {
+				return false, err
+			}
+		}
 		// ponytail: no NO_WORKER row is written. The task stays eligible and
 		// the next cycle retries; writing the reason every 5 s would be the
 		// journal's dominant content. Surface it when Watch needs to say why
@@ -196,11 +227,9 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 	// herding; add that when there are more than three interchangeable nodes.
 
 	for _, cd := range cands {
-		// The lease runs from the grant, not from the top of the cycle: every
-		// candidate ahead of this one could have burned assignTimeout refusing,
-		// and a lease dated from cycle start would hand this worker a lease
-		// already seconds into its 30 s — shortening, silently and only under
-		// load, the very window Invariant I depends on.
+		// The wire grant is dated immediately before this request. The durable
+		// lease is re-dated after the ACK below, so a slow round trip cannot
+		// shorten the worker's authority window.
 		grant := c.now()
 		epoch := t.LeaseEpoch + 1
 		b, err := proto.Marshal(&fabricv0.Assign{
@@ -218,6 +247,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 				Capability: t.Capability,
 				Scope:      t.Scope,
 				SchemaFp:   t.RequestFP,
+				TypeName:   t.RequestType,
 				// §10's carrier, put back on the wire from the row Submit
 				// wrote it into: this is where the submitter's trace crosses
 				// to the node that will run the work.
@@ -230,9 +260,14 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			// model in cap_attrs, so the VRAM in Reserve has to be that model's
 			// — sending the task's Submit-time estimate instead is a 30 GiB
 			// load against a 4 GiB booking, which is the whole of Invariant XI.
-			Reserve:    &fabricv0.Resources{Units: cd.need},
-			CapAttrs:   cd.cp.GetAttrs(),
-			CoordEpoch: c.epoch,
+			Reserve:             &fabricv0.Resources{Units: cd.need},
+			CapAttrs:            cd.cp.GetAttrs(),
+			CoordEpoch:          c.epoch,
+			ReplyFp:             t.ReplyFP,
+			RequestType:         t.RequestType,
+			ReplyType:           t.ReplyType,
+			CapabilityTimeoutMs: t.CapabilityTimeoutMS,
+			ContractFp:          t.ContractFP,
 		})
 		if err != nil {
 			return false, err
@@ -293,7 +328,12 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		}
 
 		// LEASE only after the ACK, with the epoch the worker was told (§8).
-		got, err := c.st.Lease(grant, t.ID, cd.w.ID, grant.Add(LeaseTTL), cd.need)
+		// Date the durable lease from the accepted ACK, not from the beginning
+		// of the request round trip: a delayed worker would otherwise receive a
+		// full worker-side TTL while the coordinator reaps it early. Persist the
+		// selected physical node so node quotas survive worker-row expiry.
+		bound := c.now()
+		got, err := c.st.LeaseAt(bound, t.ID, cd.w.ID, cd.w.Node, bound.Add(LeaseTTL), cd.need)
 		if errors.Is(err, store.ErrLeaseLost) {
 			// The row moved between Eligible and here — a cancel. The worker
 			// has already reserved, so it has to be told to let go.
@@ -318,7 +358,11 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			p.reserved[cd.w.ID] = map[string]int64{}
 		}
 		res.Add(p.reserved[cd.w.ID], cd.need)
-		res.Add(p.used, cd.need)
+		nodeID := workerNode(cd.w)
+		if p.nodeReserved[nodeID] == nil {
+			p.nodeReserved[nodeID] = map[string]int64{}
+		}
+		res.Add(p.nodeReserved[nodeID], cd.need)
 		p.running[cd.w.ID]++
 		return true, nil
 	}
@@ -480,7 +524,7 @@ func swapCost(c *fabricv0.Capability) int {
 // overdraft), and a nil quota is unbounded on everything.
 func underQuota(quota, used, need map[string]int64) bool {
 	for k, lim := range quota {
-		if used[k]+need[k] > lim {
+		if used[k] < 0 || need[k] < 0 || used[k] > lim || need[k] > lim-used[k] {
 			return false
 		}
 	}

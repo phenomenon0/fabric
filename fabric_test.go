@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,58 @@ import (
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
 )
+
+func TestAwaitReadsAWhollyLegacySucceededRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-result.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	now := time.Now().UTC()
+	payload, err := proto.Marshal(&fabricv0.Envelope{Id: "legacy"})
+	if err != nil {
+		s.Close()
+		t.Fatalf("marshal payload: %v", err)
+	}
+	id, _, err := s.Submit(now, store.Submission{
+		Queue: "batch", Capability: "test.echo", RequestFP: []byte("old-request"),
+		Request: payload, Requires: map[string]int64{"cpu_milli": 1}, Idempotent: true,
+	})
+	if err != nil {
+		s.Close()
+		t.Fatalf("submit legacy row: %v", err)
+	}
+	if ok, err := s.Admit(now, id); err != nil || !ok {
+		s.Close()
+		t.Fatalf("admit legacy row: ok=%v err=%v", ok, err)
+	}
+	epoch, err := s.Lease(now, id, "legacy-worker", now.Add(time.Minute), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		s.Close()
+		t.Fatalf("lease legacy row: %v", err)
+	}
+	result, err := proto.Marshal(&fabricv0.Envelope{Id: "legacy-result"})
+	if err != nil {
+		s.Close()
+		t.Fatalf("marshal result: %v", err)
+	}
+	if err := s.Commit(now, id, epoch, "legacy-worker", result, "", nil); err != nil {
+		s.Close()
+		t.Fatalf("commit legacy row: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	f := openAt(t, path)
+	out, err := fabric.Await[*fabricv0.Envelope](context.Background(), f, fabric.TaskID(id))
+	if err != nil {
+		t.Fatalf("await legacy result: %v", err)
+	}
+	if out.GetId() != "legacy-result" {
+		t.Fatalf("legacy result id=%q, want legacy-result", out.GetId())
+	}
+}
 
 func open(t *testing.T) *fabric.Fabric {
 	t.Helper()
@@ -172,6 +225,100 @@ func TestDoAnswersOffTheTaskTable(t *testing.T) {
 		t.Errorf("attempt = %d on the only task in the store, want 1; the Do took a row too",
 			st.Attempt)
 	}
+}
+
+// A generic type parameter is not a wire contract by itself. Both lanes carry
+// the descriptor fingerprint and full name so a different message from the
+// same proto file cannot be silently decoded as a plausible zero value.
+func TestCallsRejectRequestAndReplyTypeDisagreement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := open(t)
+
+	assertSchema := func(tb testing.TB, what string, err error) {
+		tb.Helper()
+		var ferr *fabric.Error
+		if !errors.As(err, &ferr) || ferr.Code != fabric.ErrSchemaMismatch.Code || ferr.Retryable {
+			tb.Fatalf("%s = %v, want non-retryable SCHEMA_MISMATCH", what, err)
+		}
+	}
+
+	_, err := fabric.Do[*fabricv0.Envelope](ctx, f, "test.echo", &fabricv0.ProbeRequest{Text: "wrong"})
+	assertSchema(t, "Do with the wrong request type", err)
+
+	_, err = fabric.Do[*fabricv0.ProbeReply](ctx, f, "test.echo", &fabricv0.Envelope{Id: "right input"})
+	assertSchema(t, "Do asking for the wrong reply type", err)
+
+	_, err = fabric.Submit(ctx, f, "test.echo", &fabricv0.ProbeRequest{Text: "wrong"})
+	assertSchema(t, "Submit with the wrong request type", err)
+
+	id, err := fabric.Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "right input"})
+	if err != nil {
+		t.Fatalf("Submit with the advertised request type: %v", err)
+	}
+	_, err = fabric.Await[*fabricv0.ProbeReply](ctx, f, id)
+	assertSchema(t, "Await asking for the wrong reply type", err)
+}
+
+func TestInvalidResourceCostAndLimitInputsFailClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	assertSchema := func(tb testing.TB, what string, err error) {
+		tb.Helper()
+		var ferr *fabric.Error
+		if !errors.As(err, &ferr) || ferr.Code != fabric.ErrSchemaMismatch.Code || ferr.Retryable {
+			tb.Fatalf("%s = %v, want non-retryable SCHEMA_MISMATCH", what, err)
+		}
+	}
+	_, err := fabric.Open(ctx, fabric.Config{Node: "bad", Bus: inproc.New(), Resources: fabric.Resources{"cpu_milli": -1}})
+	assertSchema(t, "negative node capacity", err)
+	_, err = fabric.Open(ctx, fabric.Config{Node: "bad", Bus: inproc.New(), MaxConcurrency: -1})
+	assertSchema(t, "negative max concurrency", err)
+	if strconv.IntSize > 32 {
+		_, err = fabric.Open(ctx, fabric.Config{Node: "bad", Bus: inproc.New(), MaxConcurrency: int(uint64(1) << 32)})
+		assertSchema(t, "overflowing max concurrency", err)
+	}
+
+	f := open(t)
+	h := func(context.Context, *fabricv0.Envelope) (*fabricv0.Envelope, error) {
+		return &fabricv0.Envelope{}, nil
+	}
+	for name, cap := range map[string]fabric.Capability{
+		"negative requirement": {Name: "bad.requirement", Requires: fabric.Resources{"cpu_milli": -1}},
+		"negative price":       {Name: "bad.price", Cost: fabric.Cost{PerCall: -1}},
+		"missing price unit":   {Name: "bad.unit", Cost: fabric.Cost{PerUnit: 1}},
+		"sub-ms timeout":       {Name: "bad.short-timeout", Timeout: time.Microsecond},
+		"overflowing timeout":  {Name: "bad.long-timeout", Timeout: time.Duration(1<<63 - 1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertSchema(t, name, fabric.Provide(f, cap, h))
+		})
+	}
+	for name, option := range map[string]fabric.TaskOption{
+		"negative task requirement": fabric.Needs(fabric.Resources{"cpu_milli": -1}),
+		"negative estimated units":  fabric.EstimatedUnits(-1),
+		"negative max cost":         fabric.MaxCost(-1),
+		"negative max attempts":     fabric.MaxAttempts(-1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := fabric.Submit(ctx, f, "test.echo", &fabricv0.Envelope{}, option)
+			assertSchema(t, name, err)
+		})
+	}
+	_, err = fabric.Do[*fabricv0.Envelope](ctx, f, "test.echo", &fabricv0.Envelope{}, fabric.Timeout(-time.Second))
+	assertSchema(t, "negative command timeout", err)
+	_, err = fabric.Do[*fabricv0.Envelope](ctx, f, "test.echo", &fabricv0.Envelope{}, fabric.Prefer("*"))
+	assertSchema(t, "wildcard preferred node", err)
+
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if err := fabric.Provide(f, fabric.Capability{
+		Name: "test.overflow", Idempotent: true,
+		Cost: fabric.Cost{PerCall: maxInt64, PerUnit: 1, Unit: "item"},
+	}, h); err != nil {
+		t.Fatalf("provide a representable per-call price: %v", err)
+	}
+	_, err = fabric.Submit(ctx, f, "test.overflow", &fabricv0.Envelope{}, fabric.EstimatedUnits(1))
+	assertSchema(t, "overflowing task estimate", err)
 }
 
 // Invariant VII, and the reason Do is not Submit plus Await: a node with no

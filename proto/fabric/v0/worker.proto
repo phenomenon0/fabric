@@ -38,6 +38,10 @@ message Capability {
   bytes request_fp = 8;
   bytes reply_fp = 9;
   Cost cost = 10;  // absent = free
+  // Full names accompany the fingerprints so a refusal can identify the two
+  // types that disagree. The fingerprint remains the routing authority.
+  string request_type = 11;
+  string reply_type = 12;
 }
 
 message Advert {

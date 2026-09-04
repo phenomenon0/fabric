@@ -49,7 +49,17 @@ const usage = `usage: fabric [flags] <command>
   approve <task-id>                release one of them
   reject  <task-id> <reason>       refuse it; the caller is told why
   quota   [queue [key=n ...]]      show or set a queue's resource ceiling (§7)
-  enroll  <node>                   mint §9.4 credentials for <node>'s worker
+  enroll  <node>                   mint task-only §9.4 credentials for <node>'s worker
+
+Use -cap <capability> before enroll (repeatable) to authorize only those
+Command subjects; for example:
+  fabric -cap probe.echo -cap llm.generate enroll pi
+
+Enrollment credentials expire after 24 hours. Re-run the same enroll command
+and deploy the replacement file before expiry; renewal keeps the worker's
+private reply identity. Re-enrollment bounds a copied credential's lifetime,
+but is not immediate revocation: for an emergency cut-off, stop and rotate the
+authenticated authority/server.
 `
 
 func run() error {
@@ -57,6 +67,8 @@ func run() error {
 	url := fs.String("nats", "nats://127.0.0.1:4222", "coordinator's NATS URL")
 	cellN := fs.String("cell", "home", "cell name (§9.2 subject prefix)")
 	creds := fs.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
+	var capabilities stringList
+	fs.Var(&capabilities, "cap", "command capability to authorize during enroll (repeatable; task-only when omitted)")
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
 	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
@@ -78,14 +90,14 @@ func run() error {
 		return workers(*cellN, *url, *creds)
 	case "enroll":
 		if len(args) != 2 {
-			return fmt.Errorf("usage: fabric enroll <node>")
+			return fmt.Errorf("usage: fabric [-cap capability ...] enroll <node>")
 		}
-		p, err := enroll.CLI(args[1], *cellN, *db)
+		p, err := enroll.CLIWithCapabilities(args[1], *cellN, *db, capabilities)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("wrote %s; ship it to %s over ssh/Tailscale and run fabric-worker with -creds %s\n",
-			p, args[1], p)
+		fmt.Printf("wrote %s; ship it to %s over ssh/Tailscale and run fabric-worker with -creds %s (renew within %s)\n",
+			p, args[1], p, enroll.CredentialTTL)
 		return nil
 	case "blocked", "approve", "reject", "quota":
 		st, err := store.Open(*db)
@@ -119,6 +131,15 @@ func run() error {
 	}
 	fs.Usage()
 	return fmt.Errorf("unknown command %q", args[0])
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
 
 func blocked(st *store.Store) error {

@@ -176,8 +176,11 @@ func TestABigCommandTravelsAsAReference(t *testing.T) {
 func TestASingleProcessSpillDoesNotCopyIntoTheBus(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	b := inproc.New()
-	f := openSpillOn(t, b)
+	f := openSpill(t)
+	b, ok := f.bus.(*inproc.Bus)
+	if !ok {
+		t.Fatalf("default bus = %T, want *inproc.Bus", f.bus)
+	}
 
 	payload := bytes.Repeat([]byte("in one process "), 4<<20/15)
 	id, err := Submit(ctx, f, "test.echo", &fabricv0.Envelope{Id: "big", Payload: payload})
@@ -255,6 +258,13 @@ func TestObjectFailuresReachTheCallerCoded(t *testing.T) {
 	}
 	if fe.Code != ErrNotFound.Code {
 		t.Errorf("Get of an unknown object = %s, want %s", fe.Code, ErrNotFound.Code)
+	}
+	_, err = Get(ctx, f, ObjectRef{Hash: "../../not-an-object"})
+	if !errors.As(err, &fe) || fe.Code != ErrSchemaMismatch.Code || fe.Retryable {
+		t.Fatalf("Get of malformed ObjectRef = %#v, want non-retryable SCHEMA_MISMATCH", err)
+	}
+	if fe.Field != "hash" {
+		t.Errorf("malformed ObjectRef field = %q, want hash", fe.Field)
 	}
 
 	// And the write half, which has the same problem: a CAS that cannot be

@@ -65,7 +65,7 @@ func TestWorkerRowsAreForgotten(t *testing.T) {
 	t.Cleanup(func() { cancel(); co.Close() })
 
 	w := worker.New(worker.Config{
-		Bus: b, Cell: "home", ID: "omen/boot1", Node: "omen", BootID: "boot1",
+		Bus: b, Cell: "home", ID: "omen.boot1", Node: "omen", BootID: "boot1",
 		Total: oneCPU, MaxConcurrency: 1, Now: clk.Now, Log: quiet(),
 	})
 	if err := w.Register(&fabricv0.Capability{
@@ -95,7 +95,7 @@ func TestWorkerRowsAreForgotten(t *testing.T) {
 	}
 
 	// Half one: the transport says the key is gone.
-	b.gone(bus.KeyWorker("home", "omen/boot1"))
+	b.gone(bus.KeyWorker("home", "omen.boot1"))
 	if got := count(); got != 0 {
 		t.Fatalf("workers after the advert was deleted = %d, want 0", got)
 	}

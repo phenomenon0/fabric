@@ -8,11 +8,28 @@
 // methods delegate here so there is one implementation and no drift.
 package res
 
+import "math"
+
+// Valid reports whether a resource vector can represent capacity or demand.
+// Negative quantities turn subtraction into capacity creation, and an empty
+// key cannot be named consistently in diagnostics or policy.
+func Valid(r map[string]int64) bool {
+	for k, v := range r {
+		if k == "" || v < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Fits reports whether want can be carved out of have: for every key in want,
 // want[k] <= have[k]. A key have does not declare reads 0, so asking for a
 // resource this node never advertised always fails — that is the point, an
 // undeclared exclusive unit ("radio.ibss") must not be silently available.
 func Fits(have, want map[string]int64) bool {
+	if !Valid(have) || !Valid(want) {
+		return false
+	}
 	for k, v := range want {
 		if v > have[k] {
 			return false
@@ -40,6 +57,12 @@ func Sub(a, b map[string]int64) map[string]int64 {
 // (§8), and the worker sums its ledger.
 func Add(dst, o map[string]int64) {
 	for k, v := range o {
+		if v < 0 || dst[k] < 0 || v > math.MaxInt64-dst[k] {
+			// An impossible aggregate must fail closed in every subsequent Fits
+			// check rather than wrap negative and look like free capacity.
+			dst[k] = -1
+			continue
+		}
 		dst[k] += v
 	}
 }

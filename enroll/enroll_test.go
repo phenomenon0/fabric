@@ -2,11 +2,16 @@ package enroll
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	jwt "github.com/nats-io/jwt/v2"
 	nkeys "github.com/nats-io/nkeys"
@@ -50,11 +55,11 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 		return uc
 	}
 
-	c1, err := a.MintUser(worker, WorkerPermissions(cell, node, worker))
+	c1, err := a.MintUser(worker, WorkerPermissions(cell, node, worker, "probe.echo"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2, err := a.MintUser(worker, WorkerPermissions(cell, node, worker))
+	c2, err := a.MintUser(worker, WorkerPermissions(cell, node, worker, "probe.echo"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,32 +70,45 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 	if got, want := u1.Permissions.Pub.Allow, u2.Permissions.Pub.Allow; !eq(got, want) {
 		t.Fatalf("two mints of one worker disagree on pub perms:\n%v\n%v", got, want)
 	}
-	if got, want := u1.Permissions.Sub.Allow, u2.Permissions.Sub.Allow; !eq(got, want) {
+	if got, want := withoutInbox(u1.Permissions.Sub.Allow), withoutInbox(u2.Permissions.Sub.Allow); !eq(got, want) {
 		t.Fatalf("two mints of one worker disagree on sub perms:\n%v\n%v", got, want)
 	}
 
 	// The allow lists are the helper-derived table (spec A.2.3): assign and
-	// cancel by worker, the per-worker task-op wildcard, both command lanes,
-	// and replies.
+	// cancel by worker plus the explicitly enrolled generic and pinned command
+	// subjects. Task-op lanes are publish-only: subscribing one would let a
+	// worker answer its own START/RENEW/COMPLETE request before the coordinator.
+	// The user-private inbox is intentionally different for each minted identity.
 	wantSub := []string{
 		bus.SubjAssign(cell, worker),
 		bus.SubjCancel(cell, worker),
-		bus.SubjTaskOp(cell, "*", worker),
-		bus.SubjCmd(cell, ">"),
-		bus.SubjCmdAt(cell, node, ">"),
-		"_INBOX.>",
+		bus.SubjCmd(cell, "probe.echo"),
+		bus.SubjCmdAt(cell, node, "probe.echo"),
 	}
-	if !eq(u1.Permissions.Sub.Allow, wantSub) {
+	if !eq(withoutInbox(u1.Permissions.Sub.Allow), wantSub) {
 		t.Fatalf("sub perms = %v, want the helper-derived %v", u1.Permissions.Sub.Allow, wantSub)
 	}
-	// Publish: the seven per-worker op lanes (spec A.3.2), replies, JetStream
-	// plumbing, and its own advert key.
+	if !contains(u1.Permissions.Sub.Allow, privateInbox(u1.Subject)) || contains(u1.Permissions.Sub.Allow, "_INBOX.>") {
+		t.Fatalf("sub perms = %v, want exactly the minted user's private inbox", u1.Permissions.Sub.Allow)
+	}
+	if u1.Permissions.Resp == nil || u1.Permissions.Resp.MaxMsgs != 1 || u1.Permissions.Resp.Expires != responseExpiry {
+		t.Fatalf("response permission = %#v, want one short-lived reply", u1.Permissions.Resp)
+	}
+	if u1.Expires == 0 {
+		t.Fatal("worker credential has no expiration")
+	}
+	if remaining := time.Until(time.Unix(u1.Expires, 0)); remaining <= 0 || remaining > CredentialTTL {
+		t.Fatalf("worker credential lifetime = %s, want a positive bounded lifetime no greater than %s", remaining, CredentialTTL)
+	}
+	// Publish: the seven per-worker op lanes (spec A.3.2), the JetStream API
+	// with its destructive verbs denied below, and its own advert key. There
+	// is no shared inbox: replies go out under Permissions.Resp.
 	wantPub := []string{
-		"_INBOX.>",
 		"$JS.API.>",
 		"$JS.ACK.>",
 		"$KV.FABRIC_WORKERS." + bus.KeyWorker(cell, worker),
-		"$O.FABRIC_OBJECTS.>",
+		"$O.FABRIC_OBJECTS.C.>",
+		"$O.FABRIC_OBJECTS.M.>",
 	}
 	for _, op := range []string{"start", "renew", "progress", "complete", "runappend", "runread", "block"} {
 		wantPub = append(wantPub, bus.SubjTaskOp(cell, op, worker))
@@ -116,6 +134,74 @@ func TestMintWorkerClaimsDeterministic(t *testing.T) {
 				"holding the coordinator epoch", u1.Permissions.Pub.Deny, want)
 		}
 	}
+}
+
+func TestCredentialRenewalKeepsTheUserKeyAndBoundsCopiedCreds(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "fabric.db")
+	path, err := CLI("pi", "home", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := decodeCredential(t, path)
+	if first.Expires == 0 {
+		t.Fatal("first enrolled credential is permanent")
+	}
+
+	// Renewal replaces only the signature/expiry, not the user key. This is
+	// what permits nats.go to reconnect using the same private inbox prefix
+	// after the atomic credential-file replacement.
+	path2, err := CLI("pi", "home", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path2 != path {
+		t.Fatalf("renewal path = %q, want %q", path2, path)
+	}
+	second := decodeCredential(t, path2)
+	if second.Subject != first.Subject {
+		t.Fatalf("renewal changed user key from %s to %s; a live client's response inbox would break", first.Subject, second.Subject)
+	}
+	if remaining := time.Until(time.Unix(second.Expires, 0)); remaining <= 0 || remaining > CredentialTTL {
+		t.Fatalf("renewed credential lifetime = %s, want positive and at most %s", remaining, CredentialTTL)
+	}
+
+	// fabricd takes the same renewal path. Its long-running nats.go connection
+	// must retain this identity because its custom request inbox prefix is set
+	// before the connection is opened.
+	_, coordinatorPath, err := Coordinator("home", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinatorFirst := decodeCredential(t, coordinatorPath)
+	_, coordinatorPath2, err := Coordinator("home", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinatorSecond := decodeCredential(t, coordinatorPath2)
+	if coordinatorPath2 != coordinatorPath || coordinatorSecond.Subject != coordinatorFirst.Subject {
+		t.Fatalf("coordinator renewal changed its credential identity (%q/%s -> %q/%s)",
+			coordinatorPath, coordinatorFirst.Subject, coordinatorPath2, coordinatorSecond.Subject)
+	}
+	if remaining := time.Until(time.Unix(coordinatorSecond.Expires, 0)); remaining <= 0 || remaining > CredentialTTL {
+		t.Fatalf("renewed coordinator lifetime = %s, want positive and at most %s", remaining, CredentialTTL)
+	}
+}
+
+func decodeCredential(t *testing.T, path string) *jwt.UserClaims {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := jwt.ParseDecoratedJWT(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc, err := jwt.DecodeUserClaims(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uc
 }
 
 // TestPermissiveVariantWidensTheOps is the gate's negative-control mint: the
@@ -159,7 +245,7 @@ func TestCoordinatorClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"fabric.home.>", "_INBOX.>"} {
+	for _, want := range []string{"fabric.home.>"} {
 		if !contains(uc.Permissions.Sub.Allow, want) {
 			t.Fatalf("coordinator sub perms %v lack %s", uc.Permissions.Sub.Allow, want)
 		}
@@ -200,6 +286,16 @@ func TestACoordinatorCannotWriteAnotherCellsLease(t *testing.T) {
 	if !matchesAny(p.Publish, own) {
 		t.Fatalf("lab's coordinator publish perms %v do not match its own lease key %q", p.Publish, own)
 	}
+}
+
+func withoutInbox(ss []string) []string {
+	var out []string
+	for _, s := range ss {
+		if !strings.HasPrefix(s, privateInboxPrefix) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // TestCredsFileRoundTrips is §A.7's creds-file check: FormatUserConfig's
@@ -397,4 +493,279 @@ func matchTokens(pat, toks []string) bool {
 		}
 	}
 	return len(pat) == len(toks)
+}
+
+func TestHostRejectsPartialAndSymlinkAuthorityState(t *testing.T) {
+	t.Run("partial state is corruption, not first boot", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth")
+		if err := os.Mkdir(auth, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(auth, OperatorSeedFile), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Host(filepath.Join(dir, "fabric.db"))
+		if !errors.Is(err, ErrCorruptState) {
+			t.Fatalf("Host(partial) = %v, want ErrCorruptState", err)
+		}
+	})
+
+	t.Run("commit marker without files is corruption, not first boot", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth")
+		if err := os.Mkdir(auth, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(auth, authorityState), []byte("fabric-authority-v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Host(filepath.Join(dir, "fabric.db"))
+		if !errors.Is(err, ErrCorruptState) {
+			t.Fatalf("Host(committed-but-missing) = %v, want ErrCorruptState", err)
+		}
+	})
+
+	t.Run("symlinked secret is never followed", func(t *testing.T) {
+		dir := t.TempDir()
+		db := filepath.Join(dir, "fabric.db")
+		if _, _, err := Host(db); err != nil {
+			t.Fatal(err)
+		}
+		auth := filepath.Join(dir, "auth")
+		if err := os.Remove(filepath.Join(auth, AccountSeedFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(dir, "outside"), filepath.Join(auth, AccountSeedFile)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadState(auth); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("LoadState(symlink) = %v, want a non-missing failure", err)
+		}
+		if _, _, err := Host(db); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Host(symlink) = %v, must not regenerate a new authority", err)
+		}
+	})
+}
+
+func TestHostRecoversOnlyUncommittedStagingAndSerializesFirstBoot(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "auth")
+	if err := os.Mkdir(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(auth, "."+OperatorSeedFile+".tmp"), []byte("staged only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(dir, "fabric.db")
+
+	const callers = 12
+	keys := make(chan string, callers)
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a, _, err := Host(db)
+			if err != nil {
+				errs <- err
+				return
+			}
+			key, err := a.AccountPublicKey()
+			if err != nil {
+				errs <- err
+				return
+			}
+			keys <- key
+		}()
+	}
+	wg.Wait()
+	close(keys)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	var first string
+	for key := range keys {
+		if first == "" {
+			first = key
+		} else if key != first {
+			t.Fatalf("concurrent first boot minted two accounts: %s and %s", first, key)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(auth, authorityState)); err != nil {
+		t.Fatalf("committed marker missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(auth, "."+OperatorSeedFile+".tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("uncommitted staging left behind: %v", err)
+	}
+}
+
+// TestHostKeepsLockAndStateOnOneDirectoryObject simulates an auth pathname
+// replacement after Host opened and locked it. The transaction must keep using
+// the original directory descriptor: locking auth/ and loading/saving a later
+// replacement would let two authorities be initialized under one visible path.
+func TestHostKeepsLockAndStateOnOneDirectoryObject(t *testing.T) {
+	t.Run("load", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth")
+		fd, err := openAuthorityDir(auth, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		first, err := NewAuthority()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files, err := first.stateFiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveStateAt(fd, files); err != nil {
+			t.Fatal(err)
+		}
+		lockFD, err := syscall.Openat(fd, "authority.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(lockFD)
+		if err := syscall.Flock(lockFD, syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Flock(lockFD, syscall.LOCK_UN)
+
+		parked := filepath.Join(dir, "auth-locked")
+		if err := os.Rename(auth, parked); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(auth, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := hostAuthorityAt(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantKey, _ := first.AccountPublicKey()
+		gotKey, _ := got.AccountPublicKey()
+		if gotKey != wantKey {
+			t.Fatalf("loaded account = %s, want locked directory's %s", gotKey, wantKey)
+		}
+		if _, err := LoadState(auth); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("replacement auth directory got state from the locked directory: %v", err)
+		}
+	})
+
+	t.Run("first create", func(t *testing.T) {
+		dir := t.TempDir()
+		auth := filepath.Join(dir, "auth")
+		fd, err := openAuthorityDir(auth, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		lockFD, err := syscall.Openat(fd, "authority.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(lockFD)
+		if err := syscall.Flock(lockFD, syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Flock(lockFD, syscall.LOCK_UN)
+
+		parked := filepath.Join(dir, "auth-locked")
+		if err := os.Rename(auth, parked); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(auth, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hostAuthorityAt(fd); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadState(parked); err != nil {
+			t.Fatalf("first authority was not persisted through locked directory descriptor: %v", err)
+		}
+		if _, err := LoadState(auth); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("replacement auth directory received first authority state: %v", err)
+		}
+	})
+}
+
+func TestEnrollmentIdentifiersAreSafeForSubjectsAndFiles(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "fabric.db")
+	if _, err := CLI("node/escape", "home", db); err == nil {
+		t.Fatal("CLI accepted a node name that escapes the credential filename")
+	}
+	if _, err := CLI("node", "*", db); err == nil {
+		t.Fatal("CLI accepted a wildcard cell subject")
+	}
+}
+
+func TestReadStateFileRejectsOversizedAuthorityData(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, OperatorJWTFile)
+	if err := os.WriteFile(path, bytes.Repeat([]byte("x"), maxStateFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := openAuthorityDir(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if _, err := readStateFile(fd, OperatorJWTFile); !errors.Is(err, ErrCorruptState) {
+		t.Fatalf("oversized state error = %v, want ErrCorruptState", err)
+	}
+}
+
+func TestConcurrentSecretReplacementPublishesOneCompleteWriter(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "worker.creds")
+	const writers = 32
+	start := make(chan struct{})
+	errCh := make(chan error, writers)
+	want := make(map[string]struct{}, writers)
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		payload := []byte(fmt.Sprintf("writer-%02d:%s", i, strings.Repeat(string(rune('a'+i%26)), 4096)))
+		want[string(payload)] = struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- writeSecret(path, payload)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent writeSecret: %v", err)
+		}
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := want[string(got)]; !ok {
+		t.Fatalf("published secret is not one complete writer (%d bytes)", len(got))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".new.") {
+			t.Fatalf("staging file left behind: %s", entry.Name())
+		}
+	}
 }

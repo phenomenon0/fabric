@@ -2,8 +2,8 @@ package sched
 
 import (
 	"fmt"
-	"maps"
-	"slices"
+	"math"
+	"sort"
 	"time"
 
 	"github.com/phenomenon0/fabric/internal/res"
@@ -45,34 +45,41 @@ func (c *Coordinator) admit(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	// One `used` for the whole pass, not one per queue. Free capacity is
-	// derived from the table every cycle and never cached across cycles: an
-	// in-memory reservation with its own lifetime is the Kubernetes bug
-	// (#106361) that double-booked nodes. Within the cycle it has to be shared,
-	// because a quota key is a physical resource and a second queue reading a
-	// fresh `used` would admit past what this one already spent. What is NOT
-	// shared is the head-of-line charge in admitQueue: that is one queue's
-	// anti-starvation device, not a reservation, and lending it to the next
-	// queue is an overdraft nobody booked. Tasks already eligible are charged
-	// from requires_json, because they have no reserved_json until they are
-	// leased but they are a dispatch that is already committed.
-	//
-	// ponytail: queues are charged in the order Queues() returns them, so a
-	// held head only holds back the queues after it in that order. Give
-	// admission its own §7 stride pass the day the order decides who starves.
-	used, err := c.st.Reserved()
+	workers, err := c.st.Workers()
 	if err != nil {
 		return err
 	}
-	waiting, err := c.st.EligibleRequires()
+	reserved, err := c.st.ReservedByWorker()
 	if err != nil {
 		return err
 	}
-	res.Add(used, waiting)
-
+	reservedNodes, err := c.st.ReservedByNode()
+	if err != nil {
+		return err
+	}
+	view := &admissionView{
+		workers: workers, workerReserved: reserved, nodeReserved: reservedNodes,
+		nodeTotal: resourcesByNode(now, workers), nodeAdvertisedFree: freeByNode(now, workers),
+		unplaced: map[string]map[string]int64{}, seeded: map[string]bool{}, blocked: map[string]bool{},
+	}
+	// Seed every queue before admitting any of them. Otherwise an existing
+	// eligible task in a queue with no new pending rows would disappear from a
+	// later queue's view of the same physical node for this cycle.
+	for _, q := range queues {
+		if q.Quota == nil {
+			continue
+		}
+		_, eligible, _, err := c.st.Counts(q.ID)
+		if err != nil {
+			return err
+		}
+		if err := c.seedEligible(now, q, eligible, view); err != nil {
+			return err
+		}
+	}
 	var firstErr error
 	for _, q := range queues {
-		if err := c.admitQueue(now, q, used); err != nil {
+		if err := c.admitQueue(now, q, view); err != nil {
 			c.log.Error("fabric/sched: admit queue", "queue", q.ID, "err", err)
 			if firstErr == nil {
 				firstErr = err
@@ -82,24 +89,28 @@ func (c *Coordinator) admit(now time.Time) error {
 	return firstErr
 }
 
-// admitQueue offers one queue's pending head to §7's two gates. `used` is the
-// whole cell's reservations, shared across every queue in this cycle: a quota
-// key is a physical resource and every queue draws from the same card (§21,
-// phase 4 round 1), so a per-queue sum let `interactive` hold 20 GiB of VRAM
-// that `batch`'s 24 GiB quota could not see.
-//
-// The charge here is the task's own requires_json, which is an estimate: LEASE
-// books res.Max(requires, the instance placement chose), and for §8.2's adverts
-// those differ. Admission is therefore the cheap pre-filter and place() is the
-// fence — it re-asks this same question with the number it is about to book, so
-// the ceiling cannot be overdrawn even when the estimate was low.
-//
-// ponytail: summed fleet-wide, compared against one queue's quota. That is
-// right across queues on one node and wrong across nodes — work leased on
-// depths-mac charges omen's card (§17 row 2b) — because nothing here knows
-// which node the task would be placed on. Group Reserved() by node and compare
-// against the candidate node's the day a second GPU node advertises.
-func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]int64) error {
+// admissionView is the cycle's per-node resource picture. It starts with the
+// ledger's real leased/running reservations and gains a provisional booking
+// for each task admitted earlier in this pass. The provisional booking keeps a
+// queue's head from being overtaken before placement while avoiding the old
+// fleet-wide sum that made an idle second GPU unusable.
+type admissionView struct {
+	workers            []*store.Worker
+	workerReserved     map[string]map[string]int64
+	nodeReserved       map[string]map[string]int64
+	nodeTotal          map[string]map[string]int64
+	nodeAdvertisedFree map[string]map[string]int64
+	unplaced           map[string]map[string]int64
+	seeded             map[string]bool
+	blocked            map[string]bool
+}
+
+// admitQueue offers one queue's pending head to §7's gates. A queue quota is
+// checked against every compatible candidate node, using the same selected
+// capability instance and res.Max(task, instance) reservation as placement.
+// Reservations from every queue count on that node because they draw from the
+// same physical resource; reservations on another node do not.
+func (c *Coordinator) admitQueue(now time.Time, q store.Queue, view *admissionView) error {
 	active, eligible, pending, err := c.st.Counts(q.ID)
 	if err != nil || pending == 0 {
 		return err
@@ -108,21 +119,35 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 	if err != nil || len(cands) == 0 {
 		return err
 	}
+	if q.Quota != nil {
+		if err := c.seedEligible(now, q, eligible, view); err != nil {
+			return err
+		}
+	}
 
 	slots := int64(len(cands))
 	if q.MaxRunning != nil {
 		slots = *q.MaxRunning - active - eligible
 	}
-	// hold is this queue's head-of-line charge, and it is neither shared with
-	// the other queues nor levied more than once. Charging it into `used` once
-	// per refused task inflated the shared card by N x requires — the backlog
-	// is recomputed from the table every cycle, so the phantom never drained,
-	// and every queue processed afterwards read it as an overdraft. A second
-	// queue with its own generous quota and a free GPU sat at
-	// ADMISSION_REJECTED forever.
-	hold := map[string]int64{}
-	charged := false
+	quotaHeadHeld := view.blocked[q.ID]
 	for _, t := range cands {
+		// Rows from before the contract columns existed are resolved against a
+		// live advert below. A row with only some of the new fields is neither a
+		// safe legacy row nor a current row, so keep it visible with a permanent
+		// schema refusal instead of admitting work placement can never dispatch.
+		if !taskContractFieldsValid(t) {
+			if err := c.st.Hold(now, t.ID, &fabricv0.Error{
+				Code: "SCHEMA_MISMATCH", Retryable: false,
+				Message: "task capability contract is partially populated; resubmit it against a current provider",
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		var reservationWorker string
+		var reservationNode string
+		var reservationNeed map[string]int64
+		reservationUnplaced := false
 		if slots <= 0 {
 			// Every held task gets its reason, not just the first one over the
 			// line: Invariant VIII is "a task stuck for a policy reason says
@@ -138,55 +163,75 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 			continue
 		}
 		if q.Quota != nil {
-			// Only the keys the quota names. res.Fits reads a key missing from
-			// `have` as a ceiling of 0 — deliberately, so an undeclared
-			// exclusive unit is never silently available — but a quota is the
-			// opposite question: §7's "quota_json NULL = unbounded" is the same
-			// reasoning applied per key, and a `vram_bytes` ceiling that read
-			// one reserved cpu_milli anywhere in the cell as an overdraft made
-			// every later admission into that queue impossible forever.
-			// Sorted, so a quota with two exhausted keys names the same one
-			// every cycle: map order is random and Hold rewrites the row
-			// whenever the message changes.
-			var blocked string
-			var ceiling int64
-			for _, k := range slices.Sorted(maps.Keys(q.Quota)) {
-				if lim := q.Quota[k]; used[k]+hold[k]+t.Requires[k] > lim {
-					blocked, ceiling = k, lim
-					break
-				}
-			}
-			if blocked != "" {
+			if quotaHeadHeld {
 				if err := c.st.Hold(now, t.ID, &fabricv0.Error{
 					Code: "ADMISSION_REJECTED", Retryable: true,
 					RetryAfterMs: retryAfterMs,
-					// The blocking key and its ceiling, not the live totals:
-					// Hold rewrites the row whenever the message changes, and
-					// `used` changes on every lease and release anywhere in the
-					// cell — which is the per-cycle write storm the predicate
-					// exists to stop. The numbers belong in a metric.
-					Message: fmt.Sprintf("queue %s quota on %s (%d) has no room for this task's %d",
-						q.ID, blocked, ceiling, t.Requires[blocked]),
+					Message:      "an older task in queue " + q.ID + " is waiting for quota",
 				}); err != nil {
 					return err
 				}
-				// The head of the queue keeps its place: its requires are
-				// charged against `used` even though nothing was admitted, so
-				// the small tasks behind it can only take what is genuinely
-				// left over. Without it a trickle of 3 GiB tasks is admitted
-				// past a 20 GiB one forever, which is §17 row 4's own case
-				// (ltx-video waiting behind smaller work) starving on the
-				// admission path §7 calls "the oldest highest-priority
-				// pending".
-				//
-				// Only the head, once: the second refused task is not holding
-				// a place, it is behind the one that is.
-				if !charged {
-					res.Add(hold, t.Requires)
-					charged = true
-				}
 				continue
 			}
+			impossible := false
+			for _, k := range sortedResourceKeys(q.Quota) {
+				lim := q.Quota[k]
+				if t.Requires[k] > lim {
+					if err := c.st.Hold(now, t.ID, &fabricv0.Error{
+						Code: "ADMISSION_REJECTED", Retryable: false,
+						Message: "task requirement exceeds queue quota on " + k,
+					}); err != nil {
+						return err
+					}
+					impossible = true
+					break
+				}
+			}
+			if impossible {
+				quotaHeadHeld = true
+				continue
+			}
+			possible, workerID, node, need, blockedKey, err := c.quotaCandidate(now, t, q.Quota, view)
+			if err != nil {
+				return err
+			}
+			if possible && node == "" {
+				if blockedKey == "" {
+					blockedKey = "declared resources"
+				}
+				if err := c.st.Hold(now, t.ID, &fabricv0.Error{
+					Code: "ADMISSION_REJECTED", Retryable: true,
+					RetryAfterMs: retryAfterMs,
+					Message:      "queue " + q.ID + " has no candidate node within its quota on " + blockedKey,
+				}); err != nil {
+					return err
+				}
+				quotaHeadHeld = true
+				continue
+			}
+			// With no currently compatible worker this is not a quota refusal.
+			// It still owns a provisional slice of this queue's quota, so an
+			// absent provider cannot turn an unbounded backlog eligible.
+			if !possible {
+				need = t.Requires
+				if !underQuota(q.Quota, view.unplaced[q.ID], need) {
+					blockedKey = exceededQuotaKey(q.Quota, view.unplaced[q.ID], need)
+					if err := c.st.Hold(now, t.ID, &fabricv0.Error{
+						Code: "ADMISSION_REJECTED", Retryable: true,
+						RetryAfterMs: retryAfterMs,
+						Message:      "queue " + q.ID + " has no room in its unplaced quota on " + blockedKey,
+					}); err != nil {
+						return err
+					}
+					quotaHeadHeld = true
+					continue
+				}
+				reservationUnplaced = true
+			} else {
+				reservationWorker = workerID
+				reservationNode = node
+			}
+			reservationNeed = need
 		}
 		// Budget last: it is the only check that mutates, and a task rejected
 		// by an earlier check must not have spent anything.
@@ -199,7 +244,7 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 		// task exhaust a window sized for three tasks, and the correction from
 		// Complete.cost_micro subtracts one estimate, not three.
 		if t.Attempt == 0 {
-			ok, retryAfter, err := c.st.Spend(now, q.ID, t.EstCostMicro)
+			ok, retryAfter, err := c.st.SpendTask(now, t.ID)
 			if err != nil {
 				return err
 			}
@@ -223,14 +268,276 @@ func (c *Coordinator) admitQueue(now time.Time, q store.Queue, used map[string]i
 			// expired in the statement above. Give the estimate back: nothing
 			// will run, so nothing should be billed.
 			if t.Attempt == 0 {
-				if err := c.st.Refund(q.ID, t.EstCostMicro); err != nil {
+				if err := c.st.RefundTask(t.ID); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		res.Add(used, t.Requires)
+		if q.Quota != nil {
+			if reservationNode != "" {
+				if err := reserveAdmission(view.workerReserved, reservationWorker, reservationNeed); err != nil {
+					return err
+				}
+				if err := reserveAdmission(view.nodeReserved, reservationNode, reservationNeed); err != nil {
+					return err
+				}
+			} else if reservationUnplaced {
+				if err := reserveAdmission(view.unplaced, q.ID, reservationNeed); err != nil {
+					return err
+				}
+			}
+		}
 		slots--
 	}
+	return nil
+}
+
+// seedEligible gives tasks admitted by an earlier cycle provisional homes
+// before considering newer pending work. If an older eligible task no longer
+// fits any candidate's quota, it holds the queue head for this pass.
+func (c *Coordinator) seedEligible(now time.Time, q store.Queue, eligible int64, view *admissionView) error {
+	if view.seeded[q.ID] {
+		return nil
+	}
+	view.seeded[q.ID] = true
+	limit := admitBatch
+	if eligible < int64(limit) {
+		limit = int(eligible)
+	}
+	if limit <= 0 {
+		return nil
+	}
+	tasks, err := c.st.Eligible(q.ID, limit)
+	if err != nil {
+		return err
+	}
+	for _, t := range tasks {
+		if !taskContractFieldsValid(t) {
+			if err := c.st.HoldEligible(now, t.ID, &fabricv0.Error{
+				Code: "SCHEMA_MISMATCH", Retryable: false,
+				Message: "task capability contract is partially populated; resubmit it against a current provider",
+			}); err != nil {
+				return err
+			}
+			view.blocked[q.ID] = true
+			continue
+		}
+		possible, workerID, node, need, _, err := c.quotaCandidate(now, t, q.Quota, view)
+		if err != nil {
+			return err
+		}
+		switch {
+		case possible && node == "":
+			view.blocked[q.ID] = true
+			return nil
+		case node != "":
+			if err := reserveAdmission(view.workerReserved, workerID, need); err != nil {
+				return err
+			}
+			if err := reserveAdmission(view.nodeReserved, node, need); err != nil {
+				return err
+			}
+		default:
+			need = t.Requires
+			if !underQuota(q.Quota, view.unplaced[q.ID], need) {
+				view.blocked[q.ID] = true
+				return nil
+			}
+			if err := reserveAdmission(view.unplaced, q.ID, need); err != nil {
+				return err
+			}
+		}
+	}
+	// Eligible() is deliberately bounded, so a very deep queue cannot turn one
+	// admission cycle into an unbounded scan. When rows remain beyond that
+	// bound, conservatively hold newer pending work: those unseen older rows
+	// already own the queue's place, and ignoring them could overbook its quota.
+	if eligible > int64(len(tasks)) {
+		view.blocked[q.ID] = true
+	}
+	return nil
+}
+
+// quotaCandidate returns whether any live worker has a compatible capability,
+// and, when one fits, the node and exact reservation to book provisionally.
+// Preference is given to a node with physical room now; a quota-fitting full
+// node remains a valid reservation because the eligible head owns its place
+// until existing work releases capacity.
+func (c *Coordinator) quotaCandidate(now time.Time, t *store.Task, quota map[string]int64,
+	view *admissionView) (possible bool, workerID, node string, need map[string]int64, blockedKey string, err error) {
+	var fallbackWorker string
+	var fallbackNode string
+	var fallbackNeed map[string]int64
+	for _, w := range view.workers {
+		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
+			continue
+		}
+		contractOK := func(cp *fabricv0.Capability) bool {
+			return taskCapabilityMatches(t, cp)
+		}
+		if CapOf(w.Advert, t.Capability, t.Attrs, contractOK) == nil {
+			continue
+		}
+		possible = true
+		nodeID := workerNode(w)
+		cp := CapOf(w.Advert, t.Capability, t.Attrs, func(cp *fabricv0.Capability) bool {
+			if !contractOK(cp) {
+				return false
+			}
+			candidateNeed := res.Max(t.Requires, cp.GetRequires().GetUnits())
+			if !underQuota(quota, view.nodeReserved[nodeID], candidateNeed) {
+				if blockedKey == "" {
+					blockedKey = exceededQuotaKey(quota, view.nodeReserved[nodeID], candidateNeed)
+				}
+				return false
+			}
+			return true
+		})
+		if cp == nil {
+			continue
+		}
+		candidateNeed := res.Max(t.Requires, cp.GetRequires().GetUnits())
+		if err := canReserveAdmission(view.workerReserved[w.ID], candidateNeed); err != nil {
+			return false, "", "", nil, "", err
+		}
+		if err := canReserveAdmission(view.nodeReserved[nodeID], candidateNeed); err != nil {
+			return false, "", "", nil, "", err
+		}
+		if fallbackNode == "" {
+			fallbackWorker, fallbackNode, fallbackNeed = w.ID, nodeID, candidateNeed
+		}
+		workerFree := res.Sub(w.Total, view.workerReserved[w.ID])
+		nodeFree := res.Sub(view.nodeTotal[nodeID], view.nodeReserved[nodeID])
+		nodeFree = conservativeFree(nodeFree, view.nodeAdvertisedFree[nodeID])
+		if res.Fits(workerFree, candidateNeed) && res.Fits(nodeFree, candidateNeed) {
+			return true, w.ID, nodeID, candidateNeed, "", nil
+		}
+	}
+	return possible, fallbackWorker, fallbackNode, fallbackNeed, blockedKey, nil
+}
+
+// workerNode is the physical quota domain. Older adverts may not have carried
+// Node, so their worker identity is the only safe non-empty fallback.
+func workerNode(w *store.Worker) string {
+	if w.Node != "" {
+		return w.Node
+	}
+	return w.ID
+}
+
+// resourcesByNode treats each worker's Total as a report of its physical
+// node, not capacity created by starting another adapter process. Taking the
+// per-key maximum preserves heterogeneous workers (one may report GPU, another
+// CPU) while preventing two workers that both report the same 24 GiB GPU from
+// turning it into 48 GiB in the coordinator's view.
+func resourcesByNode(now time.Time, workers []*store.Worker) map[string]map[string]int64 {
+	byNode := make(map[string]map[string]int64)
+	for _, w := range workers {
+		// Stale adverts are retained for diagnostics beyond WorkerDeadAfter, but
+		// they cannot create physical capacity. A dead process that once reported
+		// a larger GPU must not inflate the ceiling used by today's live workers.
+		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
+			continue
+		}
+		node := workerNode(w)
+		if byNode[node] == nil {
+			byNode[node] = make(map[string]int64)
+		}
+		for k, n := range w.Total {
+			if n > byNode[node][k] {
+				byNode[node][k] = n
+			}
+		}
+	}
+	return byNode
+}
+
+// freeByNode is a conservative physical signal from independent worker
+// processes sharing one machine. A reaped task disappears from the durable
+// reservation ledger immediately, but an uncooperative handler remains in its
+// worker's local ledger and heartbeat Free. Taking the per-key minimum keeps a
+// sibling process from reusing that resource until the old process reports it
+// free.
+func freeByNode(now time.Time, workers []*store.Worker) map[string]map[string]int64 {
+	byNode := make(map[string]map[string]int64)
+	seen := make(map[string]map[string]bool)
+	for _, w := range workers {
+		if now.Sub(w.LastHeartbeat) > WorkerDeadAfter || w.Advert == nil {
+			continue
+		}
+		node := workerNode(w)
+		if byNode[node] == nil {
+			byNode[node] = make(map[string]int64)
+			seen[node] = make(map[string]bool)
+		}
+		free := w.Advert.GetFree().GetUnits()
+		for key, total := range w.Total {
+			available := total
+			if w.Advert.GetFree() != nil {
+				available = free[key]
+			}
+			if available < 0 {
+				available = 0
+			}
+			if available > total {
+				available = total
+			}
+			if !seen[node][key] || available < byNode[node][key] {
+				byNode[node][key] = available
+				seen[node][key] = true
+			}
+		}
+	}
+	return byNode
+}
+
+func conservativeFree(computed, advertised map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(computed))
+	for key, available := range computed {
+		if hint, ok := advertised[key]; ok && hint < available {
+			available = hint
+		}
+		out[key] = available
+	}
+	return out
+}
+
+func sortedResourceKeys(m map[string]int64) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func exceededQuotaKey(quota, used, need map[string]int64) string {
+	for _, k := range sortedResourceKeys(quota) {
+		lim := quota[k]
+		if used[k] < 0 || need[k] < 0 || used[k] > lim || need[k] > lim-used[k] {
+			return k
+		}
+	}
+	return ""
+}
+
+func canReserveAdmission(used, need map[string]int64) error {
+	for k, n := range need {
+		if n < 0 || used[k] < 0 || n > math.MaxInt64-used[k] {
+			return fmt.Errorf("fabric/sched: admission reservation overflows %s", k)
+		}
+	}
+	return nil
+}
+
+func reserveAdmission(all map[string]map[string]int64, workerID string, need map[string]int64) error {
+	if err := canReserveAdmission(all[workerID], need); err != nil {
+		return err
+	}
+	if all[workerID] == nil {
+		all[workerID] = map[string]int64{}
+	}
+	res.Add(all[workerID], need)
 	return nil
 }

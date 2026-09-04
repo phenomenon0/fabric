@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,168 @@ import (
 
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 )
+
+// TestMigrateReadsPreContractSucceededRow opens a database with the task
+// shape from before typed capability contracts existed. Migration must add the
+// new columns with empty defaults, and Get must still decode the terminal row;
+// this is the rolling-upgrade input Await is required to support.
+func TestMigrateReadsPreContractSucceededRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	legacySchema := []string{
+		`CREATE TABLE queues (
+			queue_id TEXT PRIMARY KEY, weight REAL NOT NULL, pass REAL NOT NULL DEFAULT 0,
+			max_running INTEGER, max_pending INTEGER, quota_json TEXT,
+			budget_micro INTEGER, budget_window_ms INTEGER, spent_micro INTEGER NOT NULL DEFAULT 0,
+			window_started_at INTEGER
+		) STRICT`,
+		`CREATE TABLE tasks (
+			task_id TEXT PRIMARY KEY, queue_id TEXT NOT NULL, capability TEXT NOT NULL,
+			scope TEXT NOT NULL DEFAULT '', attrs_json TEXT NOT NULL DEFAULT '{}',
+			requires_json TEXT NOT NULL, request_fp BLOB NOT NULL, request BLOB,
+			request_ref TEXT, inputs_json TEXT NOT NULL DEFAULT '[]', idempotency_key TEXT,
+			idempotent INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+			est_cost_micro INTEGER NOT NULL DEFAULT 0, cost_micro INTEGER, state TEXT NOT NULL,
+			block_reason TEXT, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+			lease_owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until INTEGER,
+			reserved_json TEXT, not_before INTEGER, deadline INTEGER, created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL, finalized_at INTEGER, result BLOB, result_ref TEXT,
+			error_json TEXT, trace_json TEXT NOT NULL DEFAULT '{}',
+			CHECK ((finalized_at IS NULL) = (state NOT IN ('succeeded','failed','cancelled')))
+		) STRICT`,
+		`CREATE TABLE task_events (
+			task_id TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL, epoch INTEGER NOT NULL,
+			type TEXT NOT NULL, payload_json TEXT, dedupe_key TEXT,
+			PRIMARY KEY (task_id, seq)
+		) STRICT`,
+	}
+	for _, stmt := range legacySchema {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			t.Fatalf("create legacy schema: %v", err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO queues(queue_id,weight) VALUES('batch',1)`); err != nil {
+		db.Close()
+		t.Fatalf("insert legacy queue: %v", err)
+	}
+	const ms = int64(1798804800000)
+	if _, err := db.Exec(`INSERT INTO tasks
+		(task_id,queue_id,capability,scope,attrs_json,requires_json,request_fp,request,
+		 inputs_json,idempotent,priority,est_cost_micro,state,attempt,max_attempts,
+		 lease_epoch,created_at,updated_at,finalized_at,result,trace_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"legacy-succeeded", "batch", "test.echo", "", "{}", "{}", []byte("request"), []byte("payload"),
+		"[]", 1, 0, 0, "succeeded", 0, 3, 0, ms, ms, ms, []byte("result"), "{}"); err != nil {
+		db.Close()
+		t.Fatalf("insert legacy task: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO tasks
+		(task_id,queue_id,capability,scope,attrs_json,requires_json,request_fp,request,
+		 inputs_json,idempotent,priority,est_cost_micro,state,attempt,max_attempts,
+		 lease_epoch,created_at,updated_at,trace_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"legacy-pending", "batch", "test.echo", "", "{}", "{}", []byte("request"), []byte("payload"),
+		"[]", 1, 0, 0, "pending", 0, 3, 0, ms, ms, "{}"); err != nil {
+		db.Close()
+		t.Fatalf("insert legacy pending task: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("migrate legacy db: %v", err)
+	}
+	task, err := s.Get("legacy-succeeded")
+	if err != nil {
+		t.Fatalf("get migrated task: %v", err)
+	}
+	if task.State != "succeeded" || string(task.Result) != "result" {
+		t.Fatalf("migrated task = state %q result %q, want succeeded/result", task.State, task.Result)
+	}
+	if task.RequestType != "" || len(task.ReplyFP) != 0 || task.ReplyType != "" || len(task.ContractFP) != 0 || task.CapabilityTimeoutMS != 0 {
+		t.Fatalf("legacy contract fields = type %q reply_fp %x reply_type %q contract_fp %x timeout %d, want all empty",
+			task.RequestType, task.ReplyFP, task.ReplyType, task.ContractFP, task.CapabilityTimeoutMS)
+	}
+	pending, err := s.Get("legacy-pending")
+	if err != nil {
+		t.Fatalf("get migrated pending task: %v", err)
+	}
+	if pending.State != "failed" || pending.FinalizedAt.IsZero() {
+		t.Fatalf("legacy pending state=%q finalized=%v, want terminal failed", pending.State, pending.FinalizedAt)
+	}
+	if pending.Error.GetCode() != "SCHEMA_MISMATCH" || pending.Error.GetRetryable() {
+		t.Fatalf("legacy pending error=%v, want non-retryable SCHEMA_MISMATCH", pending.Error)
+	}
+	if n := countEvents(t, s, "legacy-pending", "FAILED"); n != 1 {
+		t.Fatalf("legacy pending FAILED events=%d, want one upgrade event", n)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+	// Simulate an old coordinator being rolled back after the first upgrade:
+	// it can still insert an all-default legacy row into the now-current schema.
+	// The next current coordinator must retire that row too, rather than
+	// dispatching it to an incompatible worker, even though no ALTER is needed.
+	rollbackDB, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatalf("open rollback db: %v", err)
+	}
+	if _, err := rollbackDB.Exec(`INSERT INTO tasks
+		(task_id,queue_id,capability,requires_json,request_fp,idempotent,state,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`, "legacy-rollback", "batch", "test.echo", "{}", []byte("request"), 1, "pending", ms, ms); err != nil {
+		rollbackDB.Close()
+		t.Fatalf("insert rollback task: %v", err)
+	}
+	if err := rollbackDB.Close(); err != nil {
+		t.Fatalf("close rollback db: %v", err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen migrated db: %v", err)
+	}
+	defer s.Close()
+	rollback, err := s.Get("legacy-rollback")
+	if err != nil {
+		t.Fatalf("get rollback task: %v", err)
+	}
+	if rollback.State != "failed" || rollback.Error.GetCode() != "SCHEMA_MISMATCH" {
+		t.Fatalf("rollback task state=%q error=%v, want failed SCHEMA_MISMATCH", rollback.State, rollback.Error)
+	}
+}
+
+func TestCurrentOpenRetiresAnUntypedNonterminalRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "current.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open current db: %v", err)
+	}
+	id := submit(t, s, Submission{Idempotent: true})
+	if err := s.Close(); err != nil {
+		t.Fatalf("close current db: %v", err)
+	}
+
+	// This models an old/interrupted coordinator writing defaults after the
+	// schema has already been upgraded. The next current Open must retire it,
+	// even though no ALTER runs on this open.
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen current db: %v", err)
+	}
+	defer s.Close()
+	got, err := s.Get(id)
+	if err != nil {
+		t.Fatalf("get retired row: %v", err)
+	}
+	if got.State != "failed" || got.Error.GetCode() != "SCHEMA_MISMATCH" || got.FinalizedAt.IsZero() {
+		t.Fatalf("retired row = state %q error %v finalized %v, want failed SCHEMA_MISMATCH terminal row", got.State, got.Error, got.FinalizedAt)
+	}
+}
 
 var t0 = time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 
@@ -40,6 +203,87 @@ func submit(t *testing.T, s *Store, sub Submission) string {
 		t.Fatalf("submit: %v", err)
 	}
 	return id
+}
+
+func TestReservedByNodeUsesTheFrozenLeaseNodeAfterWorkerDeletion(t *testing.T) {
+	s := open(t)
+	if err := s.UpsertWorker(t0, &fabricv0.Advert{
+		WorkerId: "node-a.boot-a", Node: "node-a", BootId: "boot-a",
+		Total: &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 1000}},
+	}); err != nil {
+		t.Fatalf("upsert worker: %v", err)
+	}
+	id := submit(t, s, Submission{Idempotent: true})
+	mustAdmit(t, s, id)
+	if _, err := s.LeaseAt(t0, id, "node-a.boot-a", "node-a", t0.Add(time.Minute), map[string]int64{"cpu_milli": 100}); err != nil {
+		t.Fatalf("lease at node: %v", err)
+	}
+	if err := s.DeleteWorker("node-a.boot-a"); err != nil {
+		t.Fatalf("delete worker: %v", err)
+	}
+	got, err := s.ReservedByNode()
+	if err != nil {
+		t.Fatalf("reserved by node: %v", err)
+	}
+	if got["node-a"]["cpu_milli"] != 100 {
+		t.Fatalf("reserved by node = %#v, want node-a/cpu_milli=100 after worker deletion", got)
+	}
+}
+
+func TestUpsertWorkerRejectsAIdentityTupleMismatch(t *testing.T) {
+	s := open(t)
+	for _, ad := range []*fabricv0.Advert{
+		{WorkerId: "node.boot", Node: "other", BootId: "boot"},
+		{WorkerId: "node", Node: "node", BootId: "boot"},
+		{WorkerId: "node.*.boot", Node: "node", BootId: "boot"},
+	} {
+		if err := s.UpsertWorker(t0, ad); err == nil {
+			t.Errorf("UpsertWorker(%q,%q,%q) accepted an invalid identity", ad.GetWorkerId(), ad.GetNode(), ad.GetBootId())
+		}
+	}
+	if err := s.UpsertWorker(t0, &fabricv0.Advert{
+		WorkerId: "node.boot", Node: "node", BootId: "boot",
+	}); err != nil {
+		t.Fatalf("valid worker identity rejected: %v", err)
+	}
+}
+
+func TestUpsertWorkerRejectsInvalidFreeCapacity(t *testing.T) {
+	s := open(t)
+	base := func() *fabricv0.Advert {
+		return &fabricv0.Advert{
+			WorkerId: "node.boot", Node: "node", BootId: "boot",
+			Total: &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 100}},
+		}
+	}
+	cases := []*fabricv0.Advert{
+		func() *fabricv0.Advert { ad := base(); ad.Total.Units["cpu_milli"] = -1; return ad }(),
+		func() *fabricv0.Advert {
+			ad := base()
+			ad.Free = &fabricv0.Resources{Units: map[string]int64{"cpu_milli": -1}}
+			return ad
+		}(),
+		func() *fabricv0.Advert {
+			ad := base()
+			ad.Free = &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 101}}
+			return ad
+		}(),
+		func() *fabricv0.Advert {
+			ad := base()
+			ad.Free = &fabricv0.Resources{Units: map[string]int64{"vram_bytes": 1}}
+			return ad
+		}(),
+	}
+	for _, ad := range cases {
+		if err := s.UpsertWorker(t0, ad); err == nil {
+			t.Errorf("UpsertWorker accepted invalid capacity total=%v free=%v", ad.GetTotal().GetUnits(), ad.GetFree().GetUnits())
+		}
+	}
+	valid := base()
+	valid.Free = &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 50}}
+	if err := s.UpsertWorker(t0, valid); err != nil {
+		t.Fatalf("valid capacity rejected: %v", err)
+	}
 }
 
 // The fence is the whole phase. This is the test a critic mutates: delete
@@ -124,6 +368,63 @@ func TestStartRenewFailAreFencedToo(t *testing.T) {
 	}
 	if err := s.Start(t0, id, epoch, "omen/a"); err != nil {
 		t.Fatalf("Start by the holder: %v", err)
+	}
+}
+
+func TestWorkerOperationsRejectAnExpiredLeaseAtTheBoundary(t *testing.T) {
+	s := open(t)
+	expired := func(name string) (string, uint64) {
+		t.Helper()
+		id := submit(t, s, Submission{Capability: name, Idempotent: true})
+		mustAdmit(t, s, id)
+		epoch, err := s.LeaseAt(t0, id, "worker-a", "node-a", t0, nil)
+		if err != nil {
+			t.Fatalf("lease %s: %v", name, err)
+		}
+		return id, epoch
+	}
+
+	startID, startEpoch := expired("test.start-expired")
+	if err := s.Start(t0, startID, startEpoch, "worker-a"); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("Start at lease_until=now: %v, want ErrLeaseLost", err)
+	}
+	progressID, progressEpoch := expired("test.progress-expired")
+	if err := s.Progress(t0, progressID, progressEpoch, "worker-a", "{}"); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("Progress at lease_until=now: %v, want ErrLeaseLost", err)
+	}
+	commitID, commitEpoch := expired("test.commit-expired")
+	if err := s.Commit(t0, commitID, commitEpoch, "worker-a", []byte("result"), "", nil); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("Commit at lease_until=now: %v, want ErrLeaseLost", err)
+	}
+	failID, failEpoch := expired("test.fail-expired")
+	if err := s.Fail(t0, failID, failEpoch, "worker-a", &fabricv0.Error{Code: "TIMEOUT"}, true, time.Second); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("Fail at lease_until=now: %v, want ErrLeaseLost", err)
+	}
+	blockID, blockEpoch := expired("test.block-expired")
+	if err := s.Block(t0, blockID, blockEpoch, "worker-a", "approval"); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("Block at lease_until=now: %v, want ErrLeaseLost", err)
+	}
+	eventID, eventEpoch := expired("test.event-expired")
+	if err := s.AppendRunEvent(t0, eventID, eventEpoch, "worker-a", "RUN_STARTED", `{}`, "run:1"); !errors.Is(err, ErrLeaseLost) {
+		t.Errorf("AppendRunEvent at lease_until=now: %v, want ErrLeaseLost", err)
+	}
+	renewID, renewEpoch := expired("test.renew-expired")
+	lost, err := s.Renew(t0, "worker-a", []LeaseRef{{TaskID: renewID, Epoch: renewEpoch}}, t0.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Renew at lease_until=now: %v", err)
+	}
+	if len(lost) != 1 || lost[0] != renewID {
+		t.Errorf("Renew at lease_until=now lost=%v, want [%s]", lost, renewID)
+	}
+
+	// Reap uses the same inclusive boundary: an expiry exactly at now is no
+	// longer authority and must be recovered without waiting another tick.
+	reaped, err := s.Reap(t0)
+	if err != nil {
+		t.Fatalf("Reap at equality boundary: %v", err)
+	}
+	if len(reaped) != 7 {
+		t.Fatalf("Reap at equality boundary recovered %d tasks, want 7", len(reaped))
 	}
 }
 
@@ -344,7 +645,7 @@ func TestCompleteCorrectsTheSpendFromActual(t *testing.T) {
 	}
 	run := func(est int64, actual *int64) int64 {
 		id := submit(t, s, Submission{EstCostMicro: est, Idempotent: true})
-		if ok, _, err := s.Spend(t0, "batch", est); err != nil || !ok {
+		if ok, _, err := s.SpendTask(t0, id); err != nil || !ok {
 			t.Fatalf("spend: ok=%v err=%v", ok, err)
 		}
 		mustAdmit(t, s, id)
@@ -373,6 +674,63 @@ func TestCompleteCorrectsTheSpendFromActual(t *testing.T) {
 	if got := run(100, nil); got != 140 {
 		t.Errorf("spent = %d after an unreported cost, want 140: an adapter that reports "+
 			"nothing must leave the estimate standing, not be billed zero", got)
+	}
+	if got := run(0, ptr[int64](25)); got != 165 {
+		t.Errorf("spent = %d after a zero estimate reported an actual of 25, want 165: "+
+			"a zero estimate still belongs to a budget window", got)
+	}
+}
+
+func TestCompleteCostCorrectionSaturatesInsteadOfOverflowingSQLite(t *testing.T) {
+	s := open(t)
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if err := s.SetQueue(Queue{ID: "batch", Weight: 1,
+		BudgetMicro: ptr[int64](maxInt64), BudgetWindowMS: ptr[int64](60_000)}); err != nil {
+		t.Fatal(err)
+	}
+	id := submit(t, s, Submission{EstCostMicro: maxInt64 - 10, Idempotent: true})
+	if ok, _, err := s.SpendTask(t0, id); err != nil || !ok {
+		t.Fatalf("spend: ok=%v err=%v", ok, err)
+	}
+	mustAdmit(t, s, id)
+	epoch, err := s.Lease(t0, id, "omen/a", t0.Add(time.Minute), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := maxInt64
+	if err := s.Commit(t0, id, epoch, "omen/a", nil, "", &actual); err != nil {
+		t.Fatal(err)
+	}
+	if got := spent(t, s, "batch"); got != maxInt64 {
+		t.Fatalf("spent = %d, want saturated max int64", got)
+	}
+}
+
+func TestCompleteNeverCreditsAWindowDifferentFromTheOneCharged(t *testing.T) {
+	s := open(t)
+	if err := s.SetQueue(Queue{ID: "batch", Weight: 1,
+		BudgetMicro: ptr[int64](1000), BudgetWindowMS: ptr[int64](60_000)}); err != nil {
+		t.Fatal(err)
+	}
+	id := submit(t, s, Submission{EstCostMicro: 100, Idempotent: true})
+	if ok, _, err := s.SpendTask(t0, id); err != nil || !ok {
+		t.Fatalf("charge first window: ok=%v err=%v", ok, err)
+	}
+	mustAdmit(t, s, id)
+	epoch, err := s.Lease(t0, id, "omen/a", t0.Add(2*time.Minute), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Roll to a new window and charge unrelated work there.
+	if ok, _, err := s.Spend(t0.Add(61*time.Second), "batch", 10); err != nil || !ok {
+		t.Fatalf("charge second window: ok=%v err=%v", ok, err)
+	}
+	actual := int64(0)
+	if err := s.Commit(t0.Add(62*time.Second), id, epoch, "omen/a", nil, "", &actual); err != nil {
+		t.Fatal(err)
+	}
+	if got := spent(t, s, "batch"); got != 10 {
+		t.Fatalf("new-window spend = %d, want 10; completion credited a window it was never charged in", got)
 	}
 }
 
@@ -631,7 +989,15 @@ func TestOpenAddsAColumnToAnOlderDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	id := submit(t, s, Submission{Idempotent: true})
+	id, _, err := s.Submit(t0, Submission{
+		Queue: "batch", Capability: "test.echo", RequestFP: []byte("fp"),
+		RequestType: "fabric.test.Request", ReplyFP: []byte("reply"),
+		ReplyType: "fabric.test.Reply", ContractFP: []byte("contract"),
+		CapabilityTimeoutMS: 1000, Idempotent: true,
+	})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
 	// Roll the schema back to before §13.2's delegation handle was added.
 	if _, err := s.w.Exec(`ALTER TABLE tasks DROP COLUMN parent`); err != nil {
 		t.Fatalf("drop parent: %v", err)
@@ -762,7 +1128,7 @@ func TestCancelRefundsOnlyWhatWasChargedAndNeverRan(t *testing.T) {
 	}
 	charge := func(id string, est int64) {
 		t.Helper()
-		if ok, _, err := s.Spend(t0, "batch", est); err != nil || !ok {
+		if ok, _, err := s.SpendTask(t0, id); err != nil || !ok {
 			t.Fatalf("spend: ok=%v err=%v", ok, err)
 		}
 		mustAdmit(t, s, id)

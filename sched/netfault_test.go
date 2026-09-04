@@ -191,7 +191,7 @@ func TestAWorkerThatLostTheNetworkCannotCommitWhenItComesBack(t *testing.T) {
 		}
 		seen := false
 		for _, w := range ws {
-			if w.ID == "w1" && !w.LastHeartbeat.Before(back) {
+			if w.ID == testWorkerID("w1") && !w.LastHeartbeat.Before(back) {
 				seen = true
 			}
 		}

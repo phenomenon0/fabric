@@ -2,11 +2,14 @@ package cell_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/bus"
@@ -69,6 +72,71 @@ func TestExpiredHolderStopsServing(t *testing.T) {
 	}
 	if got := ran[1].Load(); got != 1 {
 		t.Fatalf("the live holder ran the handler %d times, want 1", got)
+	}
+}
+
+func TestSpawnRejectsInvalidConfigurationBeforeClaim(t *testing.T) {
+	b := inproc.New()
+	valid := cell.Config{Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: "A"}
+	h := func(context.Context, *fabricv0.Envelope) ([]byte, error) { return nil, nil }
+	for _, tc := range []struct {
+		name string
+		cfg  cell.Config
+		h    cell.Handler
+	}{
+		{"nil bus", cell.Config{KV: b, Cell: "home", Name: "fleet", Owner: "A"}, h},
+		{"nil kv", cell.Config{Bus: b, Cell: "home", Name: "fleet", Owner: "A"}, h},
+		{"nil handler", valid, nil},
+		{"wildcard cell", cell.Config{Bus: b, KV: b, Cell: ">", Name: "fleet", Owner: "A"}, h},
+		{"wildcard name", cell.Config{Bus: b, KV: b, Cell: "home", Name: ">", Owner: "A"}, h},
+		{"wildcard owner", cell.Config{Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: ">"}, h},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := cell.Spawn(t.Context(), tc.cfg, tc.h); err == nil || got != nil {
+				t.Fatalf("Spawn = (%v, %v), want validation error", got, err)
+			}
+		})
+	}
+}
+
+func TestSpawnContextCancellationQuiescesAndReleases(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	handlerDone := make(chan struct{})
+	c, err := cell.Spawn(ctx, cell.Config{
+		Bus: b, KV: b, Cell: "home", Name: "owned", Owner: "A",
+		Now: clk.Now, Interval: time.Hour, Log: quiet(),
+	}, func(ctx context.Context, _ *fabricv0.Envelope) ([]byte, error) {
+		close(entered)
+		<-ctx.Done()
+		close(handlerDone)
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = cell.NewClient(b, "home", "caller").Tell(context.Background(), "owned", &fabricv0.Progress{})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not start")
+	}
+	cancel()
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not cancel the handler")
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not close Cell.Done")
+	}
+	if _, err := cell.Claim(t.Context(), b, bus.KeyCell("home", "owned"), "B", cell.LeaseTTL, clk.Now); err != nil {
+		t.Fatalf("successor claim after context cancellation: %v", err)
 	}
 }
 
@@ -236,6 +304,20 @@ func TestReleaseLetsTheNextClaimInImmediately(t *testing.T) {
 	if err := a.Release(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.Renew(t.Context()); !errors.Is(err, fabric.ErrLeaseLost) {
+		t.Fatalf("Renew after Release = %v, want LEASE_LOST; a released handle must not resurrect its key", err)
+	}
+	e, err := b.Get(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var released bus.CellRecord
+	if err := json.Unmarshal(e.Value, &released); err != nil {
+		t.Fatal(err)
+	}
+	if !released.Until.Before(clk.Now()) {
+		t.Fatalf("released record was renewed until %v, want it expired before %v", released.Until, clk.Now())
+	}
 	bb, err := cell.Claim(t.Context(), b, key, "B", cell.LeaseTTL, clk.Now)
 	if err != nil {
 		t.Fatalf("claim after release = %v, want the key handed over with no wait", err)
@@ -243,6 +325,156 @@ func TestReleaseLetsTheNextClaimInImmediately(t *testing.T) {
 	if bb.Epoch() != a.Epoch()+1 {
 		t.Fatalf("epoch after release = %d, want %d; releasing must hand the key back, not reset the fence",
 			bb.Epoch(), a.Epoch()+1)
+	}
+}
+
+type capturedSub struct{}
+
+func (capturedSub) Unsubscribe() error { return nil }
+
+type capturingBus struct {
+	bus.Bus
+	mu sync.Mutex
+	h  func(bus.Msg)
+}
+
+func (b *capturingBus) Subscribe(_ string, _ string, h func(bus.Msg)) (bus.Sub, error) {
+	b.mu.Lock()
+	b.h = h
+	b.mu.Unlock()
+	return capturedSub{}, nil
+}
+
+// A transport may already have selected a callback when Unsubscribe returns.
+// The callback gate, not the transport, must therefore reject dispatch that
+// reaches serve after Close has handed the lease back.
+func TestCallbackCapturedBeforeCloseCannotRunAfterClose(t *testing.T) {
+	base, clk := inproc.New(), &clock{now: t0}
+	b := &capturingBus{Bus: base}
+	var ran atomic.Int32
+	c, err := cell.Spawn(t.Context(), cell.Config{
+		Bus: b, KV: base, Cell: "home", Name: "fleet", Owner: "A",
+		Interval: time.Hour, Now: clk.Now, Log: quiet(),
+	}, func(context.Context, *fabricv0.Envelope) ([]byte, error) {
+		ran.Add(1)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	captured := b.h
+	b.mu.Unlock()
+	if captured == nil {
+		t.Fatal("Subscribe did not capture the callback")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := proto.Marshal(&fabricv0.Envelope{Id: "late"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured(bus.Msg{Data: payload})
+	if got := ran.Load(); got != 0 {
+		t.Fatalf("captured callback ran %d times after Close, want 0", got)
+	}
+}
+
+// Close keeps renewing and holding authority until an already-running handler
+// has quiesced. Releasing before that point permits the successor and the old
+// side effect to overlap on the same physical controller.
+func TestCloseWaitsForHandlersBeforeReleasingTheLease(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	c, err := cell.Spawn(t.Context(), cell.Config{
+		Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: "A",
+		Interval: time.Millisecond, Now: clk.Now, Log: quiet(),
+	}, func(ctx context.Context, _ *fabricv0.Envelope) ([]byte, error) {
+		close(entered)
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = cell.NewClient(b, "home", "user:test").
+			Ask(context.Background(), "fleet", &fabricv0.Progress{}, 10*time.Second)
+	}()
+	<-entered
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	<-cancelled
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before its handler exited: %v", err)
+	default:
+	}
+	select {
+	case <-c.Done():
+		t.Fatal("Done closed while an old handler still had authority")
+	default:
+	}
+	if _, err := cell.Claim(t.Context(), b, bus.KeyCell("home", "fleet"), "B", cell.LeaseTTL, clk.Now); !errors.Is(err, cell.ErrHeld) {
+		t.Fatalf("successor Claim while Close waits = %v, want ErrHeld", err)
+	}
+	close(release)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cell.Claim(t.Context(), b, bus.KeyCell("home", "fleet"), "B", cell.LeaseTTL, clk.Now); err != nil {
+		t.Fatalf("successor Claim after handler exit = %v", err)
+	}
+}
+
+func TestLeaseLossDoesNotReportDoneUntilOldHandlersExit(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	c, err := cell.Spawn(t.Context(), cell.Config{
+		Bus: b, KV: b, Cell: "home", Name: "fleet", Owner: "A",
+		Interval: time.Millisecond, Now: clk.Now, Log: quiet(),
+	}, func(ctx context.Context, _ *fabricv0.Envelope) ([]byte, error) {
+		close(entered)
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	go func() {
+		_, _ = cell.NewClient(b, "home", "user:test").
+			Ask(context.Background(), "fleet", &fabricv0.Progress{}, 10*time.Second)
+	}()
+	<-entered
+	clk.Advance(cell.LeaseTTL + time.Second)
+	if _, err := cell.Claim(t.Context(), b, bus.KeyCell("home", "fleet"), "B", cell.LeaseTTL, clk.Now); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deposed handler was not cancelled")
+	}
+	select {
+	case <-c.Done():
+		t.Fatal("Done closed while the deposed handler was still running")
+	default:
+	}
+	close(release)
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done did not close after the deposed handler exited")
 	}
 }
 
@@ -364,6 +596,46 @@ func TestRenewKeepsTheLeaseWhenTheReadBackFails(t *testing.T) {
 	}
 	if l.Epoch() != 1 {
 		t.Fatalf("epoch moved to %d; nobody took this lease", l.Epoch())
+	}
+}
+
+// Public Renew is also used by hosts that drive liveness themselves, while a
+// spawned Cell renews from its ticker. Both paths must serialize the CAS and its
+// conflict recovery: concurrent updates against one revision otherwise make a
+// healthy holder report LEASE_LOST or leave its local revision behind the key.
+func TestConcurrentRenewalsShareOneLease(t *testing.T) {
+	b, clk := inproc.New(), &clock{now: t0}
+	l, err := cell.Claim(t.Context(), b, bus.KeyCell("home", "fleet"), "A", cell.LeaseTTL, clk.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 100
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- l.Renew(context.Background())
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Renew = %v; a conflict between this holder's own renewals is not lease loss", err)
+		}
+	}
+	e, err := b.Get(context.Background(), bus.KeyCell("home", "fleet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec bus.CellRecord
+	if err := json.Unmarshal(e.Value, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Owner != "A" || rec.Epoch != l.Epoch() {
+		t.Fatalf("record after concurrent renewals = %+v, lease epoch=%d", rec, l.Epoch())
 	}
 }
 

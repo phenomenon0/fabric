@@ -3,6 +3,7 @@ package worker
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/phenomenon0/fabric/internal/res"
@@ -41,10 +42,22 @@ func NewLedger(total map[string]int64) *Ledger {
 // is refused rather than double-charged: a redelivered Assign must not spend
 // the resource twice.
 func (l *Ledger) Reserve(task string, want map[string]int64) error {
+	return l.reserve(task, task, want)
+}
+
+// reserveAttempt uses the lease epoch as part of the physical reservation's
+// identity. A reaped task may legitimately return to this worker while its old
+// uncooperative handler is still unwinding; the two attempts must be charged
+// separately and the old defer must release only its own charge.
+func (l *Ledger) reserveAttempt(task string, epoch uint64, want map[string]int64) error {
+	return l.reserve(attemptReservation(task, epoch), task, want)
+}
+
+func (l *Ledger) reserve(key, label string, want map[string]int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, dup := l.held[task]; dup {
-		return fmt.Errorf("%w: %s", ErrAlreadyHeld, task)
+	if _, dup := l.held[key]; dup {
+		return fmt.Errorf("%w: %s", ErrAlreadyHeld, label)
 	}
 	if free := l.free(); !res.Fits(free, want) {
 		return fmt.Errorf("%w: want %v, free %v", ErrNoCapacity, want, free)
@@ -53,16 +66,28 @@ func (l *Ledger) Reserve(task string, want map[string]int64) error {
 	for k, v := range want {
 		w[k] = v
 	}
-	l.held[task] = w
+	l.held[key] = w
 	return nil
 }
 
 // Release is idempotent: it is called on completion and again when a lost
 // lease aborts the same task, and those two can race.
 func (l *Ledger) Release(task string) {
+	l.release(task)
+}
+
+func (l *Ledger) releaseAttempt(task string, epoch uint64) {
+	l.release(attemptReservation(task, epoch))
+}
+
+func (l *Ledger) release(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.held, task)
+	delete(l.held, key)
+}
+
+func attemptReservation(task string, epoch uint64) string {
+	return task + "\x00" + strconv.FormatUint(epoch, 10)
 }
 
 func (l *Ledger) Free() map[string]int64 {

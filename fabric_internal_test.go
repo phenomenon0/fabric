@@ -14,6 +14,7 @@ import (
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
+	"google.golang.org/protobuf/proto"
 )
 
 // These two live inside the package because the behaviour they check is
@@ -235,100 +236,66 @@ func TestBlockedTasksCanBeResumedOrRejectedThroughTheAPI(t *testing.T) {
 	}
 }
 
-// Two nodes providing one capability is the normal case (§15.1's mac and omen
-// both serve llm.generate), and they can disagree about two things Submit reads
-// off the advert. Neither disagreement may be resolved by whichever worker_id
-// sorted first.
-//
-// Risk resolves to the strictest claim: §14's gate is what stops a side effect
-// nobody wanted, and one provider saying "this is destructive" is evidence that
-// the others' silence is wrong. It resolves as a verdict and not as a swapped
-// capability, because a provider is only entitled to classify the danger — the
-// reservation the quota is charged, the price the budget spends and the timeout
-// still have to be the ones the returned provider published, and only
-// request_fp is guaranteed equal between the two.
-//
-// request_fp does not resolve at all. A task row carries exactly one, and
-// placement refuses every candidate that does not match it — so a task
-// submitted against two disagreeing schemas can only ever run on whichever node
-// happened to be read first, and is refused by the other forever. Saying so at
-// Submit is the only answer that does not leave work eligible for nobody.
+// Two nodes providing one capability are interchangeable only when every part
+// of the callable contract agrees. Choosing request/reply schemas, retryability,
+// timeout, price, or safety policy by worker-id order changes the meaning of a
+// durable task when it is retried on another node. Attrs and Requires are the
+// deliberate exceptions: they describe an instance and placement freezes the
+// selected instance's values separately.
 func TestOneCapabilityFromTwoDisagreeingProviders(t *testing.T) {
-	f := openInternal(t, Capability{Name: "unused"}, nil)
-
-	// Written in both worker_id orders, because the whole failure mode is a
-	// merge that reads the first provider against itself: the risk verdict and
-	// the schema refusal have to come out the same either way.
-	for _, order := range [][2]string{{"a-node", "b-node"}, {"b-node", "a-node"}} {
-		t.Run(order[0]+"-first", func(t *testing.T) {
-			for _, id := range order {
-				if err := f.st.DeleteWorker(id); err != nil {
-					t.Fatalf("delete %s: %v", id, err)
-				}
-			}
-			// The safe-looking one is written first in each order, and it is
-			// the one whose classification must not win.
-			// The two differ in price as well as in risk, because that is the
-			// half of the merge that must NOT move: a provider is entitled to
-			// classify the danger, not to dictate what the work reserves or
-			// costs.
-			plain := &fabricv0.Capability{
-				Name: "fs.write", RequestFp: []byte("v1"), ReplyFp: []byte("r"),
-				Cost: &fabricv0.Cost{PerCallMicro: 11},
-			}
-			dangerous := &fabricv0.Capability{
-				Name: "fs.write", RequestFp: []byte("v1"), ReplyFp: []byte("r"),
-				Risk: string(RiskDangerous),
-				Cost: &fabricv0.Cost{PerCallMicro: 22},
-			}
-			caps := map[string]*fabricv0.Capability{order[0]: plain, order[1]: dangerous}
-			for _, id := range order {
-				if err := f.st.UpsertWorker(f.cfg.Now(), &fabricv0.Advert{
-					WorkerId: id, Node: id, Caps: []*fabricv0.Capability{caps[id]},
-				}); err != nil {
-					t.Fatalf("upsert %s: %v", id, err)
-				}
-			}
-			got, gated, err := f.capability("fs.write", nil)
-			if err != nil {
-				t.Fatalf("capability: %v", err)
-			}
-			if !gated {
-				t.Errorf("gated = false with %s read first, want true: an approval gate "+
-					"decided by worker_id order is not a gate", order[0])
-			}
-			// And the capability itself is still whichever provider was read
-			// first — worker_id order, a disclosed ceiling — not the one that
-			// shouted loudest. Workers() is ordered by worker_id, so that is
-			// a-node in both runs; what must not happen is a-node's price being
-			// replaced by b-node's because b-node called the verb dangerous.
-			if want := caps["a-node"].GetCost().GetPerCallMicro(); got.GetCost().GetPerCallMicro() != want {
-				t.Errorf("capability price = %d, want %d: the merge is the verdict, not the "+
-					"whole advert — a provider that classifies a verb as destructive must not "+
-					"thereby dictate what the queue reserves and the budget spends",
-					got.GetCost().GetPerCallMicro(), want)
-			}
-
-			// Now the schemas disagree. This is the case the old merge could
-			// not see: it compared the merged capability's fingerprint against
-			// the one it had just merged in, which for the stricter provider is
-			// the same pointer and always equal.
-			dangerous.RequestFp = []byte("v2")
+	// This test reads f.capability against adverts it upserts directly, so the
+	// registered capability is only there to open the fabric. It still needs a
+	// handler: an advert with nothing behind it is what ProvideAll refuses.
+	f := openInternal(t, Capability{Name: "unused"},
+		func(context.Context, *fabricv0.Envelope) (*fabricv0.Envelope, error) { return nil, nil })
+	base := &fabricv0.Capability{
+		Name: "fs.write", RequestFp: []byte("request"), ReplyFp: []byte("reply"),
+		RequestType: "example.Request", ReplyType: "example.Reply", Idempotent: true,
+		Risk: string(RiskLowWrite), SideEffect: string(SideEffectPersistent), TimeoutMs: 1000,
+		Cost:  &fabricv0.Cost{PerCallMicro: 11, PerUnitMicro: 2, Unit: "item"},
+		Attrs: map[string]string{"node": "a"}, Requires: &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 1}},
+	}
+	other := proto.Clone(base).(*fabricv0.Capability)
+	other.Attrs = map[string]string{"node": "b"}
+	other.Requires = &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 2}}
+	upsert := func(tb testing.TB, a, b *fabricv0.Capability) {
+		tb.Helper()
+		for id, cap := range map[string]*fabricv0.Capability{"a-node": a, "b-node": b} {
 			if err := f.st.UpsertWorker(f.cfg.Now(), &fabricv0.Advert{
-				WorkerId: order[1], Node: order[1], Caps: []*fabricv0.Capability{dangerous},
+				WorkerId: id + ".boot", Node: id, BootId: "boot", Caps: []*fabricv0.Capability{cap},
 			}); err != nil {
-				t.Fatalf("upsert: %v", err)
+				tb.Fatalf("upsert %s: %v", id, err)
 			}
-			_, _, err = f.capability("fs.write", nil)
+		}
+	}
+	upsert(t, base, other)
+	if _, _, err := f.capability("fs.write", nil); err != nil {
+		t.Fatalf("instance attrs/requires disagreement = %v, want providers to remain interchangeable", err)
+	}
+
+	cases := map[string]func(*fabricv0.Capability){
+		"request schema": func(c *fabricv0.Capability) { c.RequestFp = []byte("other") },
+		"reply schema":   func(c *fabricv0.Capability) { c.ReplyFp = []byte("other") },
+		"request type":   func(c *fabricv0.Capability) { c.RequestType = "other.Request" },
+		"reply type":     func(c *fabricv0.Capability) { c.ReplyType = "other.Reply" },
+		"idempotence":    func(c *fabricv0.Capability) { c.Idempotent = false },
+		"risk":           func(c *fabricv0.Capability) { c.Risk = string(RiskDangerous) },
+		"side effect":    func(c *fabricv0.Capability) { c.SideEffect = string(SideEffectDestructive) },
+		"timeout":        func(c *fabricv0.Capability) { c.TimeoutMs++ },
+		"price":          func(c *fabricv0.Capability) { c.Cost.PerCallMicro++ },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			changed := proto.Clone(other).(*fabricv0.Capability)
+			mutate(changed)
+			upsert(t, base, changed)
+			_, _, err := f.capability("fs.write", nil)
 			var e *Error
 			if !errorAs(err, &e) || e.Code != ErrSchemaMismatch.Code {
-				t.Fatalf("capability with two request schemas = %v, want SCHEMA_MISMATCH: "+
-					"one task row carries one request_fp, and the other provider would "+
-					"refuse every placement of it", err)
+				t.Fatalf("provider disagreement = %v, want SCHEMA_MISMATCH", err)
 			}
 			if !strings.Contains(e.Message, "fabric.Attr") {
-				t.Errorf("refusal = %q; it has to name the way out, which is constraining "+
-					"the choice with an attr", e.Message)
+				t.Errorf("refusal = %q; want the way to constrain provider choice", e.Message)
 			}
 		})
 	}

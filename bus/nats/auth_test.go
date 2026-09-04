@@ -1,6 +1,7 @@
 package nats_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	jwt "github.com/nats-io/jwt/v2"
 	natsgo "github.com/nats-io/nats.go"
 
 	"github.com/phenomenon0/fabric/bus"
@@ -132,6 +134,20 @@ func TestEmbedAuthEnforcesPerWorkerLanes(t *testing.T) {
 	}
 	assertQuiet(t, viol, "B's own lane must not raise a violation")
 
+	// Publish-only means publish-only. If B can also subscribe its own op lane,
+	// it can race the coordinator's queue subscriber and forge the first reply to
+	// START, RENEW or COMPLETE; the coordinator's body/subject identity check
+	// cannot distinguish that self-reply from a legitimate request path.
+	for _, op := range []string{"start", "renew", "progress", "complete", "runappend", "runread", "block"} {
+		if _, err := ncB.Subscribe(bus.SubjTaskOp("home", op, "B"), func(*natsgo.Msg) {}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ncB.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		expectViolation(t, viol, "subscribe own "+op+" request lane")
+	}
+
 	// Negative control: B2 minted with the any-lane shape (per-worker publish
 	// permission removed) CAN publish the forged lane — the server allows it.
 	viol2 := make(chan error, 8)
@@ -151,6 +167,173 @@ func TestEmbedAuthEnforcesPerWorkerLanes(t *testing.T) {
 	}
 	assertQuiet(t, viol2, "any-lane creds must be allowed to publish the forged lane "+
 		"(the gate's negative control: without the per-worker permission the forge lands)")
+}
+
+// TestWorkerCredentialsArePrivateBySubject proves the two easy-to-miss
+// authority boundaries in a real NATS server: a worker has only the command
+// capability it was enrolled for, and request replies use the server's
+// response permission rather than a shared inbox publish/subscribe wildcard.
+func TestWorkerCredentialsArePrivateBySubject(t *testing.T) {
+	a, err := enroll.NewAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordCred := mustMint(t, a, "coordinator", enroll.CoordinatorPermissions("home"))
+	b, err := natsbus.Open(t.Context(), natsbus.Config{
+		Cell: "home", Host: "127.0.0.1", Port: -1, StoreDir: t.TempDir(),
+		Creds: writeCreds(t, coordCred), ServerAuth: a.ServerAuth(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	workerCred := mustMint(t, a, "workerA", enroll.WorkerPermissions("home", "nodeA", "workerA", "probe.echo"))
+	viol := make(chan error, 16)
+	nc, err := natsgo.Connect(b.URL(),
+		natsgo.UserCredentials(writeCreds(t, workerCred)),
+		natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, e error) { viol <- e }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	if _, err := nc.Subscribe("fabric.home.cmd.probe.echo", func(m *natsgo.Msg) { _ = m.Respond([]byte("ok")) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	assertQuiet(t, viol, "enrolled capability subscription")
+
+	// This connection uses the exact inbox prefix included in its user JWT.
+	// Its request gets a response despite the worker having no _INBOX publish
+	// permission, which is NATS' one-shot response grant doing its job.
+	coord, err := natsgo.Connect(b.URL(),
+		natsgo.UserCredentials(writeCreds(t, coordCred)),
+		natsgo.CustomInboxPrefix(inboxPrefix(t, coordCred)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(coord.Close)
+	msg, err := coord.Request("fabric.home.cmd.probe.echo", nil, 2*time.Second)
+	if err != nil || string(msg.Data) != "ok" {
+		t.Fatalf("per-user response = %q, %v; want ok", msg.Data, err)
+	}
+
+	for _, subject := range []string{
+		"fabric.home.cmd.secret.read",
+		"fabric.home.cmd.>",
+		inboxPrefix(t, coordCred) + ".>",
+		"_INBOX.>",
+	} {
+		if _, err := nc.Subscribe(subject, func(*natsgo.Msg) {}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		expectViolation(t, viol, "foreign command or inbox subscribe")
+	}
+
+	// A response grant does not make a worker a publisher into arbitrary
+	// reply subjects, even another enrolled user's private tree.
+	if err := nc.Publish(inboxPrefix(t, coordCred)+".forged", []byte("forged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	expectViolation(t, viol, "forged reply publish")
+
+	// These are the bounded JetStream paths a worker is allowed to use. A
+	// malformed consumer request may be rejected by JetStream, but it must not
+	// be rejected by NATS authorization; the ACK lane is likewise publishable.
+	for _, subject := range []string{
+		"$JS.ACK.KV_FABRIC_CELLS.watch.1.1.1.1.1",
+		"$JS.API.CONSUMER.CREATE.KV_FABRIC_CELLS.watch.$KV.FABRIC_CELLS.fabric.home.cell.coord.home",
+		"$JS.API.CONSUMER.CREATE.OBJ_FABRIC_OBJECTS.fetch.$O.FABRIC_OBJECTS.C.nuid",
+	} {
+		if err := nc.Publish(subject, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		assertQuiet(t, viol, "allowed JetStream operation "+subject)
+	}
+	// What the deny-list shape forbids, and what it does not. "$JS.API.>" plus
+	// enroll.denyJetStreamAdmin is deliberately not the narrowest grant that
+	// boots a worker: an enumerated read allow-list is narrower, and it was
+	// tried here. It boots a worker fine and then refuses the ack of a durable
+	// consumer on a §11 stream, whose name is generated and so cannot appear in
+	// any static list — the under-coverage §9.4 already shipped once.
+	//
+	// So the line drawn is by verb, not by stream: a worker cannot destroy or
+	// redefine state, and can read and consume within the account. Reading
+	// FABRIC_WORKERS is therefore reachable by an enrolled worker, and is
+	// accepted: it holds the adverts every worker publishes to it anyway.
+	// Integrity is the property this list defends, not confidentiality.
+	for _, subject := range []string{
+		"$JS.API.STREAM.DELETE.KV_FABRIC_CELLS",
+		"$JS.API.STREAM.PURGE.KV_FABRIC_CELLS",
+		"$JS.API.STREAM.PURGE.OBJ_FABRIC_OBJECTS",
+		"$JS.API.STREAM.CREATE.KV_FABRIC_CELLS",
+		"$JS.API.STREAM.UPDATE.OBJ_FABRIC_OBJECTS",
+		"$JS.API.STREAM.MSG.DELETE.KV_FABRIC_CELLS",
+		"$JS.API.ACCOUNT.PURGE.$G",
+		"$KV.FABRIC_CELLS.fabric.home.coord.home",
+		"$O.OTHER_BUCKET.C.chunk",
+	} {
+		if err := nc.Publish(subject, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		expectViolation(t, viol, "destructive/admin publish")
+	}
+
+	// Finally bind through the fabric transport, not just raw NATS. This
+	// exercises the Stream.INFO, KV get/watch consumer, and object-store paths
+	// a worker actually uses, on the credential it actually holds.
+	workerBus, err := natsbus.Open(context.Background(), natsbus.Config{Cell: "home", URL: b.URL(), Creds: writeCreds(t, workerCred)})
+	if err != nil {
+		t.Fatalf("worker opens bounded JetStream resources: %v", err)
+	}
+	t.Cleanup(func() { workerBus.Close() })
+	if _, err := workerBus.Get(context.Background(), "fabric.home.cell.coord.home"); err != nil && !strings.Contains(err.Error(), "key not found") {
+		t.Fatalf("worker reads bounded cells KV: %v", err)
+	}
+	watch, err := workerBus.Watch("fabric.home.cell.", func(string, []byte, bool) {})
+	if err != nil {
+		t.Fatalf("worker watches bounded cells KV: %v", err)
+	}
+	t.Cleanup(func() { watch.Unsubscribe() })
+	if err := workerBus.PutObject(context.Background(), "private-boundary-test", strings.NewReader("value")); err != nil {
+		t.Fatalf("worker writes the fixed object store: %v", err)
+	}
+	r, err := workerBus.GetObject(context.Background(), "private-boundary-test")
+	if err != nil {
+		t.Fatalf("worker reads an object through the constrained chunk consumer: %v", err)
+	}
+	got, err := io.ReadAll(r)
+	if closeErr := r.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil || string(got) != "value" {
+		t.Fatalf("worker object read = %q, %v; want value", got, err)
+	}
+}
+
+func inboxPrefix(t *testing.T, c *enroll.Creds) string {
+	t.Helper()
+	uc, err := jwt.DecodeUserClaims(c.UserJWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "_INBOX." + uc.Subject
 }
 
 func mustMint(t *testing.T, a *enroll.Authority, name string, p enroll.Permissions) *enroll.Creds {

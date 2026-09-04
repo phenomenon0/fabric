@@ -66,7 +66,7 @@ func coordFence(t *testing.T, wrap func(*inproc.Bus) fenceBus) {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	done := make(chan string, 4)
 	w := New(Config{
-		Bus: b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+		Bus: b, Cell: "home", ID: "omen.boot", Node: "omen", BootID: "boot",
 		Total: oneCPU, MaxConcurrency: 1, Log: quiet,
 		OnDone: func(task string, err error) { done <- task },
 	})
@@ -130,7 +130,7 @@ func fenceRig(t *testing.T, b fenceBus) func(task, capability string, coordEpoch
 	t.Helper()
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	w := New(Config{
-		Bus: b, Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+		Bus: b, Cell: "home", ID: "omen.boot", Node: "omen", BootID: "boot",
 		Total: oneCPU, MaxConcurrency: 1, Log: quiet,
 	})
 	if err := w.Register(&fabricv0.Capability{
@@ -257,7 +257,7 @@ func TestServeRefusesToComeUpWithoutTheCoordEpoch(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := New(Config{
-				Bus: c.wrap(inproc.New()), Cell: "home", ID: "omen/boot", Node: "omen", BootID: "boot",
+				Bus: c.wrap(inproc.New()), Cell: "home", ID: "omen.boot", Node: "omen", BootID: "boot",
 				Total: oneCPU, MaxConcurrency: 1,
 				Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 			})

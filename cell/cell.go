@@ -50,6 +50,11 @@ const (
 	RenewEvery = 10 * time.Second
 )
 
+// releaseTimeout keeps best-effort lease hand-back from turning shutdown into
+// an unbounded wait when the KV transport is unreachable. It is a variable so
+// the timeout path can be tested without sleeping for seconds.
+var releaseTimeout = 5 * time.Second
+
 // ErrHeld says someone else holds the lease and it has not expired.
 //
 // It is not a §4.2 code because it never crosses the wire: §13 rule 1 says
@@ -67,10 +72,17 @@ type Lease struct {
 	ttl   time.Duration
 	now   func() time.Time
 
-	mu    sync.Mutex
-	epoch uint64
-	rev   uint64
-	until time.Time
+	mu sync.Mutex
+	// renewMu serializes every CAS renewal, including the public Renew method
+	// and the Cell's automatic loop. Without it two callers can both read the
+	// same revision, one can advance the key, and the other's conflict path can
+	// race the follow-up read/adopt with a third renewal and incorrectly report
+	// LEASE_LOST (or overwrite a newer until value).
+	renewMu  sync.Mutex
+	epoch    uint64
+	rev      uint64
+	until    time.Time
+	released bool
 }
 
 // Claim takes the lease at key, or reports ErrHeld.
@@ -177,6 +189,21 @@ func (l *Lease) Until() time.Time {
 // revision the server actually has and write once more. Only an owner or epoch
 // that has moved is a takeover.
 func (l *Lease) Renew(ctx context.Context) error {
+	l.renewMu.Lock()
+	defer l.renewMu.Unlock()
+	l.mu.Lock()
+	released := l.released
+	expired := !l.now().Before(l.until)
+	if expired {
+		// Once this handle observes a lapse it is terminal. Continuing at the
+		// same epoch would resurrect a fencing token whose authority had a gap;
+		// the owner must Claim again and receive the next epoch.
+		l.released = true
+	}
+	l.mu.Unlock()
+	if released || expired {
+		return l.lost()
+	}
 	if err := l.update(ctx); !errors.Is(err, bus.ErrConflict) {
 		return err
 	}
@@ -233,8 +260,11 @@ func (l *Lease) lost() error {
 // believes it has.
 func (l *Lease) update(ctx context.Context) error {
 	l.mu.Lock()
-	epoch, rev := l.epoch, l.rev
+	epoch, rev, released := l.epoch, l.rev, l.released
 	l.mu.Unlock()
+	if released {
+		return l.lost()
+	}
 	val, until := l.encode(epoch)
 	next, err := l.kv.Update(ctx, l.key, val, rev)
 	if err != nil {
@@ -257,21 +287,45 @@ func (l *Lease) update(ctx context.Context) error {
 // Claim still reads it and writes prev+1. A lost CAS means somebody already took
 // the key, which is the outcome this call was asking for anyway.
 func (l *Lease) Release(ctx context.Context) error {
+	l.renewMu.Lock()
+	defer l.renewMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
 	l.mu.Lock()
+	if l.released {
+		l.mu.Unlock()
+		return nil
+	}
 	epoch, rev := l.epoch, l.rev
 	l.mu.Unlock()
-	past, err := json.Marshal(bus.CellRecord{Owner: l.owner, Epoch: epoch, Until: l.now().Add(-time.Second)})
+	until := l.now().Add(-time.Second)
+	past, err := json.Marshal(bus.CellRecord{Owner: l.owner, Epoch: epoch, Until: until})
 	if err != nil {
 		return err
 	}
-	if _, err := l.kv.Update(ctx, l.key, past, rev); err != nil && !errors.Is(err, bus.ErrConflict) {
+	next, err := l.kv.Update(ctx, l.key, past, rev)
+	if err != nil && !errors.Is(err, bus.ErrConflict) {
 		return err
 	}
+	// Release is a terminal operation for this Lease object. On a successful
+	// write retain the revision and expired timestamp locally; on conflict the
+	// record has already moved, which is terminal just the same. In either case
+	// a later Renew must not read back our expired record and resurrect it.
+	l.mu.Lock()
+	l.released = true
+	l.until = until
+	if err == nil {
+		l.rev = next
+	}
+	l.mu.Unlock()
 	return nil
 }
 
 // Handler runs one message. Only one runs at a time (§13's single writer), so
-// the state it closes over needs no lock of its own.
+// the state it closes over needs no lock of its own. A handler must not call
+// its own Cell.Close synchronously: Close is a quiescence barrier and therefore
+// waits for that handler. Signal the owning goroutine (or start Close in a new
+// goroutine) when a handler decides the cell should stop.
 type Handler func(ctx context.Context, req *fabricv0.Envelope) ([]byte, error)
 
 type Config struct {
@@ -289,17 +343,20 @@ type Config struct {
 
 // Cell is a spawned mailbox: the lease, the subscription, and the renew loop.
 type Cell struct {
-	cfg  Config
-	l    *Lease
-	sub  bus.Sub
-	h    Handler
-	log  *slog.Logger
-	stop context.CancelFunc
-	done chan struct{}
+	cfg          Config
+	l            *Lease
+	sub          bus.Sub
+	h            Handler
+	log          *slog.Logger
+	stopHandlers context.CancelFunc
+	stopRenew    context.CancelFunc
+	done         chan struct{}
+	loopDone     chan struct{}
 
 	// err is why the renew loop stopped, read through Err after Done closes.
-	errMu sync.Mutex
-	err   error
+	errMu    sync.Mutex
+	err      error
+	closeErr error
 
 	// ctx is what every handler runs under. It is cancelled when the lease is
 	// lost and when the Cell is closed, for the reason §13 gives for having an
@@ -308,6 +365,15 @@ type Cell struct {
 	// reply only catches the answer — the handler's own writes to the device
 	// keep going unless something stops them.
 	hctx context.Context
+
+	// life gates callback admission against shutdown. Add happens while life is
+	// held and shutdown sets closing while holding the same lock, so Wait can
+	// never race a late Add selected by the transport before Unsubscribe.
+	life      sync.Mutex
+	closing   bool
+	callbacks sync.WaitGroup
+	quiesce   sync.Once
+	finish    sync.Once
 
 	// write serialises handler calls. It is what "single writer" means in one
 	// process: NATS delivers on its own goroutines, so without it two messages
@@ -325,6 +391,12 @@ type Cell struct {
 // and a cadence, and neither the coordinator lease nor phase 2's tests have
 // state to lose. Add both when a Cell holds something a restart must not drop.
 func Spawn(ctx context.Context, cfg Config, h Handler) (*Cell, error) {
+	if cfg.Bus == nil || cfg.KV == nil {
+		return nil, errors.New("fabric/cell: Bus and KV are required")
+	}
+	if h == nil {
+		return nil, errors.New("fabric/cell: nil Handler")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -336,6 +408,13 @@ func Spawn(ctx context.Context, cfg Config, h Handler) (*Cell, error) {
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = RenewEvery
+	}
+	for _, token := range []struct{ what, value string }{
+		{"cell", cfg.Cell}, {"cell name", cfg.Name}, {"cell owner", cfg.Owner},
+	} {
+		if err := bus.CheckToken(token.what, token.value); err != nil {
+			return nil, fmt.Errorf("fabric/cell: %w", err)
+		}
 	}
 	// coord.<cell> is §13.1's reserved name: it is the key fabricd holds its
 	// leadership on, in the same bucket under the same CAS rule, so a Cell
@@ -349,8 +428,11 @@ func Spawn(ctx context.Context, cfg Config, h Handler) (*Cell, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Cell{cfg: cfg, l: l, h: h, log: cfg.Log, done: make(chan struct{})}
-	c.hctx, c.stop = context.WithCancel(context.WithoutCancel(ctx))
+	c := &Cell{cfg: cfg, l: l, h: h, log: cfg.Log, done: make(chan struct{}), loopDone: make(chan struct{})}
+	base := context.WithoutCancel(ctx)
+	c.hctx, c.stopHandlers = context.WithCancel(base)
+	renewCtx, stopRenew := context.WithCancel(base)
+	c.stopRenew = stopRenew
 	sub, err := cfg.Bus.Subscribe(bus.SubjCell(cfg.Cell, cfg.Name), "", c.serve)
 	if err != nil {
 		// Hand the lease back rather than sitting on it. FABRIC_CELLS has no
@@ -358,12 +440,26 @@ func Spawn(ctx context.Context, cfg Config, h Handler) (*Cell, error) {
 		// refuses every other claimant for a full TTL while nobody is serving
 		// the mailbox — a transient subscribe failure would become a 30 s
 		// outage of the cell.
-		c.stop()
+		c.stopHandlers()
+		c.stopRenew()
 		c.release(ctx)
 		return nil, err
 	}
 	c.sub = sub
-	go c.renewLoop(c.hctx, cfg.Interval)
+	go c.renewLoop(renewCtx, cfg.Interval)
+	// The caller context owns the spawned cell just as it owns Worker.Serve and
+	// Coordinator.Start. Close, rather than direct cancellation, preserves the
+	// quiescence rule: the lease keeps renewing until selected callbacks have
+	// stopped, then it is handed back.
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = c.Close()
+			case <-c.done:
+			}
+		}()
+	}
 	return c, nil
 }
 
@@ -375,9 +471,17 @@ func (c *Cell) release(ctx context.Context) {
 	}
 }
 
-func (c *Cell) Epoch() uint64                   { return c.l.Epoch() }
-func (c *Cell) Renew(ctx context.Context) error { return c.l.Renew(ctx) }
-func (c *Cell) Name() string                    { return c.cfg.Name }
+func (c *Cell) Epoch() uint64 { return c.l.Epoch() }
+func (c *Cell) Renew(ctx context.Context) error {
+	c.life.Lock()
+	closing := c.closing
+	c.life.Unlock()
+	if closing {
+		return c.l.lost()
+	}
+	return c.l.Renew(ctx)
+}
+func (c *Cell) Name() string { return c.cfg.Name }
 
 // Done closes when this holder stops serving, and Err says why. §13 rule 1's
 // "losers watch and retry" needs a way to *become* a loser that the owner can
@@ -392,7 +496,7 @@ func (c *Cell) Err() error {
 }
 
 func (c *Cell) renewLoop(ctx context.Context, every time.Duration) {
-	defer close(c.done)
+	defer close(c.loopDone)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -421,8 +525,8 @@ func (c *Cell) renewLoop(ctx context.Context, every time.Duration) {
 			c.errMu.Lock()
 			c.err = err
 			c.errMu.Unlock()
-			_ = c.sub.Unsubscribe()
-			c.stop()
+			c.quiesceCallbacks()
+			c.finishShutdown(false)
 			return
 		}
 	}
@@ -436,19 +540,70 @@ func (c *Cell) renewLoop(ctx context.Context, every time.Duration) {
 // renew loop stopped because somebody else holds the key, and writing an
 // expired `until` over their record is not this holder's to do.
 func (c *Cell) Close() error {
-	if c.stop != nil {
-		c.stop()
-		<-c.done
+	// Stop accepting work and wait for every callback already selected by the
+	// transport while the lease is still renewed. Releasing first would let a
+	// successor claim the same device while an uncooperative old handler was
+	// still performing side effects.
+	c.quiesceCallbacks()
+	if c.stopRenew != nil {
+		c.stopRenew()
+		<-c.loopDone
 	}
-	err := c.sub.Unsubscribe()
-	if c.Err() == nil {
-		c.release(context.Background())
-	}
+	c.finishShutdown(c.Err() == nil)
+	<-c.done
+	c.errMu.Lock()
+	err := c.closeErr
+	c.errMu.Unlock()
 	return err
+}
+
+func (c *Cell) quiesceCallbacks() {
+	c.quiesce.Do(func() {
+		c.life.Lock()
+		c.closing = true
+		c.life.Unlock()
+		err := c.sub.Unsubscribe()
+		if c.stopHandlers != nil {
+			c.stopHandlers()
+		}
+		c.callbacks.Wait()
+		c.errMu.Lock()
+		c.closeErr = err
+		c.errMu.Unlock()
+	})
+}
+
+func (c *Cell) finishShutdown(release bool) {
+	c.finish.Do(func() {
+		if release {
+			c.release(context.Background())
+		}
+		close(c.done)
+	})
+}
+
+func (c *Cell) beginCallback() bool {
+	c.life.Lock()
+	defer c.life.Unlock()
+	if c.closing {
+		return false
+	}
+	c.callbacks.Add(1)
+	return true
+}
+
+func (c *Cell) isClosing() bool {
+	c.life.Lock()
+	defer c.life.Unlock()
+	return c.closing
 }
 
 // serve runs one message and replies with the epoch it ran under.
 func (c *Cell) serve(m bus.Msg) {
+	if !c.beginCallback() {
+		return
+	}
+	defer c.callbacks.Done()
 	var env fabricv0.Envelope
 	if err := proto.Unmarshal(m.Data, &env); err != nil {
 		c.reply(m, "", &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}, nil)
@@ -461,7 +616,7 @@ func (c *Cell) serve(m bus.Msg) {
 	// Invariant IV, and the `viznode-fleet-smoke` incident exactly. The renew
 	// loop is the fast path out; this is the one that does not depend on a
 	// renew having been attempted.
-	if !c.cfg.Now().Before(c.l.Until()) {
+	if c.isClosing() || !c.cfg.Now().Before(c.l.Until()) {
 		// Dropped, not answered. Every subscriber on this subject gets every
 		// message, so a reply from here races the live holder's — and it is the
 		// faster one, because it skips the handler. Answering LEASE_LOST would
@@ -474,8 +629,28 @@ func (c *Cell) serve(m bus.Msg) {
 		return
 	}
 	c.write.Lock()
+	// A queued callback can pass the fast expiry check above and then wait for
+	// the single-writer lock while the lease expires. Re-check after acquiring
+	// serialization: executing it now would perform a side effect after a
+	// successor has taken the cell, even though this holder's renew loop has not
+	// observed the takeover yet. A stale invocation is suppressed without a
+	// reply, matching the pre-lock expiry path and allowing the live holder to
+	// answer a request on transports that fan out to both subscribers.
+	if c.isClosing() || !c.cfg.Now().Before(c.l.Until()) {
+		c.write.Unlock()
+		c.log.Warn("fabric/cell: dropping a queued message on an expired lease",
+			"cell", c.cfg.Name, "epoch", c.Epoch(), "until", c.l.Until())
+		return
+	}
 	out, err := c.h(c.hctx, &env)
 	c.write.Unlock()
+	// Shutdown may have begun while the handler was running. The lease remains
+	// held until this callback returns, but a caller closing the holder has
+	// withdrawn its authority to answer; a deposed holder's stale reply must
+	// likewise not race its successor.
+	if c.isClosing() || !c.cfg.Now().Before(c.l.Until()) {
+		return
+	}
 	if err != nil {
 		c.reply(m, env.GetId(), errProto(err), nil)
 		return

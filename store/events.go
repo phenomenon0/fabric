@@ -3,10 +3,39 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/oklog/ulid/v2"
+
+	"github.com/phenomenon0/fabric/internal/journal"
+)
+
+// EventPage is a bounded journal read. NextSeq is the continuation cursor;
+// callers that need more rows pass it back as afterSeq. Events deliberately
+// remain append-only: retention must never delete finalized rows that another
+// projection still derives state from.
+type EventPage struct {
+	Events  []Event
+	NextSeq uint64
+	More    bool
+}
+
+const (
+	DefaultEventPageLimit  = 256
+	MaxEventPageLimit      = 1024
+	DefaultEventPageBytes  = 1 << 20
+	MaxEventTypeBytes      = journal.MaxTypeBytes
+	MaxEventDedupeKeyBytes = journal.MaxDedupeKeyBytes
+	// MaxEventPayloadBytes protects the durable journal itself; bulk content
+	// belongs in the CAS, not a SQLite event row.
+	MaxEventPayloadBytes = journal.MaxPayloadBytes
+)
+
+var (
+	ErrEventPayloadTooLarge = journal.ErrPayloadTooLarge
+	ErrEventMetadataInvalid = journal.ErrInvalidMetadata
 )
 
 // NewID mints a task id. ULID, not AUTOINCREMENT: it is sortable by submission
@@ -32,6 +61,9 @@ type Event struct {
 // agentd's idx_events_dedupe, which is what lets an approval or a completion be
 // re-delivered without doubling the journal.
 func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payload, dedupeKey string) error {
+	if err := journal.Validate(typ, payload, dedupeKey); err != nil {
+		return fmt.Errorf("task %s event %q: %w", id, typ, err)
+	}
 	_, err := tx.Exec(`INSERT INTO task_events (task_id, seq, ts, epoch, type, payload_json, dedupe_key)
 		SELECT ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?, ? FROM task_events WHERE task_id=?
 		ON CONFLICT DO NOTHING`,
@@ -90,6 +122,57 @@ func (s *Store) Events(id string, afterSeq uint64) ([]Event, error) {
 	return out, rows.Err()
 }
 
+// EventsPage is the bounded alternative to Events. It avoids materializing a
+// whole long-lived run journal and gives callers an explicit continuation
+// cursor. Existing Events is retained for source compatibility with operator
+// code that intentionally asks for a complete historical audit.
+func (s *Store) EventsPage(id string, afterSeq uint64, limit, maxBytes int) (EventPage, error) {
+	if limit <= 0 {
+		limit = DefaultEventPageLimit
+	}
+	if limit > MaxEventPageLimit {
+		limit = MaxEventPageLimit
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultEventPageBytes
+	}
+	rows, err := s.r.Query(`SELECT task_id, seq, ts, epoch, type, COALESCE(payload_json,''), COALESCE(dedupe_key,'')
+		FROM task_events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?`, id, afterSeq, limit+1)
+	if err != nil {
+		return EventPage{}, err
+	}
+	defer rows.Close()
+	page := EventPage{Events: make([]Event, 0, limit)}
+	used := 0
+	for rows.Next() {
+		var e Event
+		var ts int64
+		if err := rows.Scan(&e.TaskID, &e.Seq, &ts, &e.Epoch, &e.Type, &e.Payload, &e.DedupeKey); err != nil {
+			return EventPage{}, err
+		}
+		e.At = time.UnixMilli(ts)
+		if len(page.Events) == limit {
+			page.More = true
+			break
+		}
+		rowBytes := len(e.Type) + len(e.Payload) + len(e.DedupeKey) + 64
+		if rowBytes > maxBytes && len(page.Events) == 0 {
+			return EventPage{}, fmt.Errorf("task %s seq %d: %w", id, e.Seq, ErrEventPayloadTooLarge)
+		}
+		if used+rowBytes > maxBytes {
+			page.More = true
+			break
+		}
+		used += rowBytes
+		page.Events = append(page.Events, e)
+		page.NextSeq = e.Seq
+	}
+	if err := rows.Err(); err != nil {
+		return EventPage{}, err
+	}
+	return page, nil
+}
+
 // Watch replays a task's journal from the beginning and then follows it until
 // ctx is done. The channel is closed when it stops.
 //
@@ -106,7 +189,7 @@ func (s *Store) Watch(ctx context.Context, id string) <-chan Event {
 		defer unsub()
 		var last uint64
 		for {
-			evs, err := s.Events(id, last)
+			page, err := s.EventsPage(id, last, DefaultEventPageLimit, DefaultEventPageBytes)
 			if err != nil {
 				// An orderly Close is not a read failure. The caller's stream
 				// ends either way — there is nothing left to read it from —
@@ -125,17 +208,26 @@ func (s *Store) Watch(ctx context.Context, id string) <-chan Event {
 				slog.Default().Error("fabric/store: watch read", "task", id, "err", err)
 				return
 			}
-			for _, e := range evs {
+			for _, e := range page.Events {
 				select {
 				case out <- e:
 					last = e.Seq
 				case <-ctx.Done():
 					return
+				case <-s.done:
+					return
 				}
+			}
+			if page.More {
+				// Drain the next bounded page immediately. Waiting for a new
+				// notification here would strand an already-existing backlog.
+				continue
 			}
 			select {
 			case <-wake:
 			case <-ctx.Done():
+				return
+			case <-s.done:
 				return
 			}
 		}

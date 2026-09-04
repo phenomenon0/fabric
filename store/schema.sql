@@ -13,6 +13,14 @@ CREATE TABLE IF NOT EXISTS queues (
   window_started_at INTEGER
 ) STRICT;
 
+-- One bit of migration provenance records whether the first database shape was
+-- pre-contract. Current opens also retire any newly inserted all-default rows,
+-- so a rolled-back coordinator cannot bypass the contract fence.
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key_name TEXT PRIMARY KEY,
+  value    TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS workers (
   worker_id         TEXT PRIMARY KEY,   -- "<node>.<boot_id>"
   node              TEXT NOT NULL,
@@ -31,6 +39,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   attrs_json      TEXT NOT NULL DEFAULT '{}',   -- attribute constraints
   requires_json   TEXT NOT NULL,                 -- Resources to reserve
   request_fp      BLOB NOT NULL,                 -- blake3 of request descriptor
+  request_type    TEXT NOT NULL DEFAULT '',      -- protobuf full name (diagnostics + contract)
+  reply_fp        BLOB NOT NULL DEFAULT X'',     -- expected success descriptor fingerprint
+  reply_type      TEXT NOT NULL DEFAULT '',      -- expected protobuf full name
+  contract_fp     BLOB NOT NULL DEFAULT X'',     -- immutable non-instance Capability contract
+  capability_timeout_ms INTEGER NOT NULL DEFAULT 0 CHECK (capability_timeout_ms >= 0),
   request         BLOB,                          -- proto bytes if <= 64 KiB
   request_ref     TEXT,                          -- cowrie multihash if spilled
   inputs_json     TEXT NOT NULL DEFAULT '[]',    -- ObjectRefs for locality
@@ -39,12 +52,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   priority        INTEGER NOT NULL DEFAULT 0,
   est_cost_micro  INTEGER NOT NULL DEFAULT 0,    -- §8.5: Cost.Estimate at Submit
   cost_micro      INTEGER,                       -- §8.5: actual, from Complete
+  charged_window_at INTEGER,                     -- budget window charged at admission
   state           TEXT NOT NULL CHECK (state IN
                     ('pending','eligible','leased','running','blocked','succeeded','failed','cancelled')),
   block_reason    TEXT,
   attempt         INTEGER NOT NULL DEFAULT 0,
   max_attempts    INTEGER NOT NULL DEFAULT 3,
   lease_owner     TEXT,
+  lease_node      TEXT NOT NULL DEFAULT '', -- physical node holding this lease
   lease_epoch     INTEGER NOT NULL DEFAULT 0,    -- monotonic, never reset
   lease_until     INTEGER,                       -- unix ms
   reserved_json   TEXT,                          -- Resources actually reserved on lease_owner

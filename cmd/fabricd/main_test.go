@@ -286,8 +286,18 @@ func TestAuthTurnsTheEmbeddedServerOn(t *testing.T) {
 	}
 	defer f.Close()
 
+	// The observer is the coordinator, not the worker: FABRIC_WORKERS is the
+	// coordinator's keyspace, and §A.2.3's worker table grants an advert write
+	// and no consumer over that bucket. Watching from wb would have this test
+	// demand a permission no worker has a reason to hold.
+	ob, err := natsbus.Open(ctx, natsbus.Config{URL: url, Cell: "home", Creds: coordCreds})
+	if err != nil {
+		t.Fatalf("opening the coordinator's own creds: %v", err)
+	}
+	defer ob.Close()
+
 	seen := make(chan string, 8)
-	sub, err := wb.Watch(bus.KeyWorkers("home"), func(key string, _ []byte, gone bool) {
+	sub, err := ob.Watch(bus.KeyWorkers("home"), func(key string, _ []byte, gone bool) {
 		if !gone {
 			seen <- key
 		}

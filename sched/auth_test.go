@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	jwt "github.com/nats-io/jwt/v2"
 	natsgo "github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -95,15 +96,16 @@ func newAuthNet(t *testing.T) *authNet {
 // "running" while the test forges against its lease.
 func (f *authNet) addNode(id string, attrs map[string]string, block chan struct{}) *netNode {
 	f.t.Helper()
+	workerID := testWorkerID(id)
 	nb, err := natsbus.Open(f.ctx, natsbus.Config{
 		Cell: "home", URL: f.url,
-		Creds: credsFile(f.t, f.a, id, enroll.WorkerPermissions("home", id, id)),
+		Creds: credsFile(f.t, f.a, id, enroll.WorkerPermissions("home", id, workerID, "llm.generate")),
 	})
 	if err != nil {
 		f.t.Fatalf("dial %s: %v", id, err)
 	}
 	w := worker.New(worker.Config{
-		Bus: nb, Cell: "home", ID: id, Node: id, BootID: "boot", Total: netCPU,
+		Bus: nb, Cell: "home", ID: workerID, Node: id, BootID: "boot", Total: netCPU,
 		MaxConcurrency: 4, Interval: netTick, Now: f.clk.Now, Log: quiet(),
 	})
 	w.Register(&fabricv0.Capability{
@@ -122,7 +124,7 @@ func (f *authNet) addNode(id string, attrs map[string]string, block chan struct{
 	if err := w.Serve(f.ctx); err != nil {
 		f.t.Fatalf("serve %s: %v", id, err)
 	}
-	n := &netNode{id: id, b: nb, w: w}
+	n := &netNode{id: workerID, b: nb, w: w}
 	f.t.Cleanup(func() { w.Close(); nb.Close() })
 	return n
 }
@@ -218,9 +220,22 @@ func credsFile(t *testing.T, a *enroll.Authority, name string, p enroll.Permissi
 // channel that receives every async server error (permission violations).
 func forgeConn(t *testing.T, url, creds string) (*natsgo.Conn, <-chan error) {
 	t.Helper()
+	b, err := os.ReadFile(creds)
+	if err != nil {
+		t.Fatalf("read %s: %v", creds, err)
+	}
+	tok, err := jwt.ParseDecoratedJWT(b)
+	if err != nil {
+		t.Fatalf("parse %s: %v", creds, err)
+	}
+	uc, err := jwt.DecodeUserClaims(tok)
+	if err != nil {
+		t.Fatalf("decode %s: %v", creds, err)
+	}
 	errs := make(chan error, 8)
 	nc, err := natsgo.Connect(url,
 		natsgo.UserCredentials(creds),
+		natsgo.CustomInboxPrefix("_INBOX."+uc.Subject),
 		natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, e error) { errs <- e }),
 	)
 	if err != nil {
@@ -266,9 +281,9 @@ func TestBusAuthForeignWorkerCannotForgeAComplete(t *testing.T) {
 	epoch := task.LeaseEpoch
 
 	// B forges A's Complete on A's lane.
-	ncB, errsB := forgeConn(t, f.url, credsFile(t, f.a, "B", enroll.WorkerPermissions("home", "B", "B")))
-	payload := forgedComplete(t, id, epoch, "A", "forged")
-	if err := ncB.Publish(bus.SubjComplete("home", "A"), payload); err != nil {
+	ncB, errsB := forgeConn(t, f.url, credsFile(t, f.a, "B", enroll.WorkerPermissions("home", "B", testWorkerID("B"))))
+	payload := forgedComplete(t, id, epoch, testWorkerID("A"), "forged")
+	if err := ncB.Publish(bus.SubjComplete("home", testWorkerID("A")), payload); err != nil {
 		t.Fatal(err)
 	}
 	if err := ncB.Flush(); err != nil {
@@ -292,7 +307,7 @@ func TestBusAuthForeignWorkerCannotForgeAComplete(t *testing.T) {
 		t.Fatalf("UNAUTHORIZED events = %d: a server-refused message must not reach the coordinator", got)
 	}
 	task, _ = f.st.Get(id)
-	if task.State != "running" || task.LeaseOwner != "A" {
+	if task.State != "running" || task.LeaseOwner != testWorkerID("A") {
 		t.Fatalf("task state = %s owner %s after the forge, want running/A", task.State, task.LeaseOwner)
 	}
 
@@ -330,9 +345,9 @@ func TestBusAuthGateNegativeControl(t *testing.T) {
 	epoch := task.LeaseEpoch
 
 	// B2 has every op lane ("fabric.<cell>.task.<op>.>") instead of its own.
-	ncB2, errsB2 := forgeConn(t, f.url, credsFile(t, f.a, "B2", enroll.WorkerPermissionsAnyLane("home", "B2", "B2")))
-	payload := forgedComplete(t, id, epoch, "A", "forged")
-	if err := ncB2.Publish(bus.SubjComplete("home", "A"), payload); err != nil {
+	ncB2, errsB2 := forgeConn(t, f.url, credsFile(t, f.a, "B2", enroll.WorkerPermissionsAnyLane("home", "B2", "B2.boot")))
+	payload := forgedComplete(t, id, epoch, testWorkerID("A"), "forged")
+	if err := ncB2.Publish(bus.SubjComplete("home", testWorkerID("A")), payload); err != nil {
 		t.Fatal(err)
 	}
 	if err := ncB2.Flush(); err != nil {
@@ -447,14 +462,14 @@ func TestWorkerCannotReadAnotherWorkersJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ncB, errsB := forgeConn(t, f.url, credsFile(t, f.a, "B", enroll.WorkerPermissions("home", "B", "B")))
+	ncB, errsB := forgeConn(t, f.url, credsFile(t, f.a, "B", enroll.WorkerPermissions("home", "B", testWorkerID("B"))))
 	raw, err := proto.Marshal(&fabricv0.RunRead{
-		TaskId: id, Epoch: task.LeaseEpoch, WorkerId: "B",
+		TaskId: id, Epoch: task.LeaseEpoch, WorkerId: testWorkerID("B"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rb, err := ncB.Request(bus.SubjRunRead("home", "B"), raw, 5*time.Second)
+	rb, err := ncB.Request(bus.SubjRunRead("home", testWorkerID("B")), raw, 5*time.Second)
 	if err != nil {
 		t.Fatalf("B's read of A's task on B's own lane: %v", err)
 	}
@@ -492,12 +507,12 @@ func TestWorkerCannotReadAnotherWorkersJournal(t *testing.T) {
 	// worker_id it compares is the one the body supplied — so this is the
 	// half checkWorker holds, on the read lane as on every write lane.
 	raw, err = proto.Marshal(&fabricv0.RunRead{
-		TaskId: id, Epoch: task.LeaseEpoch, WorkerId: "A",
+		TaskId: id, Epoch: task.LeaseEpoch, WorkerId: testWorkerID("A"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rb, err = ncB.Request(bus.SubjRunRead("home", "B"), raw, 5*time.Second)
+	rb, err = ncB.Request(bus.SubjRunRead("home", testWorkerID("B")), raw, 5*time.Second)
 	if err != nil {
 		t.Fatalf("B's read claiming to be A: %v", err)
 	}

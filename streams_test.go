@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,6 +86,121 @@ func seq(t *testing.T, e *fabricv0.Envelope) int {
 		t.Fatalf("frame id %q is not a sequence number", e.GetId())
 	}
 	return n
+}
+
+// gatedStreamBus makes the send/close ordering deterministic without relying on
+// scheduler timing. It blocks exactly the first durable publication, which lets
+// the test start Close while Send is still in flight.
+type gatedStreamBus struct {
+	bus.Bus
+	entered  chan struct{}
+	release  chan struct{}
+	blockOne atomic.Bool
+	failEOS  atomic.Bool
+	mu       sync.Mutex
+}
+
+func (b *gatedStreamBus) DurablePublish(ctx context.Context, subject string, data []byte) error {
+	var env fabricv0.Envelope
+	_ = proto.Unmarshal(data, &env)
+	if b.blockOne.CompareAndSwap(true, false) {
+		close(b.entered)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if env.GetStreamEnd() && b.failEOS.Load() {
+		return errors.New("injected terminal publication failure")
+	}
+	return b.Bus.DurablePublish(ctx, subject, data)
+}
+
+// A successful Send and a concurrent Close are one critical section. Close may
+// not publish EOS ahead of the frame whose Send had already entered, and the
+// sender must still be usable when an EOS publication fails transiently.
+func TestStreamSendAndCloseAreSerialized(t *testing.T) {
+	b := &gatedStreamBus{Bus: inproc.New(), entered: make(chan struct{}), release: make(chan struct{})}
+	b.blockOne.Store(true)
+	f := openStreamer(t, b, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pol := StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 4}
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, "serialized", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	tx, err := Broadcast[*fabricv0.Envelope](f, "serialized", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan error, 1)
+	go func() { sent <- tx.Send(ctx, frame(1)) }()
+	select {
+	case <-b.entered:
+	case <-ctx.Done():
+		t.Fatal("Send never entered the transport")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- tx.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned %v while Send was still publishing", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(b.release)
+	if err := <-sent; err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	v, err := rx.Recv(ctx)
+	if err != nil || seq(t, v) != 1 {
+		t.Fatalf("first receive = %v, %v; EOS overtook an in-flight Send", v, err)
+	}
+	if _, err := rx.Recv(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("after serialized Send/Close Recv = %v, want io.EOF", err)
+	}
+}
+
+func TestStreamCloseFailureIsRetryable(t *testing.T) {
+	b := &gatedStreamBus{Bus: inproc.New(), entered: make(chan struct{}), release: make(chan struct{})}
+	f := openStreamer(t, b, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pol := StreamPolicy{Reliability: Reliable, Backpressure: Block, Buffer: 4}
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, "retry-close", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	tx, err := Broadcast[*fabricv0.Envelope](f, "retry-close", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Send(ctx, frame(7)); err != nil {
+		t.Fatal(err)
+	}
+	b.failEOS.Store(true)
+	if err := tx.Close(); err == nil {
+		t.Fatal("Close succeeded despite an injected terminal publication failure")
+	}
+	// The failed Close did not mark the sender terminal. Clear the transport
+	// fault and retry the same operation; a sender marked closed before publish
+	// would make this return nil while leaving the receiver waiting forever.
+	b.failEOS.Store(false)
+	if err := tx.Close(); err != nil {
+		t.Fatalf("retry Close: %v", err)
+	}
+	if _, err := rx.Recv(ctx); err != nil {
+		t.Fatalf("frame after retryable Close: %v", err)
+	}
+	if _, err := rx.Recv(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("after retryable Close Recv = %v, want io.EOF", err)
+	}
 }
 
 // TestAReliableStreamBlocksTheProducer is Invariant V and §17 row 3's second
@@ -348,6 +465,129 @@ func TestProvideStreamReachesTheCaller(t *testing.T) {
 				t.Fatalf("after the handler returned, Recv = %v, want io.EOF", err)
 			}
 		})
+	}
+}
+
+// completeGateStreamBus observes terminal frames and pauses the task Complete
+// request. That makes the handler-return/commit-ACK window deterministic: EOS
+// must not cross the bus while Complete is still undecided.
+type completeGateStreamBus struct {
+	*inproc.Bus
+	completeEntered chan struct{}
+	releaseComplete chan struct{}
+	rejectComplete  bool
+	completeOnce    sync.Once
+	eos             atomic.Int32
+}
+
+func (b *completeGateStreamBus) Request(ctx context.Context, subject string, data []byte, timeout time.Duration) ([]byte, error) {
+	if !strings.Contains(subject, ".task.complete.") {
+		return b.Bus.Request(ctx, subject, data, timeout)
+	}
+	b.completeOnce.Do(func() { close(b.completeEntered) })
+	select {
+	case <-b.releaseComplete:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if b.rejectComplete {
+		return proto.Marshal(&fabricv0.Error{Code: ErrLeaseLost.Code, Retryable: true})
+	}
+	// On the happy path the real coordinator applies and ACKs the fenced
+	// Complete; this wrapper delays it but does not synthesize success.
+	return b.Bus.Request(ctx, subject, data, timeout)
+}
+
+func (b *completeGateStreamBus) DurablePublish(ctx context.Context, subject string, data []byte) error {
+	var env fabricv0.Envelope
+	if proto.Unmarshal(data, &env) == nil && env.GetStreamEnd() {
+		b.eos.Add(1)
+	}
+	return b.Bus.DurablePublish(ctx, subject, data)
+}
+
+func TestProvideStreamPublishesEOSOnlyAfterSuccessfulCompleteAck(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reject bool
+	}{
+		{"happy commit", false},
+		{"lost before commit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			b := &completeGateStreamBus{
+				Bus:             inproc.New(),
+				completeEntered: make(chan struct{}),
+				releaseComplete: make(chan struct{}),
+				rejectComplete:  tc.reject,
+			}
+			f := openStreamer(t, b, true)
+			if err := ProvideStream(f, Capability{
+				Name: "test.commit-stream", Idempotent: true,
+			}, func(ctx context.Context, _ *fabricv0.Envelope, out Sender[*fabricv0.Envelope]) error {
+				return out.Send(ctx, frame(1))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			id, err := Submit(ctx, f, "test.commit-stream", &fabricv0.Envelope{Id: "input"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rx, err := Stream[*fabricv0.Envelope](ctx, f, StreamOf("test.commit-stream", string(id)),
+				StreamPolicy{Reliability: Reliable, Backpressure: Block})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rx.Close()
+			if _, err := rx.Recv(ctx); err != nil {
+				t.Fatalf("stream frame: %v", err)
+			}
+			select {
+			case <-b.completeEntered:
+			case <-ctx.Done():
+				t.Fatal("Complete did not reach gate")
+			}
+			if got := b.eos.Load(); got != 0 {
+				t.Fatalf("EOS publications before Complete ACK = %d, want 0", got)
+			}
+			close(b.releaseComplete)
+
+			deadline := time.Now().Add(time.Second)
+			for f.w.Ledger().Held() != 0 && time.Now().Before(deadline) {
+				runtime.Gosched()
+			}
+			if held := f.w.Ledger().Held(); held != 0 {
+				t.Fatalf("attempt still held after Complete decision: %d", held)
+			}
+			if tc.reject {
+				if got := b.eos.Load(); got != 0 {
+					t.Fatalf("lost attempt published %d EOS frames, want 0", got)
+				}
+				return
+			}
+			deadline = time.Now().Add(time.Second)
+			for b.eos.Load() == 0 && time.Now().Before(deadline) {
+				runtime.Gosched()
+			}
+			if got := b.eos.Load(); got != 1 {
+				t.Fatalf("EOS publications after successful Complete ACK = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestProvideStreamRefusesCommandLaneWithCodedError(t *testing.T) {
+	f := openStreamer(t, inproc.New(), false)
+	if err := ProvideStream(f, Capability{Name: "test.command-stream"},
+		func(context.Context, *fabricv0.Envelope, Sender[*fabricv0.Envelope]) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Do[*fabricv0.Envelope](t.Context(), f, "test.command-stream", &fabricv0.Envelope{})
+	var coded *Error
+	if !errors.As(err, &coded) || coded.Code != ErrSchemaMismatch.Code {
+		t.Fatalf("streaming Command = %v, want coded %s", err, ErrSchemaMismatch.Code)
 	}
 }
 
@@ -909,17 +1149,97 @@ func TestAFrameThatCannotBeFetchedEndsTheStream(t *testing.T) {
 // there is handed straight to the subscriber.
 type limitedBus struct {
 	*inproc.Bus
-	removed chan string
+	removed     chan string
+	failLimits  atomic.Int32
+	failRemoves atomic.Int32
+	removeCalls atomic.Int32
 }
 
-func (b *limitedBus) LimitStream(context.Context, string, int) error { return nil }
-func (b *limitedBus) BindStream(context.Context, string) error       { return nil }
+func (b *limitedBus) LimitStream(context.Context, string, int) error {
+	if b.failLimits.Add(-1) >= 0 {
+		return errors.New("transient limit failure")
+	}
+	b.failLimits.Store(0)
+	return nil
+}
+func (b *limitedBus) BindStream(context.Context, string) error { return nil }
 func (b *limitedBus) RemoveStream(_ context.Context, subject string) error {
+	b.removeCalls.Add(1)
+	if b.failRemoves.Add(-1) >= 0 {
+		return errors.New("transient remove failure")
+	}
+	b.failRemoves.Store(0)
 	select {
 	case b.removed <- subject:
 	default:
 	}
 	return nil
+}
+
+func TestFailedStreamSetupDoesNotInvalidatePredecessorCleanup(t *testing.T) {
+	restore := streamRetention
+	streamRetention = 10 * time.Millisecond
+	t.Cleanup(func() { streamRetention = restore })
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 2)}
+	f := openStreamer(t, b, false)
+	name := "failed-retry-setup"
+	old, err := broadcast[*fabricv0.Envelope](f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.failLimits.Store(1)
+	if _, err := broadcast[*fabricv0.Envelope](f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block}, 2); err == nil {
+		t.Fatal("retry setup unexpectedly succeeded")
+	}
+	f.removeStreamLater(name, true, old.generation)
+	select {
+	case <-b.removed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed retry setup invalidated the predecessor's cleanup generation")
+	}
+}
+
+func TestFirstGenerationSetupFailureDoesNotLeakRegistryEntry(t *testing.T) {
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 1)}
+	f := openStreamer(t, b, false)
+	name := "first-setup-failure"
+	b.failLimits.Store(1)
+	if _, err := broadcast[*fabricv0.Envelope](f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block}, 1); err == nil {
+		t.Fatal("first setup unexpectedly succeeded")
+	}
+	if _, ok := streamGenerations.Load(streamGenerationKey{f: f, name: name}); ok {
+		t.Fatal("failed first stream setup remained in the generation registry")
+	}
+}
+
+func TestStreamCleanupRetriesATransientTransportFailure(t *testing.T) {
+	restore := streamRetention
+	streamRetention = 10 * time.Millisecond
+	t.Cleanup(func() { streamRetention = restore })
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 2)}
+	f := openStreamer(t, b, false)
+	name := "cleanup-retry"
+	out, err := broadcast[*fabricv0.Envelope](f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.failRemoves.Store(1)
+	f.removeStreamLater(name, true, out.generation)
+	select {
+	case <-b.removed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream cleanup did not retry a transient RemoveStream failure")
+	}
+	if got := b.removeCalls.Load(); got < 2 {
+		t.Fatalf("RemoveStream calls = %d, want at least 2", got)
+	}
+	if _, ok := streamGenerations.Load(streamGenerationKey{f: f, name: name}); ok {
+		t.Fatal("successfully removed stream remained in the generation registry")
+	}
 }
 
 // A per-call stream is named after the task, so a fabric that never deletes one
@@ -968,6 +1288,87 @@ func TestAFinishedStreamIsDeletedFromTheTransport(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the finished call's stream was never deleted; a streaming fabric leaks one lane per task")
+	}
+}
+
+func TestAFailedStreamIsEventuallyDeletedFromTheTransport(t *testing.T) {
+	restore := streamRetention
+	streamRetention = 20 * time.Millisecond
+	t.Cleanup(func() { streamRetention = restore })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 4)}
+	f := openStreamer(t, b, true)
+	if err := ProvideStream(f, Capability{
+		Name: "test.transcribe", Idempotent: true, Requires: Resources{"cpu_milli": 1000},
+	}, func(context.Context, *fabricv0.Envelope, Sender[*fabricv0.Envelope]) error {
+		return errors.New("producer failed before terminal frame")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := Submit(ctx, f, "test.transcribe", &fabricv0.Envelope{Id: "audio"})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	name := StreamOf("test.transcribe", string(id))
+	rx, err := Stream[*fabricv0.Envelope](ctx, f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rx.Close()
+	if _, err := Await[*fabricv0.Envelope](ctx, f, id); err == nil {
+		t.Fatal("failed streaming task unexpectedly succeeded")
+	}
+	want := bus.SubjStream(f.cfg.Cell, name)
+	select {
+	case got := <-b.removed:
+		if got != want {
+			t.Fatalf("the fabric deleted %q; the failed call's stream is %q", got, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the failed call's stream was never deleted")
+	}
+}
+
+func TestAnOldAttemptCannotDeleteARetryStreamWhenCleanupStartsLate(t *testing.T) {
+	restore := streamRetention
+	streamRetention = 10 * time.Millisecond
+	t.Cleanup(func() { streamRetention = restore })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b := &limitedBus{Bus: inproc.New(), removed: make(chan string, 4)}
+	f := openStreamer(t, b, false)
+	name := "retry-generation"
+	old, err := broadcast[*fabricv0.Envelope](f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := broadcast[*fabricv0.Envelope](f, name,
+		StreamPolicy{Reliability: Reliable, Backpressure: Block}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The predecessor only returns after the retry opened. Cleanup must use the
+	// generation captured by its sender, not sample the retry's current one.
+	f.removeStreamLater(name, true, old.generation)
+	select {
+	case got := <-b.removed:
+		t.Fatalf("old attempt deleted retry lane %q", got)
+	case <-time.After(5 * streamRetention):
+	}
+
+	f.removeStreamLater(name, true, retry.generation)
+	select {
+	case <-b.removed:
+	case <-ctx.Done():
+		t.Fatalf("current generation was never removed: %v", ctx.Err())
+	}
+	if _, ok := streamGenerations.Load(streamGenerationKey{f: f, name: name}); ok {
+		t.Fatal("finished stream generation remained in the registry")
 	}
 }
 
