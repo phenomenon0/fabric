@@ -111,8 +111,9 @@ type quad struct {
 	// this fabric is a subtraction across two machines' clocks, so a fleet out
 	// of sync is a fact about the fleet rather than a precondition of the suite.
 	// It is logged because the number is what makes (e) worth running on the Pi
-	// rather than on the Mac: that node is ~4.6 days behind omen, and while the
-	// grant was an instant its worker-side expiry was dead there.
+	// rather than on the Mac: that node read ~4.6 days behind omen for as long as
+	// it had no NTP source it could reach, and while the grant was an instant its
+	// worker-side expiry was dead there.
 	skew map[string]time.Duration
 }
 
@@ -762,11 +763,13 @@ func (q *quad) latency(t *testing.T) {
 // freeze is §16's worker-side lease expiry on the node whose clock is wrong.
 //
 // The Pi, not the Mac (which is where R1's stall froze a worker), because the
-// Pi is the machine that makes the property falsifiable: setup4 measures its
-// clock at about 4.6 days behind omen's. While Assign carried the grant only as
-// an instant on the coordinator's clock (lease_until), a 30 s lease landed there
-// dated 4.6 days out, and RenewAll — the ONLY worker-side expiry there is — could
-// never fire. What that costs is the second half of Invariant XII: the renew
+// Pi is the machine that makes the property falsifiable: it has no RTC battery
+// and no internet route, so every boot without a reachable time source puts its
+// clock days out — setup4 measured about 4.6 days behind omen's every run until
+// it was pointed at omen over the USB link. While Assign carried the grant only
+// as an instant on the coordinator's clock (lease_until), a 30 s lease landed
+// there dated 4.6 days out, and RenewAll — the ONLY worker-side expiry there is
+// — could never fire. What that costs is the second half of Invariant XII: the renew
 // round trip is exactly what a frozen or partitioned worker cannot complete, so
 // nothing aborts, the handler runs to completion past a lease the coordinator
 // has already re-placed, and the task takes effect twice. On probe.echo that is

@@ -176,9 +176,12 @@ func (h Host) Alive(t *testing.T) bool {
 
 // Skew is the host's clock minus this machine's, measured over the ssh that is
 // already open. Seconds, not milliseconds: BSD date on the Mac has no %N, and
-// the quantity this exists to report is days — the Pi on this fleet runs about
-// 4.6 days behind omen. The ssh round trip is halved out for tidiness, not for
-// precision; nothing here is asked to resolve a second.
+// the quantity this exists to report is days — the Pi on this fleet read about
+// 4.6 days behind omen until 2026-09-03, when it was finally given an NTP source
+// it could reach. It has no RTC battery and no internet route, so it is one
+// unreachable-omen boot away from being days out again, which is why this stays
+// a measurement and not a fixed constant. The ssh round trip is halved out for
+// tidiness, not for precision; nothing here is asked to resolve a second.
 //
 // It is a measurement rather than a precondition. §10's Assign carries the
 // lease as a duration (lease_ms), so every worker-side deadline is now two

@@ -47,10 +47,11 @@ type Assign struct {
 	// clock, and it is the coordinator's own bookkeeping (it is what §5.3's
 	// reaper compares against); a worker must not measure its own deadline with
 	// it, because the two ends of that subtraction are read from two machines'
-	// clocks. On this fleet the Pi is ~4.6 days behind omen, which turns a 30 s
-	// grant into a 4.6-day one there and disables the worker-side expiry
-	// entirely — and a node whose clock ran that far *ahead* would abort every
-	// attempt on its first renew tick. The renew path already re-dates the
+	// clocks. On this fleet the Pi read ~4.6 days behind omen for every run
+	// until it was given a reachable time source, which turned a 30 s grant
+	// into a 4.6-day one there and disabled the worker-side expiry entirely —
+	// and a node whose clock ran that far *ahead* would abort every attempt on
+	// its first renew tick. The renew path already re-dates the
 	// deadline as now+ttl on one clock (§8.3); this makes the first grant do the
 	// same.
 	LeaseMs       uint64 `protobuf:"varint,8,opt,name=lease_ms,json=leaseMs" json:"lease_ms,omitempty"`

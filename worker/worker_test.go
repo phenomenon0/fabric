@@ -618,9 +618,10 @@ func TestARenewedLeaseIsNotExpiredByItsOwnWorker(t *testing.T) {
 
 // A worker measures its own deadline on its own clock, whatever the
 // coordinator's says. This is not hypothetical tidiness: on this project's own
-// fleet the Pi 4 runs ~4.6 days behind omen, and while the grant was an instant
-// (Assign.lease_until) that node's 30 s lease landed 4.6 days in the future, so
-// RenewAll — the ONLY worker-side expiry there is — never fired. What that
+// fleet the Pi 4 ran ~4.6 days behind omen — it has no RTC battery, so it is
+// days out on any boot that cannot reach a time source — and while the grant was
+// an instant (Assign.lease_until) that node's 30 s lease landed 4.6 days in the
+// future, so RenewAll — the ONLY worker-side expiry there is — never fired. What that
 // costs is Invariant XII: when the renew round trip itself fails (the partition
 // the whole check exists for) nothing aborts, the handler runs to completion
 // past a lease the coordinator has already re-placed, and the task produces a
