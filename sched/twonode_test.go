@@ -109,7 +109,16 @@ type netNode struct {
 // when its link dies, without stopping a real process.
 func (f *netFx) addNode(id string, attrs map[string]string, block chan struct{}) *netNode {
 	f.t.Helper()
-	nb, err := natsbus.Open(f.ctx, natsbus.Config{Cell: "home", URL: f.url})
+	return f.addNodeVia(id, f.url, attrs, block)
+}
+
+// addNodeVia is addNode against some other URL than the server's own. The seam
+// exists for netfault_test.go, which puts a cuttable TCP forwarder in front of
+// the bus: a worker has to dial the forwarder rather than the server for its
+// link to be severable without closing the connection from this side.
+func (f *netFx) addNodeVia(id, url string, attrs map[string]string, block chan struct{}) *netNode {
+	f.t.Helper()
+	nb, err := natsbus.Open(f.ctx, natsbus.Config{Cell: "home", URL: url})
 	if err != nil {
 		f.t.Fatalf("dial %s: %v", id, err)
 	}
