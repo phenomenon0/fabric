@@ -48,6 +48,8 @@ const usage = `usage: fabric [flags] <command>
   ls                               what is callable right now
   describe <capability>            its contract, its price, and where it would run
   explain  <capability>            where it would run, and why every other worker would refuse
+  call     <capability> <json>     invoke it; a gated one parks and prints the approve line
+  mcp                              serve the same six verbs to an MCP client over stdio
   workers                          live adverts, over NATS
   blocked                          tasks waiting for a human (§14)
   approve <task-id>                release one of them
@@ -79,7 +81,9 @@ func run() error {
 	fs.Var(&capabilities, "cap", "command capability to authorize during enroll (repeatable; task-only when omitted)")
 	var attrs stringList
 	fs.Var(&attrs, "attr", "constrain a capability to key=value (repeatable; describe/explain)")
-	queue := fs.String("queue", "interactive", "queue to score placement against (describe/explain)")
+	queue := fs.String("queue", "interactive", "queue to score placement against, and submit to (describe/explain/call)")
+	httpAddr := fs.String("http", "127.0.0.1:4280", "fabricd's control surface, for the commands that write")
+	timeout := fs.Duration("timeout", 5*time.Minute, "how long call waits for a reply")
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
 	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
@@ -97,6 +101,20 @@ func run() error {
 	}
 
 	switch args[0] {
+	case "mcp":
+		// stdio owns the protocol: nothing may print to stdout but a JSON-RPC
+		// response, and the store is never opened here — mcp talks to fabricd
+		// over the same HTTP surface call does.
+		return mcpCmd(*httpAddr, *db, *timeout)
+	case "call":
+		if len(args) != 3 {
+			return fmt.Errorf("usage: fabric [-attr k=v ...] [-queue q] call <capability> '<json>'")
+		}
+		a, err := attrMap(attrs)
+		if err != nil {
+			return err
+		}
+		return callCmd(*httpAddr, *db, args[1], a, *queue, args[2], *timeout)
 	case "workers":
 		return workers(*cellN, *url, *creds)
 	case "enroll":

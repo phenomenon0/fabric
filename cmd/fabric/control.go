@@ -8,7 +8,13 @@ package main
 // sync, which §17's adapter table already proved nobody does.
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -221,4 +227,85 @@ func attrMap(pairs []string) (map[string]string, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+// callCmd is the one verb that writes, so it is the one verb that does not open
+// the ledger: fabric.Open with a Config.Store CAS-claims the cell's coordinator
+// lease, which fabricd is already holding. Reads are safe from a second
+// process, writes are not, so `call` is an HTTP client of the coordinator.
+func callCmd(httpAddr, db, name string, attrs map[string]string, queue, req string, timeout time.Duration) error {
+	body, _ := json.Marshal(map[string]any{
+		"capability": name, "attrs": attrs, "queue": queue,
+		"request": json.RawMessage(req), "timeout_ms": timeout.Milliseconds(),
+	})
+	var out struct {
+		TaskID  string          `json:"TaskID"`
+		Blocked bool            `json:"Blocked"`
+		Approve string          `json:"Approve"`
+		Reply   json.RawMessage `json:"Reply"`
+	}
+	if err := post(httpAddr, db, "/call", body, timeout+15*time.Second, &out); err != nil {
+		return err
+	}
+	if out.Blocked {
+		// §14: the task is written, durably, and was never sent to a worker.
+		// Saying so plainly matters more than the exit code — an agent that
+		// read "blocked" as "failed" would retry a reboot it already queued.
+		fmt.Printf("blocked\t%s\n", out.TaskID)
+		fmt.Println("  this capability needs a human (§14). The task is parked, not lost.")
+		fmt.Println("NEXT")
+		fmt.Println("  " + out.Approve)
+		fmt.Printf("  fabric reject %s <reason>\n", out.TaskID)
+		return nil
+	}
+	fmt.Printf("%s\t%s\n", out.TaskID, out.Reply)
+	return nil
+}
+
+func post(httpAddr, db, path string, body []byte, timeout time.Duration, out any) error {
+	return do("POST", httpAddr, db, path, body, timeout, out)
+}
+
+func get(httpAddr, db, path string, timeout time.Duration, out any) error {
+	return do("GET", httpAddr, db, path, nil, timeout, out)
+}
+
+// do is the whole HTTP client: one request, the bearer token read from the
+// file fabricd mints beside its ledger, and the coordinator's own error text
+// passed through rather than replaced with a status code.
+func do(method, httpAddr, db, path string, body []byte, timeout time.Duration, out any) error {
+	tokenPath := filepath.Join(filepath.Dir(db), "http.token")
+	tok, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return fmt.Errorf("reading the control-surface token at %s (is fabricd running with -http?): %w", tokenPath, err)
+	}
+	req, err := http.NewRequest(method, "http://"+httpAddr+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	if err != nil {
+		return fmt.Errorf("reaching fabricd at %s: %w", httpAddr, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		var e struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+			if e.Code != "" {
+				return fmt.Errorf("%s: %s", e.Code, e.Error)
+			}
+			return fmt.Errorf("%s", e.Error)
+		}
+		return fmt.Errorf("fabricd returned %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+	return json.Unmarshal(raw, out)
 }

@@ -13,11 +13,18 @@
 package fabric
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/phenomenon0/fabric/internal/capcontract"
 	"github.com/phenomenon0/fabric/sched"
@@ -347,4 +354,116 @@ func attrFlags(attrs map[string]string) string {
 		b.WriteString(" -attr " + strconv.Quote(k+"="+attrs[k]))
 	}
 	return b.String()
+}
+
+// CallResult is what one invocation produced: a reply, or a parked task and
+// the line that releases it.
+type CallResult struct {
+	TaskID TaskID
+	// Blocked is §14's gate. The task is written, durably, in blocked — it was
+	// never sent to a worker — and Approve is the command that releases it.
+	Blocked bool
+	Approve string
+	// Reply is the worker's reply as JSON, decoded through the reply type's
+	// own descriptor. Empty when Blocked.
+	Reply json.RawMessage
+}
+
+// Call is the one verb that acts: JSON in, JSON out, over the task lane.
+//
+// There is no request schema on the wire — only fingerprints — but the
+// capability names its request and reply proto types, so the descriptor IS the
+// schema: a caller supplies JSON, protoregistry finds the message, protojson
+// parses it, and a field that does not exist is refused here rather than
+// becoming a silent zero at the far end. Nothing about the shape is
+// hand-written anywhere.
+//
+// It is a Task and never a Command, even for a capability that would fit one.
+// A Command leaves no row, so it can be neither approved nor recorded, and §14
+// and §22's tape both need one. One lane, one story.
+//
+// Its ceiling: a request type not linked into this binary cannot be built from
+// JSON, and Call says so by name rather than guessing. Every in-repo proto and
+// structpb.Struct — which is what the halgw and probe adapters take — are.
+func Call(ctx context.Context, f *Fabric, name string, attrs map[string]string,
+	req json.RawMessage, opts ...TaskOption) (CallResult, error) {
+
+	spec := TaskSpec{}
+	for _, o := range opts {
+		o(&spec)
+	}
+	c, gated, err := resolve(f.st, f.cfg.Now(), name, attrs)
+	if err != nil {
+		return CallResult{}, err
+	}
+	in, err := encode(c.GetRequestType(), req)
+	if err != nil {
+		return CallResult{}, err
+	}
+	queue := spec.Queue
+	if queue == "" {
+		queue = "interactive"
+	}
+	// Attrs ride as an option so the resolution above and the one inside
+	// submitRaw pick the same provider; without it a two-provider capability
+	// could be described here and placed there.
+	pre := make([]TaskOption, 0, len(attrs))
+	for k, v := range attrs {
+		pre = append(pre, Attr(k, v))
+	}
+	opts = append(pre, opts...)
+	id, err := submitRaw(ctx, f, name, queue, in, c.GetRequestFp(), c.GetRequestType(), opts...)
+	if err != nil {
+		return CallResult{}, err
+	}
+	if gated {
+		// Deliberately not awaiting. §14's whole point is that the human
+		// decides on their own clock, and a call that blocked here would turn
+		// an approval queue into a hung terminal.
+		return CallResult{TaskID: id, Blocked: true, Approve: "fabric approve " + string(id)}, nil
+	}
+	out, err := AwaitBytes(ctx, f, id)
+	if err != nil {
+		return CallResult{TaskID: id}, err
+	}
+	reply, err := decode(c.GetReplyType(), out)
+	if err != nil {
+		return CallResult{TaskID: id}, err
+	}
+	return CallResult{TaskID: id, Reply: reply}, nil
+}
+
+// encode turns the caller's JSON into the wire bytes the capability declared.
+func encode(typ string, req json.RawMessage) ([]byte, error) {
+	if typ == "" {
+		// A capability that published no request type is a relay: it forwards
+		// bytes it never decodes (see submitRaw's requestType note). Passing
+		// the JSON through unchanged is the only honest thing to do with it.
+		return req, nil
+	}
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(typ))
+	if err != nil {
+		return nil, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + typ +
+			" is not linked into this binary, so a request cannot be built from JSON; call it from Go"}
+	}
+	m := mt.New().Interface()
+	if err := protojson.Unmarshal(req, m); err != nil {
+		return nil, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: request is not a valid " + typ + ": " + err.Error()}
+	}
+	return proto.Marshal(m)
+}
+
+func decode(typ string, out []byte) (json.RawMessage, error) {
+	if typ == "" {
+		return out, nil
+	}
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(typ))
+	if err != nil {
+		return out, nil
+	}
+	m := mt.New().Interface()
+	if err := proto.Unmarshal(out, m); err != nil {
+		return nil, &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: reply is not a valid " + typ + ": " + err.Error()}
+	}
+	return protojson.Marshal(m)
 }
