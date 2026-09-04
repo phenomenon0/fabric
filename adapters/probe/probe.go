@@ -50,11 +50,16 @@ const cpuMilli = 1000
 // parameter: §6 already decided what this node calls itself, and a second
 // spelling on the command line is a second answer to "which machine ran this"
 // — the one question the reply exists to answer.
+// Cap is the one name this adapter serves. It is a constant so BLUEPRINT
+// §15's table can be checked against it (cmd/fabric-worker's drift test)
+// rather than trusted.
+const Cap = "probe.echo"
+
 func Register(f *fabric.Fabric) error {
 	node := f.Advert().GetNode()
 	arch := runtime.GOOS + "/" + runtime.GOARCH
 	return fabric.Provide(f, fabric.Capability{
-		Name:  "probe.echo",
+		Name:  Cap,
 		Attrs: map[string]string{"node": node},
 		// One core, so a node's advertised cpu_milli is the number of probes it
 		// can hold at once.

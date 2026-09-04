@@ -99,6 +99,11 @@ const probeGiveUp = 3
 // ctx is the lifetime of the residency refresh, which §15's signature has
 // nowhere to put: an adapter that goes on polling llama-swap after its fabric
 // is closed is a goroutine leak in every test that registers one.
+// Cap is the one name this adapter serves. It is a constant so BLUEPRINT
+// §15's table can be checked against it (cmd/fabric-worker's drift test)
+// rather than trusted.
+const Cap = "llm.generate"
+
 func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	a, err := newAdapter(f, cfg)
 	if err != nil {
@@ -200,7 +205,7 @@ func (a *adapter) caps() []fabric.Capability {
 	caps := make([]fabric.Capability, 0, len(a.models))
 	for _, m := range a.models {
 		caps = append(caps, fabric.Capability{
-			Name: "llm.generate",
+			Name: Cap,
 			Attrs: map[string]string{
 				"server":      "llama-swap",
 				"model":       m.Name,

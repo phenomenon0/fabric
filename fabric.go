@@ -916,13 +916,21 @@ func (f *Fabric) nudge() {
 // as dangerous also dictate the reservation the quota is charged and the budget
 // estimate — for a capability where only request_fp is guaranteed equal.
 func (f *Fabric) capability(name string, attrs map[string]string) (*fabricv0.Capability, bool, error) {
-	ws, err := f.st.Workers()
+	return resolve(f.st, f.cfg.Now(), name, attrs)
+}
+
+// resolve is capability without a Fabric. control.go's read verbs run against a
+// store opened directly — Open with a Config.Store leads the cell, so a second
+// process asking "what is here" would contend for cell leadership — and they
+// have to resolve a capability exactly the way Submit does, or `describe` would
+// answer for a provider `call` would not pick.
+func resolve(st *store.Store, now time.Time, name string, attrs map[string]string) (*fabricv0.Capability, bool, error) {
+	ws, err := st.Workers()
 	if err != nil {
 		return nil, false, err
 	}
 	var found *fabricv0.Capability
 	var gated bool
-	now := f.cfg.Now()
 	for _, w := range ws {
 		if w.Draining || now.Sub(w.LastHeartbeat) > sched.WorkerDeadAfter {
 			continue

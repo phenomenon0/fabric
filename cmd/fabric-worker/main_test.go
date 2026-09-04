@@ -8,6 +8,11 @@ import (
 	"testing"
 
 	"github.com/phenomenon0/fabric"
+	agentdadapter "github.com/phenomenon0/fabric/adapters/agentd"
+	"github.com/phenomenon0/fabric/adapters/halgw"
+	"github.com/phenomenon0/fabric/adapters/llamaswap"
+	"github.com/phenomenon0/fabric/adapters/openai"
+	"github.com/phenomenon0/fabric/adapters/probe"
 )
 
 // -adapters is what decides whether this process is an ollama node or a
@@ -229,4 +234,86 @@ func TestHalgwAttrsIsOptionalButNotForgiving(t *testing.T) {
 	if _, err := halgwAttrs(path); err == nil {
 		t.Fatal("a YAML-shaped file was accepted as JSON")
 	}
+}
+
+// TestTheAdapterTableDescribesTheAdaptersThatExist turns BLUEPRINT §15 from a
+// document into a checked claim.
+//
+// The blueprint is the first thing anyone — human or agent — reads to learn
+// what this fabric can do, and it is hand-written, so it drifts silently: this
+// session planned against §15's `display.show` and only found out from the
+// source that halgw ships `device.command` with the verb in a field. A wrong
+// plan built on a confident document costs more than a missing one.
+//
+// So: every adapter package in the tree must have a row, and the capability
+// names in that row must be the constants the package actually registers.
+// Rename a capability without touching the table and this fails. Add an
+// adapter without documenting it and this fails.
+func TestTheAdapterTableDescribesTheAdaptersThatExist(t *testing.T) {
+	// The names each package registers, taken from the package, not retyped.
+	// halgw is three because §14 gates per name (§15.2).
+	code := map[string][]string{
+		"probe":     {probe.Cap},
+		"llamaswap": {llamaswap.Cap},
+		"openai":    {openai.Cap},
+		"agentd":    {agentdadapter.Cap},
+		"halgw":     {halgw.CapQuery, halgw.CapCommand, halgw.CapAdmin},
+		// cell is §13.2's federation bridge: it re-advertises the child cell's
+		// capabilities and has none of its own, which is why it has no row.
+		"cell": nil,
+	}
+
+	dirs, err := os.ReadDir(filepath.Join("..", "..", "adapters"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		if _, ok := code[d.Name()]; !ok {
+			t.Errorf("adapters/%s exists and BLUEPRINT §15 has no row for it: add one, or this table is already lying to the next reader", d.Name())
+		}
+	}
+
+	doc, err := os.ReadFile(filepath.Join("..", "..", "BLUEPRINT.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range code {
+		if want == nil {
+			continue
+		}
+		got, ok := adapterRow(string(doc), name)
+		if !ok {
+			t.Errorf("BLUEPRINT §15 has no `adapters/%s` row", name)
+			continue
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("BLUEPRINT §15 says adapters/%s serves %v; the package registers %v", name, got, want)
+		}
+	}
+}
+
+// adapterRow returns the capability names §15's table claims for one adapter.
+//
+// The capability column may carry prose after an em dash — halgw's row explains
+// there why the verb is a field rather than a name — and the backticked tokens
+// in that prose are methods, not capabilities, so the split is load-bearing.
+func adapterRow(doc, adapter string) ([]string, bool) {
+	for _, line := range strings.Split(doc, "\n") {
+		cols := strings.Split(line, "|")
+		if len(cols) < 3 || strings.TrimSpace(cols[1]) != "`adapters/"+adapter+"`" {
+			continue
+		}
+		claim, _, _ := strings.Cut(cols[2], "—")
+		var names []string
+		for i, tok := range strings.Split(claim, "`") {
+			if i%2 == 1 {
+				names = append(names, tok)
+			}
+		}
+		return names, true
+	}
+	return nil, false
 }

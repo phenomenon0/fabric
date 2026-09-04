@@ -116,6 +116,11 @@ type adapter struct {
 // never placed on (§6).
 //
 // ctx is the lifetime of the liveness ticker, as it is in llamaswap.Register.
+// Cap is the one name this adapter serves. It is a constant so BLUEPRINT
+// §15's table can be checked against it (cmd/fabric-worker's drift test)
+// rather than trusted.
+const Cap = "llm.generate"
+
 func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	if cfg.URL == "" {
 		return fmt.Errorf("fabric/openai: no base URL; -openai.base names the server")
@@ -264,7 +269,7 @@ func (a *adapter) caps() []fabric.Capability {
 	caps := make([]fabric.Capability, 0, len(models))
 	for _, m := range models {
 		c := fabric.Capability{
-			Name: "llm.generate",
+			Name: Cap,
 			Attrs: map[string]string{
 				"server": a.cfg.Server,
 				"model":  m,

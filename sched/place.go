@@ -26,24 +26,30 @@ const placementScanLimit = 64
 // reservation (Invariant II): a worker that self-claimed could not know about
 // residency on another node, and a coordinator that assigned without an ACK
 // could not know the worker's ledger still had room.
-func (c *Coordinator) place(ctx context.Context, now time.Time) error {
-	workers, err := c.st.Workers()
+// newPass gathers the per-cycle view placement decides against: who is alive,
+// what every worker and node already has booked, and what each queue may spend.
+//
+// It is a function rather than inline in place because Explain answers "where
+// would this go" against the same numbers — and a dry run built from a second,
+// hand-rolled gather is a dry run that drifts from the placement it predicts.
+func newPass(st *store.Store, now time.Time) (*pass, error) {
+	workers, err := st.Workers()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Both maps are rebuilt here, per cycle, from leased/running rows — never
 	// carried across cycles (§8, K8s #106361).
-	reserved, err := c.st.ReservedByWorker()
+	reserved, err := st.ReservedByWorker()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	reservedNodes, err := c.st.ReservedByNode()
+	reservedNodes, err := st.ReservedByNode()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	running, err := c.st.RunningByWorker()
+	running, err := st.RunningByWorker()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// §7's quota, enforced here as well as in admission, because this is the
 	// only place the number is known. Admission charges the task's own
@@ -54,18 +60,27 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 	// with no ADMISSION_REJECTED anywhere, which is §17 row 4a's headline
 	// criterion unreachable. Admission stays the cheap pre-filter; this is the
 	// fence.
-	p := pass{workers: workers, reserved: reserved, nodeReserved: reservedNodes,
+	p := &pass{workers: workers, reserved: reserved, nodeReserved: reservedNodes,
 		nodeTotal: resourcesByNode(now, workers), nodeAdvertisedFree: freeByNode(now, workers), running: running,
 		quotas: map[string]map[string]int64{}}
-	queues, err := c.st.Queues()
+	queues, err := st.Queues()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, q := range queues {
 		if q.Quota != nil {
 			p.quotas[q.ID] = q.Quota
 		}
 	}
+	return p, nil
+}
+
+func (c *Coordinator) place(ctx context.Context, now time.Time) error {
+	p, err := newPass(c.st, now)
+	if err != nil {
+		return err
+	}
+	p.sick = c.quarantined
 	// Wall clock, not c.now(): this bounds how long the single cycle goroutine
 	// is unavailable to workers, which is real elapsed time. The injectable
 	// clock is frozen in tests and jumped by hand, so budgeting on it would be
@@ -101,7 +116,7 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 			if !time.Now().Before(deadline) {
 				return nil
 			}
-			placed, err := c.assign(ctx, now, deadline, task, &p)
+			placed, err := c.assign(ctx, now, deadline, task, p)
 			if err != nil {
 				return err
 			}
@@ -141,6 +156,12 @@ type pass struct {
 	nodeAdvertisedFree map[string]map[string]int64
 	running            map[string]int64
 	quotas             map[string]map[string]int64
+	// sick reports a quarantined node, and is nil when nobody can answer.
+	// Quarantine lives in the coordinator's memory and is deliberately not
+	// persisted (see quarantine.go), so place fills this in and Explain — which
+	// holds a store and no coordinator — cannot. A nil predicate means "no
+	// grudges known", which is the same state a freshly elected leader is in.
+	sick func(node string, now time.Time) bool
 }
 
 type candidate struct {
@@ -161,15 +182,68 @@ type candidate struct {
 	score float64
 }
 
-func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *store.Task,
-	p *pass) (bool, error) {
+// noteFn receives every worker rank drops, with the reason it was dropped.
+// Explain passes one; assign passes nil, so the hot path allocates nothing and
+// formats no strings.
+type noteFn func(w *store.Worker, why string)
 
+// resStr renders a resource map for a human, keys sorted so two runs of the
+// same explanation read the same.
+func resStr(r map[string]int64) string {
+	if len(r) == 0 {
+		return "nothing"
+	}
+	keys := make([]string, 0, len(r))
+	for k := range r {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+strconv.FormatInt(r[k], 10))
+	}
+	return strings.Join(parts, " ")
+}
+
+func attrSuffix(attrs map[string]string) string {
+	if len(attrs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+attrs[k])
+	}
+	return " with " + strings.Join(parts, " ")
+}
+
+// rank is the half of assign that decides, split from the half that acts.
+//
+// Explain calls it to answer "where would this go" without granting anything,
+// and assign calls it and then goes on to grant. They share it so a dry run
+// cannot drift from the placement it predicts: every filter below — liveness,
+// the contract fingerprints, worker and node headroom, the queue's quota — is
+// a reason a candidate is absent, and an explanation that applied a different
+// set of them would be a confident lie about why nothing moved.
+func rank(now time.Time, t *store.Task, p *pass, note noteFn) ([]candidate, bool) {
+	if note == nil {
+		note = func(*store.Worker, string) {}
+	}
 	quota := p.quotas[t.Queue]
 	var cands []candidate
 	var maxCost float64
 	quotaBlocked := false
 	for _, w := range p.workers {
-		if w.Draining || now.Sub(w.LastHeartbeat) > WorkerDeadAfter {
+		if w.Draining {
+			note(w, "draining")
+			continue
+		}
+		if age := now.Sub(w.LastHeartbeat); age > WorkerDeadAfter {
+			note(w, "no heartbeat for "+age.Round(time.Second).String()+" (dead after "+WorkerDeadAfter.String()+")")
 			continue
 		}
 		// The whole filter is CapOf's predicate, not a check applied after it.
@@ -182,28 +256,45 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		nodeID := workerNode(w)
 		nodeFree := res.Sub(p.nodeTotal[nodeID], p.nodeReserved[nodeID])
 		nodeFree = conservativeFree(nodeFree, p.nodeAdvertisedFree[nodeID])
+		// saidWhy records whether any filter below has already explained this
+		// worker. CapOf returning nil is not itself a reason: the predicate may
+		// have refused every instance and said which filter did it, or the name
+		// may never have been advertised at all, in which case the predicate was
+		// never called and only the loop below can say so.
+		saidWhy := false
+		say := func(msg string) { saidWhy = true; note(w, msg) }
 		cp := CapOf(w.Advert, t.Capability, t.Attrs, func(c *fabricv0.Capability) bool {
 			// A fingerprint mismatch is not a near miss: the two sides disagree
 			// about the shape of the request, and sending it anyway is how a
 			// silent field-number reuse becomes a wrong answer (§10).
 			if !taskCapabilityMatches(t, c) {
+				say("provides " + t.Capability + " under a different contract")
 				return false
 			}
 			need := res.Max(t.Requires, c.GetRequires().GetUnits())
-			if !res.Fits(free, need) || !res.Fits(nodeFree, need) {
+			if !res.Fits(free, need) {
+				say("worker has no room for " + resStr(need))
+				return false
+			}
+			if !res.Fits(nodeFree, need) {
+				say("node " + nodeID + " has no room for " + resStr(need))
 				return false
 			}
 			if !underQuota(quota, p.nodeReserved[nodeID], need) {
 				quotaBlocked = true
+				say("queue " + t.Queue + " is at its quota on node " + nodeID)
 				return false
 			}
 			return true
 		})
 		if cp == nil {
+			if !saidWhy {
+				note(w, "does not advertise "+t.Capability+attrSuffix(t.Attrs))
+			}
 			continue
 		}
 		need := res.Max(t.Requires, cp.GetRequires().GetUnits())
-		cands = append(cands, candidate{w: w, cp: cp, need: need, sick: c.quarantined(w.Node, now)})
+		cands = append(cands, candidate{w: w, cp: cp, need: need, sick: p.sick != nil && p.sick(w.Node, now)})
 	}
 	// A quarantined node is passed over only when something else can take the
 	// task. Quarantine is a preference, not a fence: this fabric spends most of
@@ -227,6 +318,19 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			maxCost = x
 		}
 	}
+	for i := range cands {
+		cands[i].score = score(t, cands[i], p.reserved, p.running, maxCost)
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
+	// ponytail: strict best-first. Ray picks randomly among the top-k to avoid
+	// herding; add that when there are more than three interchangeable nodes.
+	return cands, quotaBlocked
+}
+
+func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *store.Task,
+	p *pass) (bool, error) {
+
+	cands, quotaBlocked := rank(now, t, p, nil)
 	if len(cands) == 0 {
 		if quotaBlocked {
 			if err := c.st.HoldEligible(now, t.ID, &fabricv0.Error{
@@ -243,12 +347,6 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		// an eligible task is not moving.
 		return false, nil
 	}
-	for i := range cands {
-		cands[i].score = score(t, cands[i], p.reserved, p.running, maxCost)
-	}
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
-	// ponytail: strict best-first. Ray picks randomly among the top-k to avoid
-	// herding; add that when there are more than three interchangeable nodes.
 
 	for _, cd := range cands {
 		// The wire grant is dated immediately before this request. The durable

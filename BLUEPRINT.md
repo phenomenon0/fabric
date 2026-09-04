@@ -861,7 +861,7 @@ An adapter is a Go package with one `Register(f *fabric.Fabric, cfg)` that calls
 | `adapters/voiceapi` | `tts.speak`, `tts.clone` | `:8000` chatterbox; `coqui_tts.py` as second backend | yes | proves one capability, two backends |
 | `adapters/vectordb` + `miniexa` | `vector.search`, `search.local` | `:4242`, `:8099` | yes | Query, not Task |
 | `adapters/comfy` | `image.generate`, `image.edit`, `upscale` | ComfyUI HTTP | yes | control-deck presets table as attrs |
-| `adapters/mlx` / `llamaapp` | `llm.generate` on depths-mac | `:8090`, `:9931` | yes | `reasoning_stream=true` attr |
+| `adapters/openai` | `llm.generate` | any OpenAI-compatible server: depths-mac `:8090` (mlx-dspark) and `:9931` (Llama.app), fedora-1 `:8081` | yes | one Provide per model the server lists; `server` and `model` attrs. Built as one adapter rather than `mlx` and `llamaapp` because the two differ only in a base URL, and residency is liveness here — the server holds every model it lists and evicts nothing |
 | `adapters/agentd` | `agent.run` | in-process (same binary) or `:4244` | **no** | a run is a Task in queue `agents`; tool calls become `Do`; approvals become `blocked` |
 | `adapters/halgw` | `device.query`, `device.command`, `device.admin` — the verb (`display.show`, `camera.ptz`, `sensors.read`) is a `method` field, not a capability name | `host/halgw` `:7476`, which owns nodehald/noderender/vizvim, the pool and at-most-once | `device.query` only | three names because §14 gates per NAME (§15.2): one `device.call` would put `time.now` behind the same human as `system.reboot`, one name per verb would put ~90 on every heartbeat. At-most-once, never retried (Invariant XII) |
 | `adapters/deck` | exposes the fabric as MCP tools | control-deck `/api/tools/catalog` | — | the deck's `ToolManifestEntry` is generated from `Capability` |
@@ -985,6 +985,7 @@ XV. **Coordinator authority is epoch-fenced like task ownership.** A worker neve
 | **6** Fleet cell | fleethub → Go Cell; `lease_epoch` on the wire to noderender; Pi as adapter host | Paused controller past lease cannot `scene.present` (pad rejects lower epoch); `viznode-fleet-smoke` re-enabled and *cannot* steal | halgw, registry, leader.py |
 | **7** Hetzner hub | leaf-node dial-out, `publish.static` from Hetzner | `Do` from a non-Tailscale client reaches omen via hub; JetStream domains isolated | nats leaf |
 | **8** Later | coordinator failover (§13.1), bus auth (§9.4), Postgres driver, historical fair share, gang, Zenoh backend, federation (§13.2) | Failover: partition test in §13.1 passes; auth: a worker with a foreign credential cannot receive another worker's `Assign` | Litestream, NATS nkeys |
+| **9** Control surface | §22: `control.go`'s six verbs, three renderings (CLI, MCP stdio, fabricd HTTP), and the tape | `fabric status` answers what seven separate probes used to; `fabric explain` names the filter that dropped every rejected worker and reserves nothing; `fabric call` on a §14-gated capability returns a task id with the handler never entered; the corpus reads a `fabric` row whose task ids are non-empty and whose two identical requests share one | agentd `facade/tape.go`, the six exporters it already runs |
 
 Phase 1 is the phase that matters. If its red-team test cannot be made to fail (by deleting the epoch predicate) and then pass, the rest is jewelry.
 
@@ -1008,9 +1009,12 @@ github.com/phenomenon0/fabric
   worker/              register.go, heartbeat.go, assign.go, ledger.go, renew.go
   object/              cas.go (cowrie multihash), shard.go, transfer.go
   cell/                spawn.go (KV CAS lease), mailbox.go, snapshot.go
-  cmd/fabricd/         coordinator = embedded nats + store + sched + HTTP (/tasks /workers /queues /approve)
+  control.go           §22's L2: Overview/List/Describe/Explain/Call over the ledger (same package: it needs fabric.go's seams)
+  cmd/fabric/          the CLI rendering; mcp.go is the MCP stdio rendering (six fixed tools, an HTTP client of fabricd)
+  cmd/fabricd/         coordinator = embedded nats + store + sched; http.go is §22's HTTP rendering, tape.go is L4
   cmd/fabric-worker/   loads adapters from a YAML list
-  adapters/{llamaswap,openai,probe,camofox,parakeet,voiceapi,vectordb,miniexa,comfy,agentd,halgw,deck}
+  adapters/{llamaswap,openai,probe,camofox,parakeet,voiceapi,vectordb,miniexa,comfy,agentd,halgw}
+  adapters/deck        SUPERSEDED by §22: the deck becomes a client of fabricd's HTTP, not an adapter
   internal/telemetry/  OTel setup, MapCarrier helpers
 ```
 
@@ -1032,6 +1036,151 @@ Estimated size: core (fabric, bus/nats, store, sched, worker, object, cell) ≈ 
 
 - **noderender epoch field** — the one change on the iOS side; needs the armv7s toolchain recipe in memory (`noderender-build-toolchain.md`).
 - **Fleet reach** — the pads are on the Pi island today; phase 6's adapter host is the Pi, and the Pi's route to omen is the USB gadget, not Wi-Fi. Verify before phase 6, not now.
+
+---
+
+## 22. The control surface
+
+§0 says the fabric is one system, not an assemblage. §4 gives that system a Go
+API, which is the right API for a program and the only API there was: until this
+section, nothing could call a capability except a Go program that imported the
+package, and nothing that happened inside the fabric was legible from outside it
+without reading the ledger by hand.
+
+The cost was measured, on one session, against the real fleet: seven separate
+probes (NATS, HTTP, `ss`, `pgrep`, sqlite, `claude mcp list`, a throwaway
+coordinator) to answer *what is running*; 2,555 lines of this document plus the
+source to learn what a capability is; a temporary coordinator on a scratch port
+to invoke exactly one capability; and, at the end, a corpus that read 3,018 runs
+across six harnesses and zero rows from fabric — the session was unrepeatable
+and unlearnable both.
+
+### The tower
+
+| L | What | Where |
+|---|---|---|
+| L0 | `Capability` — the atom | `proto/fabric/v0/worker.proto` |
+| L1 | `package fabric` — Provide/Do/Submit/Await/Watch | `fabric.go` |
+| L2 | six verbs over the ledger | `control.go`, same package |
+| L3 | renderings, **no logic** | `cmd/fabric` (CLI), `cmd/fabric/mcp.go` (MCP stdio), `cmd/fabricd/http.go` (HTTP) |
+| L4 | the tape | `cmd/fabricd/tape.go` → agentd's corpus |
+
+The six verbs are `Overview`, `List`, `Describe`, `Explain`, `Call`, and
+`Status`. They live in `package fabric` and not in a package of their own
+because the seams they need are already there: `(*Fabric).capability` resolves a
+capability across live workers, returns §14's gate verdict, refuses provider
+disagreement with `SCHEMA_MISMATCH`, and returns `NO_WORKER` naming the attrs.
+L2 is a file, not a layer.
+
+**The load-bearing invariant: an L3 rendering contains no logic.** Every verb is
+defined once, in L2, in Go. A rendering may marshal and print; it may never
+decide. Three surfaces that each re-derive "is this worker alive" are three
+surfaces that will disagree, and this document has already shipped one such
+disagreement — §15's adapter table described an `mlx` and a `llamaapp` adapter
+that were never built while `adapters/openai` had existed for phases. The
+invariant is therefore held by a test (`cmd/fabric-worker`'s drift test over
+§15's table, and `cmd/fabric`'s assertion that every advertised MCP tool reaches
+the route it claims), not by intention.
+
+### Read verbs open the ledger; write verbs go through the coordinator
+
+`fabric.Open` with a non-empty `Config.Store` CAS-claims the cell's coordinator
+lease. A second process may therefore *read* the ledger directly — which is what
+`fabric status`, `ls`, `describe` and `explain` do, working when fabricd is
+down — and may not write to it. So the surface that submits lives inside the
+process that already leads the cell, reached over a loopback socket with a
+bearer token minted 0600 beside the ledger. That is §18's HTTP line, finally
+built.
+
+This is **not** the `fabric.<cell>.task.submit` bus lane, refused three times
+in-tree and still refused: a NATS subject has no client principal to check.
+HTTP is a different trust boundary, and it is strictly more controlled than the
+filesystem access `fabric approve` already requires.
+
+### Explain: cost before commitment
+
+`Explain` re-runs §8's filter and score over the live adverts and stops before
+the bus call, naming — for every worker that would refuse the task — the filter
+that dropped it. It reserves nothing and runs nothing. It must state its own
+ceiling in its output, because it has one: the real reservation is the worker's
+ACK (Invariant II), and adverts, headroom and quota all move between the dry run
+and Submit.
+
+`sched.rank` is the shared half, called with a `noteFn` by `Explain` and with
+`nil` by `assign`, so the hot path allocates nothing and formats no strings.
+
+### MCP: six tools, never one per capability
+
+`bus.WorkerTTL` is 15 s. A manifest with one tool per capability is stale within
+one heartbeat and wrong on every reconnect. Six fixed tools whose *data* is live
+cannot drift, and `fabric_ls` and `fabric_describe` are how a client learns what
+the arguments mean at the moment it asks, from the advert itself.
+
+Each tool is an HTTP client of fabricd rather than a second read path, for the
+same reason as the invariant above.
+
+### `call` on a gated capability parks
+
+A §14-gated capability is submitted and parked: `call` returns `blocked`, the
+task id, and the `fabric approve` line. It never executes. This is the task
+lane, not `Do` — a Command never becomes a task row, so it could be neither
+approved nor taped, and one lane means one story.
+
+The request is built from the capability's own proto descriptor
+(`protoregistry` + `protojson`, strict): the descriptor **is** the schema and
+nothing is hand-written. The ceiling, stated in the error rather than crashed
+on: a capability whose request type is not linked into the binary is not
+callable this way.
+
+### L4: the tape
+
+Every finalized task is forwarded to agentd's corpus by a cursor poller in
+fabricd, matching the six exporters agentd already runs over other harnesses'
+SQLite. A poller and not a bus subscriber because `store.Watch` is per-task and
+in-process and §9.2's `task.ev` subject has no publisher.
+
+Four constraints, each of which silently corrupts the corpus if missed:
+
+1. **Fabric's own event names are rejected.** agentd's vocabulary is closed at
+   29 names; `SUBMITTED`/`ADMITTED`/`ASSIGNED` get a 400. They are mapped, and
+   the native name rides `metadata.native` — dsh's convention.
+2. **Fabric must post its own terminal event.** Recovery's sweep is filtered to
+   `harness IS NULL OR harness IN ('','agentd')` so it can never invent an
+   outcome for a foreign run, so nothing else will ever close a fabric run.
+3. **`PLACEMENT_DECIDED` is already taken** — 8,867 dsh rows meaning model
+   routing. Node placement is told apart by `metadata.harness`, which every
+   event carries and not just the batch. The node itself is lifted out of the
+   `ASSIGNED` row, because Commit and Fail null the lease columns and a
+   finalized row cannot say where it ran.
+4. **The grading key is `capability + sha256(request)`.** Not the run token,
+   which hashes `run_id` and `minted_at_ms` and so is distinct per run; not
+   `request_fp`, which is the digest of the request *type* and so is identical
+   for every call to a capability.
+
+**Metadata only.** Not the request, not the reply, and not the `payload_json` of
+a worker's own `RunAppend` rows: a forwarder shipping handler payloads would be
+an egress path sitting outside `Append`'s redaction, which is where redaction is
+the choke point. The §4.2 code is carried; the error message is not.
+
+Off by default (`-tape`), because a coordinator posting to a daemon nobody asked
+for is a surprise, not observability.
+
+### Success criterion (Rule 4)
+
+With fabricd up:
+
+```
+fabric status                      # what seven probes used to answer
+fabric describe probe.echo         # ends with the exact `fabric call` line
+fabric explain  probe.echo         # ranked candidates, every rejection named, the ACK caveat
+fabric call probe.echo '{"text":"hi"}'          # a reply from a real worker
+fabric call <gated cap> '{...}'                 # blocked + task id; the handler never ran
+sqlite3 ~/.agentd/corpus.db "select harness,count(*),sum(task_id!='') from runs group by 1"
+```
+
+The last must show a `fabric` row with non-empty task ids, and two calls with
+the same request must share one. Then the drift test proves itself: rename a
+capability in `adapters/` without touching §15 and CI fails.
 
 ---
 
@@ -2553,6 +2702,94 @@ Still open, unchanged: the op-lane epoch fence (spec debt by decision), and the
 unbounded replay length itself — retention bounds the journal of tasks that are
 *over*, not the journal of one long-running agent, which is the compaction
 question the ratification row left ranked and deferred.
+
+### 2026-09-04 — §22: the control surface, and the tape
+
+§18's HTTP line, frozen since phase 0 and never built, is built. Two gaps
+closed together because they were one gap: nothing could call a capability
+except a Go program that imported this module, and therefore there was no place
+an action could be *seen* on the way past. A fabric with no surface of its own
+writes nothing to the corpus — 3,018 runs across six harnesses and zero fabric
+rows, measured the day before this landed.
+
+What it cost, before: seven separate probes (NATS, HTTP, `ss`, `pgrep`,
+sqlite, `claude mcp list`, a throwaway coordinator) to answer "what is
+running?", and a temporary fabricd on a temporary port to invoke one
+capability. §22 has the whole argument; the table below is only what changed.
+
+| § | Was | Now | Why |
+|---|---|---|---|
+| §18 layout | `cmd/fabricd/ … + HTTP (/tasks /workers /queues /approve)`, unbuilt | `cmd/fabricd/http.go`, plus `control.go`, `sched/explain.go`, `cmd/fabric/mcp.go`, `cmd/fabricd/tape.go` | Six verbs defined once in `package fabric`; three renderings that only marshal. |
+| §18 `adapters/deck` | an adapter | **superseded** | The deck has no NATS client and never did. It becomes a client of fabricd's HTTP, which is the surface it needed all along. |
+| §17 | no row for any of this | phase 9 | — |
+| §9.2 `fabric.<cell>.task.submit` | refused (no subscriber, no client principal) | **still refused** | HTTP is a different trust boundary: a socket has a peer, a subject does not. Loopback-checked at bind, 0600 bearer token, and strictly more controlled than the filesystem access `fabric approve` already needs. |
+
+**Two corrections this work forced**, both caught by running it against real
+data rather than by reading:
+
+1. **The grading key is not the run token and not the request fingerprint.**
+   The plan prescribed `identity.ValueHash` over the run claim; `store.RunClaim.RunToken`
+   hashes `run_id` and `minted_at_ms`, so every task's token is distinct by
+   construction and `GROUP BY (task_id, harness)` would return one row per run —
+   the exact query the tape exists to make answerable. The obvious substitute is
+   worse: `store.Task.RequestFP` is `Capability.request_fp`, the digest of the
+   request *type*, so it is identical for every call to a capability and would
+   collapse a whole capability into one task. It is `capability + ":" +
+   sha256(request)`, with `RequestRef` used when the request spilled to an
+   object. Ceiling, stated in the code: two encodings of the same logical
+   message hash differently.
+2. **A finalized task cannot say where it ran.** `Commit` and `Fail` null
+   `lease_owner` and `lease_node`, so the terminal row has no node — and a
+   `PLACEMENT_DECIDED` with an empty node is not a placement record. The worker
+   is lifted out of the `ASSIGNED` journal row, which is the only row that names
+   it (`canonObj("worker", worker)` in `LeaseAt`), and the node is its first
+   token. Lifting one field out of one row is not forwarding payloads.
+
+**Metadata only, by decision.** Capability, node, worker, queue, attempt,
+duration, §4.2 code, cost. No request or reply bytes ever: a forwarder that
+shipped handler payloads would be an egress path sitting outside agentd's
+`Append` redaction, which is the choke point that has to stay the only one.
+The terminal event carries `task.Error.GetCode()` and not its message, because
+the code is what a query groups on and the message is where a handler's own
+words would leak. `-tape` is off by default — a coordinator that posts to a
+daemon nobody asked for is a surprise, not observability.
+
+**Pinned by** thirteen tests, every one mutation-checked.
+`TestEveryAdvertisedToolReachesItsRoute` is the one that holds the invariant:
+it asserts the tool count and then that each advertised MCP tool produces the
+exact HTTP route it claims, so a tool that grew its own logic fails. Beside it,
+`TestTheControlSurfaceRefusesToBindOffLoopback` (passed a nil fabric on
+purpose: reaching route construction means the socket is already bound, and a
+nil panic is a louder failure than a missed assert),
+`TestNoTokenNeverReachesAHandler`, `TestATokenOtherUsersCanReadIsRefused`,
+`TestAFabricRefusalIsAToolResultNotAProtocolError`,
+`TestTheCursorPassesTasksThatFinishInTheSameMillisecond` (finalized_at is
+milliseconds and ties are ordinary, so the cursor is the pair),
+`TestTheTapeCarriesTheCodeAndNotTheMessage`,
+`TestTheGradingKeyGroupsTheSameCallAcrossRuns` (holds `RequestFP` constant
+while varying the request, so it cannot pass through the type fingerprint), and
+`TestPlacementAndOutcomeBothNameTheNodeThatRanIt` (first asserts the finalized
+row's lease columns are empty, so it would fail if it stopped reading
+`ASSIGNED`).
+
+**Verified live**, end to end, which is what found both corrections: MCP stdio
+→ fabricd HTTP → a real probe worker → `{"text":"hello over mcp"}`, and the
+corpus then reading
+
+```
+fabric|2|2                            -- harness, runs, runs with a task_id
+probe.echo:cfee3cb1…|2                -- two identical requests, one task id
+probe.echo:fd856ab2…|1                -- a different request, its own
+```
+
+with the run's events reading `RUN_STARTED → STEP_STARTED → PLACEMENT_DECIDED →
+TOOL_CALL_STARTED → TOOL_CALL_COMPLETED → RUN_COMPLETED`, every row carrying
+`native` (the fabric name), `capability`, `queue`, `node` and `worker`.
+
+Still open: observed latency from the tape feeding back into `Explain`'s
+scoring — the tape is the prerequisite, the scoring change is its own decision
+once there are enough rows to learn from. And cross-run dedupe of tool results
+remains permanently out of scope: the fingerprint groups, it never skips work.
 
 ### 2026-09-04 — a scrape surface, because both live-gate findings were invisible from outside the process
 

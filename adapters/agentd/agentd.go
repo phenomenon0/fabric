@@ -66,13 +66,18 @@ type Config struct {
 // dedupes steps — exactly-once lives at the step/tool level, and a *specific*
 // interrupted non-idempotent tool parks the run in blocked as agentd's own
 // decision, not fabric's task-level auto-block.
+// Cap is the one name this adapter serves. It is a constant so BLUEPRINT
+// §15's table can be checked against it (cmd/fabric-worker's drift test)
+// rather than trusted.
+const Cap = "agent.run"
+
 func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	log := cfg.Log
 	if log == nil {
 		log = slog.Default()
 	}
 	return fabric.Provide[*fabricv0.RunRequest, *fabricv0.RunReply](f, fabric.Capability{
-		Name:       "agent.run",
+		Name:       Cap,
 		Idempotent: true,
 		Attrs:      map[string]string{"runtime": "agentd"},
 	}, func(runCtx context.Context, in *fabricv0.RunRequest) (*fabricv0.RunReply, error) {
