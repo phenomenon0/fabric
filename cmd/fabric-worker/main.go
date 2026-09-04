@@ -21,7 +21,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/phenomenon0/agentd/facade"
 	"github.com/phenomenon0/fabric"
+	agentdadapter "github.com/phenomenon0/fabric/adapters/agentd"
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
 	"github.com/phenomenon0/fabric/adapters/openai"
 	"github.com/phenomenon0/fabric/adapters/probe"
@@ -37,6 +39,10 @@ type opts struct {
 	oaiURL   string
 	oaiName  string
 	oaiVRAM  int64
+	agentWS  string
+	agentLLM string
+	agentMod string
+	agentMax int
 }
 
 // adapter is one entry of the registry: what it serves, and how it registers.
@@ -59,7 +65,7 @@ type adapter struct {
 // adapter advertises one capability per model and republishes the set on a
 // residency ticker — a shape a single (cap, handler) tuple cannot hold.
 //
-// ponytail: three entries. §11's others (comfy, shell, fleet) are separate
+// ponytail: four entries. §11's others (comfy, shell, fleet) are separate
 // packages that will register the same way; an empty registry with a plugin
 // loader would be scaffolding for code nobody has written.
 var adapters = map[string]adapter{
@@ -78,6 +84,41 @@ var adapters = map[string]adapter{
 	}},
 	"openai": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM})
+	}},
+	// agentd is §17 row 5: one agent.run task IS one agentd run, and the run's
+	// journal IS the task's ledger. Until this entry existed the adapter was
+	// reachable only from its own tests and from an in-process harness, which
+	// is to say `agent.run` was a capability no deployed worker could serve.
+	"agentd": {serves: []string{"agent.run"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
+		// Fatal rather than defaulted: filepath.Abs("") is the process's
+		// working directory, so an empty root does not fail, it silently jails
+		// an LLM's bash and write_file to wherever systemd happened to start
+		// this worker. There is no safe guess for "which directory may this
+		// run edit".
+		if o.agentWS == "" {
+			return fmt.Errorf("-agentd.workspace is required (the root a run's file tools are jailed to)")
+		}
+		if o.agentMod == "" {
+			return fmt.Errorf("-agentd.model is required (the model name -agentd.llm-base is asked for)")
+		}
+		tools, err := facade.Builtins(o.agentWS)
+		if err != nil {
+			return err
+		}
+		// Deliberately no LLMAPIKey / VaultDB / VaultWrapKey. The vault is
+		// reached through a second pool over the coordinator's SQLite file,
+		// which a worker on another host cannot open (the bus secrets lane
+		// does not exist yet — adapters/agentd/agentd.go's Config). A keyed
+		// run already fails closed there; wiring a flag that works only when
+		// the worker happens to be co-located with the coordinator would make
+		// that failure depend on topology instead of on configuration.
+		return agentdadapter.Register(ctx, f, agentdadapter.Config{
+			WorkspaceRoot: o.agentWS,
+			LLMBaseURL:    o.agentLLM,
+			LLMModel:      o.agentMod,
+			MaxSteps:      o.agentMax,
+			Tools:         tools,
+		})
 	}},
 }
 
@@ -207,7 +248,7 @@ func run() error {
 		node    = flag.String("node", host, "node name; the worker id is <node>.<boot>")
 		cellN   = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds   = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai)")
+		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai, agentd)")
 		maxc    = flag.Uint("max-concurrency", 4, "most tasks to run at once")
 		resFlag = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
 		// Off by default, and it has to be: only a handler that calls
@@ -231,6 +272,19 @@ func run() error {
 		// worst. Empty means unknown (§15's mlx row runs on unified memory,
 		// where there is no separate pool to book).
 		oaiVRAM = flag.String("openai.vram", "", "VRAM to reserve per call, e.g. 16GiB; empty = unknown (unified memory)")
+		// No default: see the registry entry. This is the directory an LLM's
+		// bash and write_file are confined to, and the wrong guess is not a
+		// misconfiguration, it is an escape.
+		agentWS = flag.String("agentd.workspace", "", "workspace root a run's file tools are jailed to (required by -adapters agentd)")
+		// llama-swap's OpenAI surface on this node, which every machine in
+		// §15's fleet already runs; the /v1 suffix is part of the base URL
+		// agentd's client expects (internal/core/llm_client.go).
+		agentLLM = flag.String("agentd.llm-base", "http://127.0.0.1:8080/v1", "OpenAI-compatible base URL a run's LLM calls go to")
+		agentMod = flag.String("agentd.model", "", "model name to ask -agentd.llm-base for (required by -adapters agentd)")
+		// A ceiling, not a target: a RunRequest carrying its own max_steps
+		// overrides this per task (adapters/agentd/agentd.go). It exists so a
+		// prompt that never converges costs a bounded number of model calls.
+		agentMax = flag.Int("agentd.max-steps", 20, "most loop steps one run may take when the request does not say")
 	)
 	flag.Parse()
 	log := slog.Default()
@@ -288,7 +342,8 @@ func run() error {
 	defer f.Close()
 
 	o := opts{swapURL: *swapURL, swapConf: *swapConf,
-		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes}
+		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes,
+		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax}
 	for _, name := range chosen {
 		if err := adapters[name].register(ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)
