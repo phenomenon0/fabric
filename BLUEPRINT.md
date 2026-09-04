@@ -863,7 +863,7 @@ An adapter is a Go package with one `Register(f *fabric.Fabric, cfg)` that calls
 | `adapters/comfy` | `image.generate`, `image.edit`, `upscale` | ComfyUI HTTP | yes | control-deck presets table as attrs |
 | `adapters/mlx` / `llamaapp` | `llm.generate` on depths-mac | `:8090`, `:9931` | yes | `reasoning_stream=true` attr |
 | `adapters/agentd` | `agent.run` | in-process (same binary) or `:4244` | **no** | a run is a Task in queue `agents`; tool calls become `Do`; approvals become `blocked` |
-| `adapters/halgw` | `display.show`, `display.cast`, `scene.present`, `asset.put`, `sensors.*`, `camera.ptz` | nodehald/noderender/vizspring via `halgw.py` semantics | **no** for Commands | at-most-once, never retried (Invariant XII); Query verbs never lease-gated |
+| `adapters/halgw` | `device.query`, `device.command`, `device.admin` — the verb (`display.show`, `camera.ptz`, `sensors.read`) is a `method` field, not a capability name | `host/halgw` `:7476`, which owns nodehald/noderender/vizvim, the pool and at-most-once | `device.query` only | three names because §14 gates per NAME (§15.2): one `device.call` would put `time.now` behind the same human as `system.reboot`, one name per verb would put ~90 on every heartbeat. At-most-once, never retried (Invariant XII) |
 | `adapters/deck` | exposes the fabric as MCP tools | control-deck `/api/tools/catalog` | — | the deck's `ToolManifestEntry` is generated from `Capability` |
 
 ### 15.1 Day one, end to end (40 lines)
@@ -885,8 +885,16 @@ audio, _ := fabric.Put(ctx, f, wavFile, "fabric.audio.Wav")                     
 id, _  := fabric.Submit(ctx, f, "audio.transcribe", &parakeet.Request{Audio: audio.Proto()}, fabric.Queue("batch"), fabric.Inputs(audio)) // Task
 tx, _  := fabric.Await[parakeet.Transcript](ctx, f, id)
 sum, _ := fabric.Do[llm.Reply](ctx, f, "llm.generate", &llm.Request{Model: "qwen3.6", Prompt: tx.Text}, fabric.Timeout(60*time.Second)) // placed on omen (resident) or mac
-_ = fabric.Do[halgw.Ack](ctx, f, "display.show", &halgw.Show{Node: "ipad-b", Text: sum.Text})                 // at-most-once Command
+show, _ := structpb.NewStruct(map[string]any{"endpoint": "hal://fleet/ipad-b/render", "method": "display.show", "args": map[string]any{"text": sum.Text}})
+_ = fabric.Do[*structpb.Struct](ctx, f, "device.command", show)                                               // at-most-once Command (Invariant XII)
 ```
+
+The pad is addressed in the request because `Do` reserves nothing and §8 places
+nothing: `fabric.Placed` is empty on the Command lane, so the caller names the
+endpoint itself. On the task lane it is the other way round — `Submit` with
+`fabric.Attr("node", "ipad-b")` picks the advert, the handler reads the endpoint
+back out of `Placed`, and a request that also names one and disagrees is refused
+`SCHEMA_MISMATCH` rather than silently landing on the wrong glass.
 
 The same script works with `Bus: fabric.InProcess()` and every adapter loaded locally (Invariant VII).
 
@@ -905,6 +913,37 @@ The same script works with `Bus: fabric.InProcess()` and every adapter loaded lo
 | Epoch bump | `boot_id` change | invalidate every reservation on that pad |
 
 Clock domains stay explicit: Unix ms (`time.now.wall_ms`), CFAbsoluteTime (`CF_EPOCH_MS = 978307200000`), device monotonic µs. The adapter owns the conversion; the fabric never sees a pad timestamp.
+
+`adapters/halgw` is that adapter, and it reaches the fleet through
+`ipad-lab/host/halgw` rather than re-deriving three transports: halgw already owns
+at-most-once delivery, the connection pool and the error taxonomy, and a second
+answer to "did that verb run" is the one thing a physical device cannot be asked
+twice. What lands there and what does not:
+
+- **Command / Query rows: done.** Three capability names, not forty, because §14's
+  gate is evaluated per NAME on the Command lane: `device.query` (read-only,
+  idempotent), `device.command` (reversible, external, `Idempotent: false`) and
+  `device.admin` (destructive — `system.reboot`, `apps.kill`, `mesh.relay`,
+  `lease.*`, `asset.evict`). An unclassified verb lands on `device.admin`, and each
+  handler refuses a method that is not on its own lane, or naming `system.reboot`
+  in a `device.query` request would walk straight around the gate.
+- **`device.admin` runs today, with a human in it.** §14's gate is not the same as
+  unusable: on the *task* lane the loop is already complete — `Submit` returns
+  `blocked` with `APPROVAL_REQUIRED` and dispatches nothing, `fabric.Resume`
+  releases it, `Idempotent: false` makes an interrupted attempt re-park instead of
+  re-running, and the verb reaches the pad exactly once. What is still missing is
+  the *Command* lane's approval path (§21 phase 4 round 3): `Do` on a gated name
+  answers BLOCKED with nowhere to go. A caller that wants `system.reboot` uses
+  Submit + Resume.
+- **Epoch bump row: half.** A request may carry `boot_id` and is refused
+  `LEASE_LOST` *before dispatch* if the pad's has moved; every reply carries the
+  current one. That is the fabric half. The device half — the pad carrying an epoch
+  on the wire (research/08 §4) — is a SceneServer.m change and a deploy, and the
+  pads are unreachable on `10.0.40.0/24` until the island route is restored.
+- **Not yet: Task (two-phase), Lease, Event, Stream and ObjectRef rows.**
+  `window.level10000` / `radio.ibss` are not advertised, so nothing reserves the
+  renderer's exclusive window; `scene.prepare` + `scene.present{at_mono_us}` goes
+  through `device.command` as two ordinary calls with no reservation between them.
 
 ---
 

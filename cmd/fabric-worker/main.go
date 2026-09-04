@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"github.com/phenomenon0/agentd/facade"
 	"github.com/phenomenon0/fabric"
 	agentdadapter "github.com/phenomenon0/fabric/adapters/agentd"
+	"github.com/phenomenon0/fabric/adapters/halgw"
 	"github.com/phenomenon0/fabric/adapters/llamaswap"
 	"github.com/phenomenon0/fabric/adapters/openai"
 	"github.com/phenomenon0/fabric/adapters/probe"
@@ -33,15 +35,18 @@ import (
 // than a closure over the flag pointers so pick's registry stays a plain map
 // that a test can drive without parsing flags.
 type opts struct {
-	swapURL  string
-	swapConf string
-	oaiURL   string
-	oaiName  string
-	oaiVRAM  int64
-	agentWS  string
-	agentLLM string
-	agentMod string
-	agentMax int
+	swapURL    string
+	swapConf   string
+	oaiURL     string
+	oaiName    string
+	oaiVRAM    int64
+	agentWS    string
+	agentLLM   string
+	agentMod   string
+	agentMax   int
+	halgwURL   string
+	halgwToken string
+	halgwAttrs string
 }
 
 // adapter is one entry of the registry: what it serves, and how it registers.
@@ -119,6 +124,48 @@ var adapters = map[string]adapter{
 			Tools:         tools,
 		})
 	}},
+	// halgw is §15's fleet, and it is three capability names rather than forty
+	// verbs because §14's approval gate is evaluated per capability NAME: one
+	// device.call would put time.now behind the same human as system.reboot,
+	// and one name per verb would put ~90 entries on every heartbeat. The
+	// gateway keeps the transports, the pool and the at-most-once rule; this
+	// entry is only what makes those three names something a deployed worker
+	// can serve instead of a package that its own tests import.
+	//
+	// An unreachable fleet is deliberately not an error: Register warns and
+	// provides nothing, so `-adapters halgw` alone on a night when the pads are
+	// off the network comes up healthy advertising nothing at all. Pair it with
+	// probe on any node that has to stay visible through that.
+	"halgw": {serves: []string{halgw.CapQuery, halgw.CapCommand, halgw.CapAdmin},
+		register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
+			attrs, err := halgwAttrs(o.halgwAttrs)
+			if err != nil {
+				return err
+			}
+			return halgw.Register(ctx, f, halgw.Config{
+				URL: o.halgwURL, Token: o.halgwToken, Attrs: attrs,
+			})
+		}},
+}
+
+// halgwAttrs reads the operator-authored file named by -halgw.attrs:
+// {"ipad-e": {"bias.media": "-533ms"}}, keyed by node or endpoint. It is its
+// own file and not ipad-lab's fleet.json on purpose — that one carries tokens,
+// is 0600 and is gitignored against a live remote, and a flag that accepted it
+// would invite a copy of it into a config directory that is none of those.
+func halgwAttrs(path string) (map[string]map[string]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]map[string]string
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("-halgw.attrs %s: %w", path, err)
+	}
+	return out, nil
 }
 
 // pick resolves the -adapters list to registry names, in the order given. A
@@ -200,7 +247,7 @@ func run() error {
 		node    = flag.String("node", host, "node name; the worker id is <node>.<boot>")
 		cellN   = flag.String("cell", "home", "cell name (§9.2 subject prefix)")
 		creds   = flag.String("creds", "", "NATS credentials file (§9.4); empty means no auth")
-		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai, agentd)")
+		names   = flag.String("adapters", "probe", "comma-separated adapters to serve (probe, llamaswap, openai, agentd, halgw)")
 		maxc    = flag.Uint("max-concurrency", 4, "most tasks to run at once")
 		resFlag = flag.String("resources", "", "extra capacity, e.g. vram_bytes=24GiB,disk_bytes=200GiB")
 		// Off by default, and it has to be: only a handler that calls
@@ -237,6 +284,17 @@ func run() error {
 		// overrides this per task (adapters/agentd/agentd.go). It exists so a
 		// prompt that never converges costs a bounded number of model calls.
 		agentMax = flag.Int("agentd.max-steps", 20, "most loop steps one run may take when the request does not say")
+		// Loopback, because halgw is: it holds the fleet token and speaks to
+		// the pads' unauthenticated ports, so it binds 127.0.0.1 and a worker
+		// on another host reaches the fleet through its own gateway, not this
+		// one. Invariant VI still holds — the URL says where the door is, the
+		// advert's attrs say what is behind it.
+		halgwURL = flag.String("halgw.url", "http://127.0.0.1:7476", "halgw base URL")
+		// Empty reads ~/.config/fleethub.token, which is where the gateway's
+		// own launcher already puts it. Prefer that to passing the value: a
+		// token on the command line is in ps output for every user on the box.
+		halgwTok  = flag.String("halgw.token", "", "X-Fleet-Token; empty reads ~/.config/fleethub.token")
+		halgwAttr = flag.String("halgw.attrs", "", "JSON file of per-endpoint advert attrs, e.g. {\"ipad-e\":{\"bias.media\":\"-533ms\"}}")
 	)
 	flag.Parse()
 	log := slog.Default()
@@ -295,7 +353,8 @@ func run() error {
 
 	o := opts{swapURL: *swapURL, swapConf: *swapConf,
 		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes,
-		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax}
+		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax,
+		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr}
 	for _, name := range chosen {
 		if err := adapters[name].register(ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)
