@@ -155,11 +155,14 @@ type pass struct {
 	nodeAdvertisedFree map[string]map[string]int64
 	running            map[string]int64
 	quotas             map[string]map[string]int64
-	// sick reports a quarantined node, and is nil when nobody can answer.
-	// Quarantine lives in the coordinator's memory and is deliberately not
-	// persisted (see quarantine.go), so place fills this in and Explain — which
-	// holds a store and no coordinator — cannot. A nil predicate means "no
-	// grudges known", which is the same state a freshly elected leader is in.
+	// sick reports a quarantined node. place fills it from c.quarantined; nil
+	// means "no grudges known", the state a freshly elected leader is in.
+	//
+	// ponytail: Explain leaves it nil, because quarantine lives in coordinator
+	// memory and is deliberately not persisted (quarantine.go) while Explain
+	// holds a store and no coordinator. Persist the counters, or hand Explain a
+	// coordinator, if a dry run that silently lists a passed-over node costs
+	// somebody an afternoon.
 	sick func(node string, now time.Time) bool
 }
 
