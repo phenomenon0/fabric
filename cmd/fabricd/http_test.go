@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/phenomenon0/fabric/store"
 )
 
 // The control surface is the one path from an unauthenticated local process to
@@ -89,5 +91,69 @@ func TestATokenOtherUsersCanReadIsRefused(t *testing.T) {
 	}
 	if _, err := loadOrMintToken(path); err == nil {
 		t.Fatal("a world-readable token file was accepted")
+	}
+}
+
+// TestSettingAQuotaLeavesTheRestOfTheQueueAlone pins why the read-modify-write
+// is in the handler and not in the CLI. SetQueue writes every column, so the
+// only safe way to change one is to send back the row you read. When the CLI
+// held the ledger open it did that locally; over HTTP the client would have to
+// send a whole queue, and the first caller that sent only the quota — which is
+// the only field the verb names — would silently zero the weight and the
+// max_running an operator set months earlier.
+func TestSettingAQuotaLeavesTheRestOfTheQueueAlone(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+	max := int64(7)
+	if err := st.SetQueue(store.Queue{ID: "batch", Weight: 3, MaxRunning: &max}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	routes(nil, st, quiet()).ServeHTTP(rec,
+		httptest.NewRequest("POST", "/queues/batch/quota", strings.NewReader(`{"quota":{"cpu":4}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST quota: %d %s", rec.Code, rec.Body)
+	}
+
+	qs, err := st.Queues()
+	if err != nil {
+		t.Fatalf("queues: %v", err)
+	}
+	for _, q := range qs {
+		if q.ID != "batch" {
+			continue
+		}
+		if q.Quota["cpu"] != 4 {
+			t.Errorf("quota = %v, want cpu=4", q.Quota)
+		}
+		if q.Weight != 3 {
+			t.Errorf("weight = %v, want the 3 it was set to: the quota verb rewrote a column it was not asked about", q.Weight)
+		}
+		if q.MaxRunning == nil || *q.MaxRunning != 7 {
+			t.Errorf("max_running = %v, want 7: setting a quota cleared a limit the operator set separately", q.MaxRunning)
+		}
+		return
+	}
+	t.Fatal("queue batch is gone")
+}
+
+// TestAQuotaOnANonexistentQueueIs404 keeps a typo from reading as success. The
+// verb has no body to return, so a 200 with nothing in it is exactly what a
+// silently-dropped write looks like.
+func TestAQuotaOnANonexistentQueueIs404(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+	rec := httptest.NewRecorder()
+	routes(nil, st, quiet()).ServeHTTP(rec,
+		httptest.NewRequest("POST", "/queues/btach/quota", strings.NewReader(`{"quota":{"cpu":4}}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("quota on a queue that does not exist = %d %s, want 404", rec.Code, rec.Body)
 	}
 }

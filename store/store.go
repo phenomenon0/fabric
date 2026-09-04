@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,6 +89,37 @@ func (s *Store) begin() (*sql.Tx, error) {
 // Txns is the number of write transactions begun, for tests that assert the
 // batching in §5.3's RENEW.
 func (s *Store) Txns() uint64 { return s.txns.Load() }
+
+// OpenReadOnly opens an existing ledger for reading. Both pools are mode=ro, so
+// a write reaching this handle fails with SQLite's own "readonly database"
+// rather than landing in a file another process leads (§13.1 rule 3).
+//
+// That is the point of it: the CLI answers questions off the ledger file
+// because going through fabricd for a read would make asking a question
+// contend for leadership, but the same handle used to let it write behind the
+// leader's back. The type system cannot tell those apart — the driver can.
+//
+// No migrate and no seedQueues, because both write. A ledger that does not
+// exist yet is an error here instead of an empty database that answers every
+// question with "nothing", which is the failure mode of creating one on read.
+func OpenReadOnly(path string) (*Store, error) {
+	if path != ":memory:" {
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("fabric/store: no ledger at %s: %w", path, err)
+		}
+	}
+	r, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		return nil, err
+	}
+	w, err := sql.Open("sqlite", dsn(path, true))
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	w.SetMaxOpenConns(1)
+	return &Store{w: w, r: r, done: make(chan struct{}), subs: map[int]chan struct{}{}}, nil
+}
 
 // Open opens (creating if needed) the coordinator database and seeds §7's four
 // queues on first use.

@@ -148,6 +148,33 @@ func routes(f *fabric.Fabric, st *store.Store, log *slog.Logger) http.Handler {
 		}
 		reply(w, none{}, st.Reject(time.Now(), r.PathValue("id"), in.Reason, store.PrincipalCoordinator))
 	})
+	// §7's ceiling. The read-modify-write is here and not in the caller because
+	// SetQueue writes every column: a client that sent a whole Queue would have
+	// to know the weight and max_running it never meant to touch, and the first
+	// one that guessed would silently clear them.
+	mux.HandleFunc("POST /queues/{id}/quota", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Quota map[string]int64 `json:"quota"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		qs, err := st.Queues()
+		if err != nil {
+			fail(w, statusFor(err), err)
+			return
+		}
+		for _, q := range qs {
+			if q.ID != r.PathValue("id") {
+				continue
+			}
+			q.Quota = in.Quota
+			reply(w, none{}, st.SetQueue(q))
+			return
+		}
+		fail(w, http.StatusNotFound, errors.New("no queue "+r.PathValue("id")))
+	})
 	return mux
 }
 

@@ -2,12 +2,18 @@
 //
 // It speaks two ways, because the fabric has two surfaces and they are not the
 // same one. `workers` reads the live advert keyspace over NATS (§9.2): that is
-// a fact about who is up right now and it lives on the bus. `blocked`,
-// `approve`, `reject` and `quota` are writes to the coordinator's ledger, which
-// is a file — §14's approval and §7's quota are both columns, and there is no
-// bus lane for either, so they take -db. `enroll` mints §9.4 credentials for a
-// node's worker, writing auth/ files next to the ledger — enroll is not a bus
-// operation, it is the operator ssh'ing to the coordinator host.
+// a fact about who is up right now and it lives on the bus. `status`, `ls`,
+// `blocked`, `describe` and `explain` are questions about the coordinator's
+// ledger, which is a file, so they open it directly with -db — read-only,
+// because a CLI that opened it the way the coordinator does would contend for
+// leadership just to answer a question.
+//
+// `approve`, `reject`, `quota <queue> k=n` and `call` change that ledger, and
+// they go to fabricd over -http instead. The file is the leader's (§13.1 rule
+// 3): a second process writing it works right up until the write needed the
+// coordinator to know, and then it does not. `enroll` mints §9.4 credentials
+// for a node's worker, writing auth/ files next to the ledger — enroll is not
+// a bus operation, it is the operator ssh'ing to the coordinator host.
 //
 // ponytail: no `submit` or `watch`. §9.2 names fabric.<cell>.task.submit and
 // nothing subscribes it yet, because Submit is a call into the coordinator's
@@ -17,6 +23,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -86,7 +93,7 @@ func run() error {
 	timeout := fs.Duration("timeout", 5*time.Minute, "how long call waits for a reply")
 	// The default is fabricd's own, so the two binaries agree about the file
 	// when both are run from the coordinator's working directory.
-	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, for the commands that write it")
+	db := fs.String("db", "fabric.db", "coordinator's SQLite ledger, read directly by the commands that only ask")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		fs.PrintDefaults()
@@ -128,8 +135,22 @@ func run() error {
 		fmt.Printf("wrote %s; ship it to %s over ssh/Tailscale and run fabric-worker with -creds %s (renew within %s)\n",
 			p, args[1], p, enroll.CredentialTTL)
 		return nil
-	case "status", "ls", "describe", "explain", "blocked", "approve", "reject", "quota":
-		st, err := store.Open(*db)
+	case "approve":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: fabric approve <task-id>")
+		}
+		return post(*httpAddr, *db, "/tasks/"+args[1]+"/approve", nil, *timeout, &struct{}{})
+	case "reject":
+		if len(args) < 3 {
+			// The reason is not optional: it is what Await hands the caller
+			// instead of a result (§14), and "rejected: " with nothing after
+			// it tells whoever is waiting nothing at all.
+			return fmt.Errorf("usage: fabric reject <task-id> <reason>")
+		}
+		body, _ := json.Marshal(map[string]string{"reason": strings.Join(args[2:], " ")})
+		return post(*httpAddr, *db, "/tasks/"+args[1]+"/reject", body, *timeout, &struct{}{})
+	case "status", "ls", "describe", "explain", "blocked", "quota":
+		st, err := store.OpenReadOnly(*db)
 		if err != nil {
 			return err
 		}
@@ -138,8 +159,9 @@ func run() error {
 		// The reads open the ledger file rather than talking to fabricd,
 		// because fabric.Open with a Config.Store leads the cell: a CLI that
 		// opened the coordinator's DB the same way the coordinator does would
-		// contend for leadership just to answer a question. Reading is safe;
-		// writing from here would not be, which is what fabricd's HTTP is for.
+		// contend for leadership just to answer a question. The handle is
+		// read-only, so the next write added here fails on its first run
+		// instead of landing in a file the coordinator leads (§13.1 rule 3).
 		case "status":
 			return statusCmd(st, time.Now())
 		case "ls":
@@ -158,25 +180,8 @@ func run() error {
 			return explainCmd(st, time.Now(), args[1], a, *queue)
 		case "blocked":
 			return blocked(st)
-		case "approve":
-			if len(args) != 2 {
-				return fmt.Errorf("usage: fabric approve <task-id>")
-			}
-			// §B.3.3's decision-time principal, stated by the caller: this CLI
-			// reads the ledger file, so by §A.2.4's trust rule it is the
-			// operator — the store's PrincipalCoordinator. Tier 1 replaces the
-			// constant with the caller's authenticated identity.
-			return st.Resume(time.Now(), args[1], store.PrincipalCoordinator)
-		case "reject":
-			if len(args) < 3 {
-				// The reason is not optional: it is what Await hands the caller
-				// instead of a result (§14), and "rejected: " with nothing
-				// after it tells whoever is waiting nothing at all.
-				return fmt.Errorf("usage: fabric reject <task-id> <reason>")
-			}
-			return st.Reject(time.Now(), args[1], strings.Join(args[2:], " "), store.PrincipalCoordinator)
 		default:
-			return quota(st, args[1:])
+			return quota(st, *httpAddr, *db, *timeout, args[1:])
 		}
 	}
 	fs.Usage()
@@ -207,11 +212,11 @@ func blocked(st *store.Store) error {
 	return nil
 }
 
-// quota prints or sets §7's ceiling. Setting it is a read-modify-write of the
-// whole row because SetQueue writes every column: a quota set through a partial
-// struct would silently clear the weight and max_running the operator never
-// mentioned.
-func quota(st *store.Store, args []string) error {
+// quota prints §7's ceiling off the ledger and sets it through fabricd. The
+// read-modify-write lives in the handler because SetQueue writes every column:
+// a quota set through a partial struct would silently clear the weight and
+// max_running the operator never mentioned.
+func quota(st *store.Store, httpAddr, db string, timeout time.Duration, args []string) error {
 	qs, err := st.Queues()
 	if err != nil {
 		return err
@@ -230,7 +235,7 @@ func quota(st *store.Store, args []string) error {
 			fmt.Printf("%s\tweight=%g\tquota=%v\n", q.ID, q.Weight, q.Quota)
 			return nil
 		}
-		q.Quota = map[string]int64{}
+		quota := map[string]int64{}
 		for _, kv := range args[1:] {
 			k, v, ok := strings.Cut(kv, "=")
 			if !ok {
@@ -240,9 +245,10 @@ func quota(st *store.Store, args []string) error {
 			if err != nil {
 				return fmt.Errorf("quota %s: %w", k, err)
 			}
-			q.Quota[k] = n
+			quota[k] = n
 		}
-		return st.SetQueue(q)
+		body, _ := json.Marshal(map[string]any{"quota": quota})
+		return post(httpAddr, db, "/queues/"+q.ID+"/quota", body, timeout, &struct{}{})
 	}
 	return fmt.Errorf("no queue %q", args[0])
 }

@@ -229,10 +229,10 @@ func attrMap(pairs []string) (map[string]string, error) {
 	return out, nil
 }
 
-// callCmd is the one verb that writes, so it is the one verb that does not open
-// the ledger: fabric.Open with a Config.Store CAS-claims the cell's coordinator
-// lease, which fabricd is already holding. Reads are safe from a second
-// process, writes are not, so `call` is an HTTP client of the coordinator.
+// callCmd, like every other verb that writes, is an HTTP client of the
+// coordinator: fabric.Open with a Config.Store CAS-claims the cell's
+// coordinator lease, which fabricd is already holding. Reads are safe from a
+// second process, writes are not (§13.1 rule 3).
 func callCmd(httpAddr, db, name string, attrs map[string]string, queue, req string, timeout time.Duration) error {
 	body, _ := json.Marshal(map[string]any{
 		"capability": name, "attrs": attrs, "queue": queue,
