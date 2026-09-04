@@ -36,14 +36,19 @@ type server struct {
 	// reasoning fills reasoning_content instead of content, which is what a
 	// thinking model does when max_tokens lands mid-thought.
 	reasoning bool
+	// auth is the Authorization header of every request, in arrival order,
+	// keyed by path — a hosted provider 401s the model list and the completion
+	// independently, so "the key was sent" has to be true of both.
+	auth map[string][]string
 }
 
 func newServer(t *testing.T, models ...string) *server {
-	s := &server{models: models}
+	s := &server{models: models, auth: map[string][]string{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		s.auth[r.URL.Path] = append(s.auth[r.URL.Path], r.Header.Get("Authorization"))
 		type ent struct {
 			ID     string `json:"id"`
 			Object string `json:"object"`
@@ -63,6 +68,7 @@ func newServer(t *testing.T, models ...string) *server {
 			return
 		}
 		s.mu.Lock()
+		s.auth[r.URL.Path] = append(s.auth[r.URL.Path], r.Header.Get("Authorization"))
 		s.asked = append(s.asked, req)
 		msg := map[string]string{"role": "assistant", "content": "hello from " + req.Model}
 		if s.reasoning {
@@ -423,5 +429,66 @@ func TestAFailedReAdvertiseIsRetriedOnTheNextTick(t *testing.T) {
 	// And once it lands it stops: nothing changed, nothing owed, nothing sent.
 	if pending = a.tick(ctx, pending); calls != 2 || pending {
 		t.Errorf("after the retry landed, publishes=%d pending=%v; want the ticker quiet again", calls, pending)
+	}
+}
+
+// A hosted provider is not a model server, and the two ways it differs are the
+// two things this checks.
+//
+// It lists a catalogue: openrouter.ai answers /v1/models with 427 entries, and
+// this adapter advertises one capability per model — so without the allowlist a
+// node pointed at it puts 427 capabilities in the advert §6 heartbeats every
+// five seconds, and §8 scores all of them on every placement.
+//
+// And it demands a key on BOTH requests, which is why the header is asserted
+// twice rather than once. A key sent only on the completion leaves Register
+// dead on a 401 with nothing to advertise; a key sent only on the list gives a
+// worker that comes up healthy, advertises models, and 401s every task placed
+// on it — the failure that costs a lease instead of a startup.
+func TestACatalogueIsNarrowedToTheAllowlistAndTheKeyReachesBothRequests(t *testing.T) {
+	ctx := t.Context()
+	s := newServer(t, "anthropic/claude-opus-5", "meta/llama-4-400b", "qwen/qwen3.6", "z-ai/glm-5")
+	f := openFabric(t)
+	err := Register(ctx, f, Config{URL: s.URL, Server: "openrouter", APIKey: "sk-or-v1-secret",
+		Models: []string{"qwen/qwen3.6", "anthropic/claude-opus-5", "nobody/serves-this"}, Log: quiet()})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Two, not four and not three: the allowlist narrows the catalogue, and a
+	// name nobody serves cannot be conjured into the advert by asking for it.
+	caps := llmCaps(f.Advert())
+	want := []string{"anthropic/claude-opus-5", "qwen/qwen3.6"}
+	if len(caps) != len(want) {
+		t.Fatalf("advert has %d llm.generate capabilities, want %d: the allowlist is what keeps a "+
+			"427-model catalogue out of every heartbeat", len(caps), len(want))
+	}
+	for i, c := range caps {
+		if c.GetAttrs()["model"] != want[i] {
+			t.Errorf("advert[%d] model = %q, want %q", i, c.GetAttrs()["model"], want[i])
+		}
+	}
+
+	if _, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate",
+		&fabricv0.GenerateRequest{
+			Model:    "qwen/qwen3.6",
+			Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "hi"}},
+		}, fabric.Timeout(10*time.Second)); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, path := range []string{"/v1/models", "/v1/chat/completions"} {
+		got := s.auth[path]
+		if len(got) == 0 {
+			t.Fatalf("%s was never requested", path)
+		}
+		for _, h := range got {
+			if h != "Bearer sk-or-v1-secret" {
+				t.Errorf("%s saw Authorization %q, want the bearer key: a provider that gets no "+
+					"key on this path 401s it", path, h)
+			}
+		}
 	}
 }

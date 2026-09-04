@@ -50,7 +50,22 @@ type Config struct {
 	// Booking an invented number there would refuse work the machine can run.
 	// A discrete-GPU server behind this adapter sets it and gets §8's filter.
 	VRAM int64
-	Log  *slog.Logger
+	// APIKey is sent as `Authorization: Bearer` on every request, and empty
+	// means send no header at all — mlx and vllm on the LAN want no auth and a
+	// bare `Bearer ` would be a 401 rather than a no-op. It is set on a
+	// RoundTripper rather than threaded through internal/openaiwire because
+	// both requests this adapter makes (the model list and the completion) go
+	// through the same *http.Client, so the transport is the one place that
+	// covers both without changing a signature llamaswap also calls.
+	APIKey string
+	// Models is an allowlist, and empty means advertise everything the server
+	// lists. It exists because this adapter advertises one capability per
+	// model and a hosted catalogue is not a model server: openrouter.ai lists
+	// 427, which would put 427 entries in the advert §6 heartbeats every five
+	// seconds. A server that holds what it lists (mlx, vllm, cerebras) needs
+	// no allowlist; a catalogue is unusable without one.
+	Models []string
+	Log    *slog.Logger
 }
 
 // callTimeout bounds one generation. Shorter than llama-swap's ten minutes
@@ -131,12 +146,27 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	a := &adapter{cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}}
+	hc := &http.Client{Timeout: callTimeout}
+	if cfg.APIKey != "" {
+		hc.Transport = bearer{key: cfg.APIKey}
+	}
+	a := &adapter{cfg: cfg, f: f, http: hc}
 	a.publish = a.provide
 	if _, err := a.refresh(ctx); err != nil {
 		return err
 	}
 	models, _ := a.snapshot()
+	// Named but not served, warned once here and never on the ticker: a
+	// permanently absent model would otherwise log every refreshEvery forever.
+	// It is a warning and not an error because the list that dropped it is the
+	// vendor's, not the operator's — the run should keep serving the models
+	// that are there. An allowlist that matches nothing is already fatal:
+	// refresh errors on an empty list.
+	for _, want := range cfg.Models {
+		if !slices.Contains(models, want) {
+			cfg.Log.Warn("fabric/openai: allowlisted model is not served", "url", cfg.URL, "model", want)
+		}
+	}
 	cfg.Log.Info("fabric/openai: serving", "server", cfg.Server, "url", cfg.URL, "models", models)
 	if err := a.provide(); err != nil {
 		return err
@@ -241,7 +271,7 @@ func (a *adapter) discover(ctx context.Context) ([]string, error) {
 	}
 	var models []string
 	for _, m := range out.Data {
-		if m.ID != "" {
+		if m.ID != "" && (len(a.cfg.Models) == 0 || slices.Contains(a.cfg.Models, m.ID)) {
 			models = append(models, m.ID)
 		}
 	}
@@ -252,6 +282,17 @@ func (a *adapter) discover(ctx context.Context) ([]string, error) {
 	// moved.
 	slices.Sort(models)
 	return models, nil
+}
+
+// bearer adds the API key to every request the adapter makes. It clones before
+// it writes: a RoundTripper may not modify the request it is given, and the
+// retry inside net/http hands back the same *http.Request.
+type bearer struct{ key string }
+
+func (b bearer) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header.Set("Authorization", "Bearer "+b.key)
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 // snapshot is the advertised state under one lock: the last known model list

@@ -40,6 +40,8 @@ type opts struct {
 	oaiURL     string
 	oaiName    string
 	oaiVRAM    int64
+	oaiKey     string
+	oaiModels  []string
 	agentWS    string
 	agentLLM   string
 	agentMod   string
@@ -87,7 +89,8 @@ var adapters = map[string]adapter{
 		return llamaswap.Register(ctx, f, llamaswap.Config{URL: o.swapURL, ConfigPath: o.swapConf})
 	}},
 	"openai": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
-		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM})
+		return openai.Register(ctx, f, openai.Config{URL: o.oaiURL, Server: o.oaiName, VRAM: o.oaiVRAM,
+			APIKey: o.oaiKey, Models: o.oaiModels})
 	}},
 	// agentd is §17 row 5: one agent.run task IS one agentd run, and the run's
 	// journal IS the task's ledger. Until this entry existed the adapter was
@@ -202,6 +205,20 @@ func pick(names string) ([]string, error) {
 	return out, nil
 }
 
+// splitList is -openai.models. strings.Split on "" yields [""], which would be
+// an allowlist matching a model literally named the empty string — i.e. every
+// model filtered out — so empty has to become nil, not a one-element slice.
+func splitList(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	out := strings.Split(s, ",")
+	for i := range out {
+		out[i] = strings.TrimSpace(out[i])
+	}
+	return out
+}
+
 // vramBytes reads -openai.vram through -resources' parser, because it is the
 // same quantity: a knob that took 16GiB in one flag and raw bytes in its
 // sibling is a 16-byte reservation at best and a 1.6 GiB over-book at worst.
@@ -271,6 +288,16 @@ func run() error {
 		// worst. Empty means unknown (§15's mlx row runs on unified memory,
 		// where there is no separate pool to book).
 		oaiVRAM = flag.String("openai.vram", "", "VRAM to reserve per call, e.g. 16GiB; empty = unknown (unified memory)")
+		// The variable's NAME, not the key: a key on the command line is in ps
+		// output for every user on the box, the same reason -halgw.token
+		// prefers a file. Hosted providers (openrouter, cerebras) need this;
+		// mlx and vllm on the LAN want no header at all, which is what empty
+		// means.
+		oaiKeyEnv = flag.String("openai.key-env", "", "environment variable holding the API key, e.g. OPENROUTER_API_KEY; empty sends no Authorization header")
+		// Required in practice for a catalogue: openrouter.ai/api/v1 lists 427
+		// models and this adapter advertises one capability per model, so
+		// without this the advert §6 heartbeats carries all 427.
+		oaiModels = flag.String("openai.models", "", "comma-separated models to advertise; empty advertises everything the server lists")
 		// No default: see the registry entry. This is the directory an LLM's
 		// bash and write_file are confined to, and the wrong guess is not a
 		// misconfiguration, it is an escape.
@@ -353,6 +380,7 @@ func run() error {
 
 	o := opts{swapURL: *swapURL, swapConf: *swapConf,
 		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes,
+		oaiKey: os.Getenv(*oaiKeyEnv), oaiModels: splitList(*oaiModels),
 		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax,
 		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr}
 	for _, name := range chosen {
