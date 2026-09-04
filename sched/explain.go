@@ -68,7 +68,8 @@ func Explain(st *store.Store, now time.Time, t *store.Task) (Placement, error) {
 	out := Placement{
 		Rejected:     rej,
 		QuotaBlocked: quotaBlocked,
-		Caveat:       "placement intent only: the worker's ACK is the reservation, and adverts, headroom and quota all move between now and Submit",
+		Caveat: "placement intent only: the worker's ACK is the reservation, adverts, headroom and quota all move between now and Submit, " +
+			"and quarantine is not visible from here — a node this lists may be one the coordinator is currently passing over",
 	}
 	for _, c := range cands {
 		out.Candidates = append(out.Candidates, Candidate{

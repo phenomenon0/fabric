@@ -694,7 +694,24 @@ type Reaped struct {
 	Epoch   uint64
 	State   string
 	Attempt int64
+	// Node is the machine that held the lease when it expired, read before the
+	// statement below cleared it. It comes off tasks.lease_node — the physical
+	// node frozen on the row at lease time — rather than off the worker id,
+	// because that column is the fabric's authoritative answer to "where did
+	// this run" and survives the worker row being pruned. Empty only for a row
+	// leased before the column existed.
+	//
+	// It is the only expiry the fabric can attribute: everything else the
+	// reaper writes is about the task, and "this machine stopped answering" is
+	// a fact about the node.
+	Node string
 }
+
+// expiredLeases is the reaper's predicate, written once because Reap needs it
+// twice: the UPDATE that acts on those rows, and the SELECT that has to read
+// lease_owner before the UPDATE nulls it. Two copies of a WHERE that must agree
+// is a WHERE that will not.
+const expiredLeases = `state IN ('leased','running') AND lease_until <= ?1`
 
 // Reap is §5.3's set-based expiry, run every 5 s. The epoch is NOT reset, so a
 // late COMMIT from the dead owner still fails the fence — that is the whole
@@ -713,6 +730,29 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 	// and two copies of a rule that must agree is a rule that will not: a fix
 	// to one is silently a bug in the other, and the Go copy is what the caller
 	// is told happened.
+	// Which machine held each of these leases, asked before the UPDATE below
+	// answers "none". SQLite's RETURNING yields the row as it exists *after*
+	// the statement and lease_node is one of the columns the statement clears,
+	// so reading it first is the only way to attribute the expiry. Same
+	// transaction and the same predicate, so the two see the same set.
+	nodes := map[string]string{}
+	orows, err := tx.Query(`SELECT task_id, lease_node FROM tasks WHERE `+expiredLeases, ms(now))
+	if err != nil {
+		return nil, err
+	}
+	for orows.Next() {
+		var id, node string
+		if err := orows.Scan(&id, &node); err != nil {
+			orows.Close()
+			return nil, err
+		}
+		nodes[id] = node
+	}
+	orows.Close()
+	if err := orows.Err(); err != nil {
+		return nil, err
+	}
+
 	rows, err := tx.Query(`UPDATE tasks
 		SET state = CASE
 		      WHEN idempotent=0            THEN 'blocked'
@@ -736,7 +776,7 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 		                        THEN json_object('code','WORKER_LOST','retryable',json('false'),'message','lease expired after max attempts')
 		                        END,
 		    lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL, updated_at=?1
-		WHERE state IN ('leased','running') AND lease_until <= ?1
+		WHERE `+expiredLeases+`
 		RETURNING task_id, lease_epoch, state, attempt`, ms(now))
 	if err != nil {
 		return nil, err
@@ -748,6 +788,7 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 			rows.Close()
 			return nil, err
 		}
+		r.Node = nodes[r.ID]
 		expired = append(expired, r)
 	}
 	rows.Close()

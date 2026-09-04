@@ -80,6 +80,7 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	p.sick = c.quarantined
 	// Wall clock, not c.now(): this bounds how long the single cycle goroutine
 	// is unavailable to workers, which is real elapsed time. The injectable
 	// clock is frozen in tests and jumped by hand, so budgeting on it would be
@@ -154,6 +155,12 @@ type pass struct {
 	nodeAdvertisedFree map[string]map[string]int64
 	running            map[string]int64
 	quotas             map[string]map[string]int64
+	// sick reports a quarantined node, and is nil when nobody can answer.
+	// Quarantine lives in the coordinator's memory and is deliberately not
+	// persisted (see quarantine.go), so place fills this in and Explain — which
+	// holds a store and no coordinator — cannot. A nil predicate means "no
+	// grudges known", which is the same state a freshly elected leader is in.
+	sick func(node string, now time.Time) bool
 }
 
 type candidate struct {
@@ -166,7 +173,11 @@ type candidate struct {
 	// is filtered, reserved on the wire and written to reserved_json has to
 	// come from the instance that was scored, not from the one Submit happened
 	// to resolve a cycle earlier (Invariant XI).
-	need  map[string]int64
+	need map[string]int64
+	// sick is this candidate's node being quarantined. Carried rather than
+	// filtered on the spot because whether it disqualifies depends on the rest
+	// of the field — see assign.
+	sick  bool
 	score float64
 }
 
@@ -282,8 +293,27 @@ func rank(now time.Time, t *store.Task, p *pass, note noteFn) ([]candidate, bool
 			continue
 		}
 		need := res.Max(t.Requires, cp.GetRequires().GetUnits())
-		cands = append(cands, candidate{w: w, cp: cp, need: need})
-		if x := price(cp); x > maxCost {
+		cands = append(cands, candidate{w: w, cp: cp, need: need, sick: p.sick != nil && p.sick(w.Node, now)})
+	}
+	// A quarantined node is passed over only when something else can take the
+	// task. Quarantine is a preference, not a fence: this fabric spends most of
+	// its life as a one-node cell, and a fence there would stall every task in
+	// the cell for quarantineFor because the only machine that serves the
+	// capability had a bad run. Declining to place is better than placing on a
+	// suspect node only when there is another node.
+	var healthy []candidate
+	for _, cd := range cands {
+		if !cd.sick {
+			healthy = append(healthy, cd)
+		}
+	}
+	if len(healthy) > 0 {
+		cands = healthy
+	}
+	// maxCost normalises the price term below, so it is taken over the field as
+	// it will actually be scored — after the filter, not before.
+	for _, cd := range cands {
+		if x := price(cd.cp); x > maxCost {
 			maxCost = x
 		}
 	}

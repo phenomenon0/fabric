@@ -353,6 +353,28 @@ func (s *Store) PruneWorkers(before time.Time) (int64, error) {
 	return r.RowsAffected()
 }
 
+// NodeOf is the machine half of a worker id. Ids are <node>.<boot_id> (see
+// PruneWorkers), and the cut is at the LAST dot rather than the first because a
+// hostname may contain one: cutting "pi.local.01K9…" at the first dot would
+// credit the work to a node called "pi".
+//
+// It exists because a worker id is per-*process* — a crash mints a new one — so
+// anything that judges a machine over time has to collapse the incarnations
+// first. sched's quarantine is the caller: without this, a node that panics on
+// every task looks like an endless supply of healthy new workers, and the
+// counter meant to notice never reaches two.
+//
+// tasks.lease_node is the same identity written down rather than parsed, and is
+// the better answer wherever a task row is at hand — it survives the worker row
+// being pruned, and it is what ReservedByNode already reads. This is for the
+// paths that have only the id: a Complete names its worker, not its machine.
+func NodeOf(workerID string) string {
+	if i := strings.LastIndex(workerID, "."); i >= 0 {
+		return workerID[:i]
+	}
+	return workerID
+}
+
 // Workers returns every known worker; placement filters the dead ones by
 // last_heartbeat_at, so they are not deleted here.
 //
