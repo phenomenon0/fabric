@@ -21,8 +21,10 @@ package store
 // sequence through the existing OpenJournal path. Corruption of the newest
 // retained checkpoint falls back to the next valid retained checkpoint; if no
 // checkpoint verifies, recovery fails closed and never silently skips
-// committed work. Oversized genesis imports stage the same part/manifest
-// format; a partial upload is never a committed import.
+// committed work — and a root that holds committed-but-unreadable checkpoints
+// is never reported as "no checkpoints" (ErrNoCheckpoint is reserved for a
+// genuinely empty or never-built root). Genesis imports stage the same
+// part/manifest format; a partial upload is never a committed import.
 
 import (
 	"bytes"
@@ -39,6 +41,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/phenomenon0/fabric/transitionlog"
@@ -141,6 +144,13 @@ type CheckpointOptions struct {
 type CheckpointEngine struct {
 	dir  string
 	opts CheckpointOptions
+	// mu serializes every operation that reads or mutates the checkpoint root
+	// (Build, Recover, Trim, StageImport, FinalizeImport) so a single engine
+	// instance is safe under concurrent use: temp files are unique per
+	// operation and a target is never overwritten even if two recoveries race.
+	// Cross-process use of one root directory is not supported (the checkpoint
+	// set is single-operator, like the journal itself).
+	mu sync.Mutex
 }
 
 // NewCheckpointEngine creates the checkpoint root directory.
@@ -378,6 +388,8 @@ func ckJournalOrigin(ctx context.Context, log transitionlog.Log, origin string) 
 // files are written and fsynced before the manifest is committed, so an
 // interrupted build is never a usable checkpoint.
 func (e *CheckpointEngine) Build(ctx context.Context, s *Store, log transitionlog.Log) (CheckpointManifest, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if s == nil {
 		return CheckpointManifest{}, errors.New("fabric/store: checkpoint source is nil")
 	}
@@ -551,37 +563,67 @@ func commitManifest(dir string, m CheckpointManifest) error {
 	return atomicWrite(filepath.Join(dir, checkpointManifest), data)
 }
 
-// committed scans the engine directory for committed checkpoints and returns
-// them sorted by AppliedSeq descending (newest first). Subdirectories without
-// a parseable manifest are interrupted, never-committed writes and are ignored
-// here (Trim removes them once a usable checkpoint remains).
-func (e *CheckpointEngine) committed() ([]ckCommitted, error) {
+// engineInventory classifies every checkpoint-* directory under the root so
+// callers can tell a genuinely empty root from one whose checkpoints exist but
+// are unreadable or corrupt:
+//
+//   - committed: manifest.json parses; the candidate Recover may use;
+//   - unreadable: manifest.json exists but does not parse (bit rot of a
+//     committed manifest — never a never-committed write, because manifests
+//     are installed by atomic rename);
+//   - interrupted: no manifest.json (a build/compaction that crashed before
+//     commit — never a checkpoint).
+type engineInventory struct {
+	committed   []ckCommitted
+	unreadable  []string
+	interrupted []string
+}
+
+// inventory scans the checkpoint root. Callers must hold e.mu.
+func (e *CheckpointEngine) inventory() (engineInventory, error) {
 	entries, err := os.ReadDir(e.dir)
 	if err != nil {
-		return nil, err
+		return engineInventory{}, err
 	}
-	var out []ckCommitted
+	var inv engineInventory
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), checkpointDirPrefix) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(e.dir, entry.Name(), checkpointManifest))
+		dir := filepath.Join(e.dir, entry.Name())
+		data, err := os.ReadFile(filepath.Join(dir, checkpointManifest))
+		if errors.Is(err, fs.ErrNotExist) {
+			inv.interrupted = append(inv.interrupted, dir)
+			continue
+		}
 		if err != nil {
-			continue // no committed manifest: interrupted upload, not a checkpoint
+			return engineInventory{}, err
 		}
 		var m CheckpointManifest
 		if err := json.Unmarshal(data, &m); err != nil {
+			inv.unreadable = append(inv.unreadable, dir)
 			continue
 		}
-		out = append(out, ckCommitted{dir: filepath.Join(e.dir, entry.Name()), m: m})
+		inv.committed = append(inv.committed, ckCommitted{dir: dir, m: m})
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].m.AppliedSeq != out[j].m.AppliedSeq {
-			return out[i].m.AppliedSeq > out[j].m.AppliedSeq
+	sort.SliceStable(inv.committed, func(i, j int) bool {
+		if inv.committed[i].m.AppliedSeq != inv.committed[j].m.AppliedSeq {
+			return inv.committed[i].m.AppliedSeq > inv.committed[j].m.AppliedSeq
 		}
-		return out[i].m.CreatedMS > out[j].m.CreatedMS
+		return inv.committed[i].m.CreatedMS > inv.committed[j].m.CreatedMS
 	})
-	return out, nil
+	return inv, nil
+}
+
+// committed returns the parseable committed checkpoints, newest first. Use it
+// for operations and evidence; Recover and Trim use inventory() so that
+// unreadable (bit-rotted) manifests are never confused with an empty root.
+func (e *CheckpointEngine) committed() ([]ckCommitted, error) {
+	inv, err := e.inventory()
+	if err != nil {
+		return nil, err
+	}
+	return inv.committed, nil
 }
 
 type ckCommitted struct {
@@ -708,25 +750,43 @@ func (e *CheckpointEngine) verifyCheckpointArtifacts(ctx context.Context, dir st
 // its own parts and the authoritative journal, materializes it onto a fresh
 // projection at targetPath, and returns the manifest used. A corrupt newest
 // checkpoint falls back to the next valid retained checkpoint; when none
-// verifies, Recover fails closed and returns an error. targetPath must not
-// already exist: an untracked existing database is never overwritten.
+// verifies, Recover fails closed and returns an error — never ErrNoCheckpoint
+// unless the root is genuinely empty or never built. A root that holds
+// committed checkpoints whose manifests no longer parse (bit rot) is reported
+// as corrupt, so callers cannot mistake "all retained checkpoints are broken"
+// for "no checkpoints exist" and silently fall back to a full replay. targetPath
+// must not already exist: an untracked existing database is never overwritten.
 //
 // Recover leaves the projection closed. Callers continue with OpenJournal on
 // targetPath, which replays the journal suffix after the checkpoint's applied
 // sequence — the "verified checkpoint plus journal suffix" recovery path.
 func (e *CheckpointEngine) Recover(ctx context.Context, log transitionlog.Log, targetPath string) (CheckpointManifest, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.recoverLocked(ctx, log, targetPath)
+}
+
+// recoverLocked implements Recover; callers must hold e.mu.
+func (e *CheckpointEngine) recoverLocked(ctx context.Context, log transitionlog.Log, targetPath string) (CheckpointManifest, error) {
 	if err := ensureFreshTarget(targetPath); err != nil {
 		return CheckpointManifest{}, err
 	}
-	candidates, err := e.committed()
+	inv, err := e.inventory()
 	if err != nil {
 		return CheckpointManifest{}, err
 	}
-	if len(candidates) == 0 {
+	if len(inv.committed) == 0 && len(inv.unreadable) == 0 {
+		// Genuinely empty (or only interrupted, never-committed uploads): the
+		// caller may fall through to a full genesis replay.
 		return CheckpointManifest{}, ErrNoCheckpoint
 	}
-	var lastErr error = ErrNoCheckpoint
-	for _, c := range candidates {
+	var lastErr error
+	if n := len(inv.unreadable); n > 0 {
+		lastErr = fmt.Errorf("%w: %d retained checkpoint manifest(s) are unreadable (bit rot); an all-corrupt set is not an empty root", ErrCheckpointCorrupt, n)
+	} else {
+		lastErr = fmt.Errorf("%w: retained checkpoints exist but none verified usable", ErrCheckpointCorrupt)
+	}
+	for _, c := range inv.committed {
 		if err := verifyDir(c.dir, c.m.Parts, c.m.ContentHash, c.m.Format); err != nil {
 			lastErr = fmt.Errorf("%w: checkpoint at sequence %d: %v", ErrCheckpointCorrupt, c.m.AppliedSeq, err)
 			continue
@@ -767,16 +827,26 @@ func (e *CheckpointEngine) RecoverToStore(ctx context.Context, targetPath string
 }
 
 // Trim removes unusable or old checkpoint directories, keeping at most `keep`
-// verified generations (newest first). It never deletes the last usable
-// checkpoint, so a Trim after a fresh recovery cannot strand the operator
-// without a fallback. Interrupted (never committed) checkpoint directories are
-// removed whenever any usable checkpoint remains. Pass ctx only for future
-// cancellation hooks; removal itself is synchronous.
-func (e *CheckpointEngine) Trim(ctx context.Context, keep int) (int, error) {
+// Recover-usable generations (newest first). "Usable" is journal-aware when
+// `log` is non-nil — the same content + journal-validity predicate Recover
+// selects on — so Trim can never delete the checkpoint the journal would
+// actually fall back to while retaining a newer, content-valid but
+// journal-conflicting checkpoint for a different journal generation. Trim
+// never deletes the sole usable checkpoint, and when no usable checkpoint
+// exists it refuses to delete anything if committed (parseable or unreadable)
+// checkpoints remain — a bit-rotted manifest is kept for inspection instead of
+// being GC'd as an interrupted upload. Interrupted (never-committed) upload
+// directories are swept only when a usable checkpoint remains, except that a
+// root holding only interrupted uploads (never built a checkpoint) is cleaned
+// as pure garbage. Pass log == nil for content-only retention (callers without
+// journal context; journal-aware callers should always pass their log).
+func (e *CheckpointEngine) Trim(ctx context.Context, log transitionlog.Log, keep int) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if keep <= 0 {
 		keep = 1
 	}
-	entries, err := os.ReadDir(e.dir)
+	inv, err := e.inventory()
 	if err != nil {
 		return 0, err
 	}
@@ -784,40 +854,61 @@ func (e *CheckpointEngine) Trim(ctx context.Context, keep int) (int, error) {
 		dir    string
 		m      CheckpointManifest
 		usable bool
+		kind   string // "usable", "committed", "unreadable", "interrupted"
 	}
 	var cands []candidate
-	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), checkpointDirPrefix) {
-			continue
+	var usable []candidate
+	contentAndJournalValid := func(c ckCommitted) bool {
+		if err := verifyDir(c.dir, c.m.Parts, c.m.ContentHash, c.m.Format); err != nil {
+			return false
 		}
-		dir := filepath.Join(e.dir, entry.Name())
-		data, err := os.ReadFile(filepath.Join(dir, checkpointManifest))
-		if err != nil {
-			cands = append(cands, candidate{dir: dir})
-			continue
+		if log == nil {
+			return true
 		}
-		var m CheckpointManifest
-		if err := json.Unmarshal(data, &m); err != nil {
-			cands = append(cands, candidate{dir: dir})
-			continue
-		}
-		usable := verifyDir(dir, m.Parts, m.ContentHash, m.Format) == nil
-		cands = append(cands, candidate{dir: dir, m: m, usable: usable})
+		return e.verifyJournal(ctx, c.m, log) == nil
 	}
+	for _, c := range inv.committed {
+		ok := contentAndJournalValid(c)
+		kind := "usable"
+		if !ok {
+			kind = "committed"
+		}
+		cc := candidate{dir: c.dir, m: c.m, usable: ok, kind: kind}
+		cands = append(cands, cc)
+		if ok {
+			usable = append(usable, cc)
+		}
+	}
+	for _, dir := range inv.unreadable {
+		cands = append(cands, candidate{dir: dir, kind: "unreadable"})
+	}
+	for _, dir := range inv.interrupted {
+		cands = append(cands, candidate{dir: dir, kind: "interrupted"})
+	}
+	// Sort committed by AppliedSeq descending; unreadable/interrupted carry no
+	// manifest and sort last by zero AppliedSeq.
 	sort.SliceStable(cands, func(i, j int) bool {
 		if cands[i].m.AppliedSeq != cands[j].m.AppliedSeq {
 			return cands[i].m.AppliedSeq > cands[j].m.AppliedSeq
 		}
 		return cands[i].m.CreatedMS > cands[j].m.CreatedMS
 	})
-	var usable []candidate
-	for _, c := range cands {
-		if c.usable {
-			usable = append(usable, c)
-		}
-	}
 	if len(usable) == 0 {
-		return 0, fmt.Errorf("%w: no usable checkpoint to retain; nothing trimmed", ErrCheckpointCorrupt)
+		if len(inv.committed)+len(inv.unreadable) > 0 {
+			// Retained evidence exists but nothing is Recover-usable: fail
+			// closed and keep everything (including unreadable manifests) for
+			// inspection rather than GC-ing the last evidence.
+			return 0, fmt.Errorf("%w: no Recover-usable checkpoint to retain; nothing trimmed (kept for inspection)", ErrCheckpointCorrupt)
+		}
+		// Root holds only interrupted, never-committed uploads: pure garbage.
+		removed := 0
+		for _, c := range cands {
+			if err := os.RemoveAll(c.dir); err != nil {
+				return removed, err
+			}
+			removed++
+		}
+		return removed, nil
 	}
 	keepUsable := usable
 	if len(keepUsable) > keep {
@@ -850,8 +941,14 @@ func (e *CheckpointEngine) materializeFromDir(ctx context.Context, dir string, m
 	if err := ensureFreshTarget(targetPath); err != nil {
 		return err
 	}
-	tmp := filepath.Join(filepath.Dir(targetPath), "."+filepath.Base(targetPath)+".materialize-"+shortHash(m.ContentHash))
-	_ = os.RemoveAll(tmp)
+	token, err := randomToken()
+	if err != nil {
+		return err
+	}
+	// The temp path is unique per operation (random token, not derived only
+	// from the content hash), so two concurrent materializations in the same
+	// directory can never clobber each other's in-progress files.
+	tmp := filepath.Join(filepath.Dir(targetPath), "."+filepath.Base(targetPath)+".materialize-"+token)
 	s, err := openStore(tmp, false)
 	if err != nil {
 		_ = os.RemoveAll(tmp)
@@ -917,12 +1014,14 @@ func (e *CheckpointEngine) materializeFromDir(ctx context.Context, dir string, m
 		return err
 	}
 	// Closing the last connection checkpoints and removes the WAL sidecars, so
-	// only the main database file remains to rename into place.
+	// only the main database file remains to install into place.
 	if err := s.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, targetPath); err != nil {
-		_ = os.RemoveAll(tmp)
+	// Install without ever replacing: if another recovery created the target
+	// between the preflight stat and this rename, the recovery fails closed
+	// instead of silently overwriting acknowledged state.
+	if err := noReplaceRename(tmp, targetPath); err != nil {
 		return err
 	}
 	ok = true
@@ -969,6 +1068,8 @@ func (s *Store) StateDigest(ctx context.Context) (string, error) {
 // the upload with FinalizeImport, which verifies every part before
 // materializing a ledger image.
 func (e *CheckpointEngine) StageImport(ctx context.Context, s *Store) (string, ImportManifest, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if s == nil {
 		return "", ImportManifest{}, errors.New("fabric/store: import source is nil")
 	}
@@ -1037,6 +1138,8 @@ func (e *CheckpointEngine) StageImport(ctx context.Context, s *Store) (string, I
 // verified ledger image at targetPath. targetPath must not exist. A missing
 // part or a digest mismatch means the import never commits.
 func (e *CheckpointEngine) FinalizeImport(ctx context.Context, stageID, targetPath string) (ImportManifest, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if stageID == "" || strings.ContainsAny(stageID, "/\\") || strings.Contains(stageID, "..") {
 		return ImportManifest{}, errors.New("fabric/store: invalid import stage id")
 	}
@@ -1103,6 +1206,25 @@ func ensureFreshTarget(path string) error {
 		return fmt.Errorf("%w: %s", ErrCheckpointTargetExists, path)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	return nil
+}
+
+// noReplaceRename atomically installs src as dst and never overwrites an
+// existing dst. os.Rename silently replaces, which would turn the "existing
+// target is never overwritten" guarantee into a check-then-act race; a hard
+// link makes the existence check and the install one atomic operation
+// (EEXIST), and both paths live in the same directory so the link cannot cross
+// filesystems.
+func noReplaceRename(src, dst string) error {
+	if err := os.Link(src, dst); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("%w: %s", ErrCheckpointTargetExists, dst)
+		}
+		return fmt.Errorf("fabric/store: installing recovery target %s: %w", dst, err)
+	}
+	if err := os.Remove(src); err != nil {
+		return fmt.Errorf("fabric/store: removing materialize temp %s: %w", src, err)
 	}
 	return nil
 }

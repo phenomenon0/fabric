@@ -24,11 +24,12 @@ func stageLedger(t *testing.T, e *CheckpointEngine, src *Store) (string, ImportM
 }
 
 // TestStagedGenesisOversizedImportCompletes proves the journal.go genesis path
-// can source its row image from the operator-staged parts (instead of reading
-// the live ledger into one in-memory batch) and that the resulting protected
-// projection carries exactly the staged state. The genesis record stays a
-// single self-contained record, so replay on a replacement host still works
-// from the journal alone.
+// can source its row image from the operator-staged, verified parts (the
+// staged path changes the image's provenance and upload atomicity — it does
+// not change the record's size or peak-memory envelope) and that the resulting
+// protected projection carries exactly the staged state. The genesis record
+// stays a single self-contained record, so replay on a replacement host still
+// works from the journal alone.
 func TestStagedGenesisOversizedImportCompletes(t *testing.T) {
 	cas := newCAS()
 	src := localLedger(t, cas)

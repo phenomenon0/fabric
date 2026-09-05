@@ -1,15 +1,27 @@
 # Phase 2 durability — verified checkpoints, fresh-database recovery, staged import
 
-Wave scope: grand-plan §5 Phase 2 ("Finish operational durability"), store-package
-local checkpoint/recovery layer. New files only (this wave owns no existing file);
-existing-file changes that are genuinely required are listed at the bottom for the
-integrator. Replication remains NATS-backed (`transitionlog`, `bus/nats`) — this wave
-is the *local* checkpoint/recovery layer plus fault-window coverage.
+Revision pointer: this evidence file is the layered record of the store-side Phase 2
+waves, written at packet time and appended to across the integrator-authorized
+follow-up, residuals, and Wave-3.5 repair waves. Per-wave statements such as "new
+files only / no existing file edited" or "no git commits" describe the state at the
+moment that wave ran; the integrator later wrapped the work in commits (reviewed
+Wave-2 commit `3525592`, parent `f4b054c`), and authorized waves went on to edit
+`store/journal.go`, `store/migrate.go`, `transitionlog/nats.go`,
+`transitionlog/log.go`, and `cmd/fabricd/main.go` (delegation). The "Phase-1 freeze
+fixtures unaffected (93/93)" claim belongs to commit `f4b054c`'s own fixture wave,
+not to this evidence. See the adversarial review at
+`docs/evidence/phase2-review/findings-wave2-2026-09-05.md` and the "Repairs
+(Wave-3.5)" section at the bottom for how its store-side findings were closed.
 
-Date: 2026-09-04 (Phase 2 wave). Go: `go 1.25.13` floor; every command run with
+Wave scope: grand-plan §5 Phase 2 ("Finish operational durability"), store-package
+local checkpoint/recovery layer. Replication remains NATS-backed
+(`transitionlog`, `bus/nats`) — this evidence covers the *local* checkpoint/recovery
+layer plus fault-window coverage.
+
+Date: 2026-09-04 onward. Go: `go 1.25.13` floor; every command run with
 `GOTOOLCHAIN=auto`. Module: `github.com/phenomenon0/fabric` at
-`/home/omen/Documents/Project/fabric`. No git commits; no network services; all tests
-are deterministic, temp-dir only, no sleeps.
+`/home/omen/Documents/Project/fabric`. No network services; all tests are
+deterministic, temp-dir only, no sleeps.
 
 ## Gap table (grand-plan §5 Phase 2 → status)
 
@@ -18,22 +30,22 @@ MISSING → NEW = absent, implemented by this wave (new store files, no edits).
 
 | # | Requirement (grand-plan §5 Phase 2) | Pre-wave status | Where (file:func / test) |
 |---|---|---|---|
-| F1 | Journal-before-acknowledgment path | EXISTS | store/journal.go:444 `commitJournal`, store/transaction.go:47; store/journal_test.go:112 |
-| F2 | Writer fencing / stale writers | EXISTS (extended) | transitionlog/log.go:122 `checkAppend`, store/journal.go:210; NEW `TestFaultStaleWriterRestartFencedAfterTakeover` (restart case added) |
-| F3 | Replay of committed transitions | EXISTS | store/journal.go:512 `replayJournal` |
-| F4 | Artifact verification before commit and during replay | PARTIAL → extended | store/journal.go:567 `verifyChangeArtifacts`; NEW checkpoint-row re-verification at Build/Recover (`verifyCheckpointRefs`); remote CAS remains external |
-| F5 | Protected startup; untracked ledgers refused | EXISTS | store/journal.go:88 `journalOpenPreflight` |
-| F6 | Protect every operational table incl. dependencies, receipts, export cursors | EXISTS | store/journal.go:64 `journalTables` (7 tables incl. `run_secrets`, `task_dependencies`, `schema_meta`); export_checkpoint.go; NEW `StateDigest` + rich-state recovery compare |
-| F7 | Audit mutation paths for bypasses | EXISTS (audit done, no bypass) | Every operational write routes through `s.begin()`/`s.exec` → `transaction.Commit` → `commitJournal`; migrations only run on unprotected opens (store.go:154) |
-| F8 | Uncertain appends resolved by stable command identity; writes stop when unknown | EXISTS (task-level tests added) | store/journal.go:481–499 + poisoned writer; NEW `TestFaultLostAckResolvesByStableCommandIdentityNoDuplicateWork`, `TestFaultCrashBeforeAppendLeavesNoCommittedTrace` |
+| F1 | Journal-before-acknowledgment path | EXISTS | `store/journal.go` `commitJournal`; `store/transaction.go` `Commit`; store/journal_test.go:112 |
+| F2 | Writer fencing / stale writers | EXISTS (extended) | `transitionlog/log.go` `checkAppend`; `store/journal.go` `EnableJournal` term preflight; NEW `TestFaultStaleWriterRestartFencedAfterTakeover` |
+| F3 | Replay of committed transitions | EXISTS | `store/journal.go` `replayJournal` |
+| F4 | Artifact verification before commit and during replay | PARTIAL → extended | `store/journal.go` `verifyChangeArtifacts`; NEW checkpoint-row re-verification at Build/Recover (`verifyCheckpointRefs`); remote CAS remains external |
+| F5 | Protected startup; untracked ledgers refused | EXISTS | `store/journal.go` `journalOpenPreflight` |
+| F6 | Protect every operational table incl. dependencies, receipts, export cursors | EXISTS | `store/journal.go` `journalTables` (7 tables incl. `run_secrets`, `task_dependencies`, `schema_meta`); `store/export_checkpoint.go`; NEW `StateDigest` + rich-state recovery compare |
+| F7 | Audit mutation paths for bypasses | EXISTS (audit done, no bypass) | Every operational write routes through `s.begin()`/`s.exec` → `transaction.Commit` → `commitJournal`; migrations only run on unprotected opens (`store.go` `openStore`) |
+| F8 | Uncertain appends resolved by stable command identity; writes stop when unknown | EXISTS (task-level tests added) | `store/journal.go` `commitJournal` resolve/poison path; NEW `TestFaultLostAckResolvesByStableCommandIdentityNoDuplicateWork`, `TestFaultCrashBeforeAppendLeavesNoCommittedTrace` |
 | F9 | Node-job manifests / leases / session receipts in durable recovery | PARTIAL (store layer) | task lease/epoch fields, `task_events`, dependencies, MANIFEST run events are journaled rows and replay (rich fixture); full Phase-5 manifest/lease domain is outside the store package |
 | F10 | Verified checkpoints tied to journal identity, schema, term, sequence | MISSING → NEW | store/checkpoint_recovery.go `CheckpointEngine.Build`; manifest carries `JournalID` (first-record digest), `SchemaHash`, `Term`, `AppliedSeq`, `AppliedHash`, per-part SHA-256 + `ContentHash` |
 | F11 | All checkpoint parts (+ artifact refs) uploaded before manifest commits | MISSING → NEW | Parts fsynced first, manifest committed last via atomic rename (`writeParts`, `commitManifest`, `atomicWrite`); artifact refs verified before commit; `TestInterruptedCheckpointWriteIsNotCommitted` |
 | F12 | Recover from verified checkpoint + journal suffix | MISSING → NEW | `Recover`/`RecoverToStore` materialize the verified image (with `fabric_projection` at `AppliedSeq`) and OpenJournal replays the suffix; `TestRecoverCheckpointPlusJournalSuffixMatchesFullReplay` |
 | F13 | Delete old log segments only after fresh recovery succeeds; retention/export guards | PARTIAL (store-local analog) | `PruneEvents` + tape guard exist; NEW `Trim` keeps newest verified generations, never deletes the last usable, cleans interrupted dirs. NATS stream-segment deletion is a transitionlog-level feature, not implemented (transitionlog/README) |
 | F14 | Corrupt latest checkpoint → valid retained fallback or fail closed; never skip committed work | MISSING → NEW | `Recover` candidate loop (newest-first, fall back on corrupt); `TestCorruptNewestCheckpointFallsBackToRetainedCheckpoint`, `TestCorruptOnlyCheckpointFailsClosedWithoutTarget` |
-| F15 | Staged-manifest oversized genesis imports: partial uploads not committed | MISSING → NEW | `StageImport`/`FinalizeImport` (parts + `pending.json`); `TestStagedImportPartialUploadIsNeverCommitted`, `TestStagedImportCompleteUploadCommitsUsableLedger` |
-| F16 | Explicit protected-schema migration tooling | PARTIAL | Refusal of noncanonical schema exists (store/journal.go:203, journal_schema_test.go); an explicit migration *record* that advances schema + journal jointly does not exist (would touch migrate.go) |
+| F15 | Staged-manifest genesis imports: partial uploads not committed (uploads are staged; the genesis record stays one self-contained batch — same size/memory envelope as the direct path, so staging buys provenance + atomicity, not scale) | MISSING → NEW | `StageImport`/`FinalizeImport` (parts + `pending.json`); `TestStagedImportPartialUploadIsNeverCommitted`, `TestStagedImportCompleteUploadCommitsUsableLedger` |
+| F16 | Explicit protected-schema migration tooling | PARTIAL → closed (residuals wave) | Refusal of noncanonical schema exists; residuals wave added the recorded revision ledger + advance op (`store/schema_revision.go`) and journal.go preflight — see the "Residuals wave" section |
 | F17 | Artifact retention/GC covering live jobs, checkpoints, retained history, in-flight uploads | PARTIAL | `PruneEvents` keeps live jobs (retention_test.go); NEW `Trim` covers checkpoints + interrupted uploads; remote-CAS GC out of scope |
 | F18 | Tape asynchronous; unavailable exporter cannot cause pruning | EXISTS | export_checkpoint.go `EnableTapeRetention`/`TapeCursor`; retention guard honored by `PruneEvents`; export_checkpoint_test.go |
 
@@ -169,19 +181,22 @@ Scope: two authorized edits — `store/journal.go` (staged genesis source) and
 `transitionlog/nats.go` (prefix-trim-tolerant reads) — plus two new test files.
 No other existing file was touched; all earlier evidence remains valid.
 
-### 1. store/journal.go — oversized genesis sourced from staged parts (opt-in)
+### 1. store/journal.go — staged genesis sourced from verified parts (opt-in)
 
 `JournalConfig.StagedGenesis *StagedGenesisSource` names an operator-staged
 import (`CheckpointEngine.StageImport`). In the genesis branch of
-`EnableJournal`, a configured stage replaces `genesisRows` (the live-DB, one
-in-memory batch read) with `loadStagedGenesis`: the pending manifest plus every
-part file are verified (missing part / digest mismatch / corrupt part /
+`EnableJournal`, a configured stage replaces `genesisRows` (reading the live
+ledger rows at open time) with `loadStagedGenesis`: the pending manifest plus
+every part file are verified (missing part / digest mismatch / corrupt part /
 missing pending manifest → fail closed with `ErrImportIncomplete` /
 `ErrCheckpointCorrupt` *before any journal append*), then decoded into the same
-canonical row image. When `StagedGenesis` is nil the existing small-import
-behavior is byte-for-byte unchanged. The genesis *record* stays a single,
-self-contained transition (required so replacement-host replay works from the
-journal alone; the NATS-payload bound is unchanged and documented).
+canonical row image. When `StagedGenesis` is nil the existing direct-import
+behavior is byte-for-byte unchanged. Provenance and atomicity are what staging
+buys — a verified snapshot of the quiesced ledger and partial-upload fail-closed
+— not memory or record size: the genesis *record* stays a single, self-contained
+transition identical in size envelope to the direct path (the NATS-payload
+bound is unchanged and documented), and the staged flow holds the same row image
+in memory that the direct flow does.
 
 ### 2. transitionlog/nats.go — gap-tolerant Head/Read after a verified prefix trim
 
@@ -200,7 +215,8 @@ model trimmed and concurrently trimmed streams without a live cluster.
 
 - `store/genesis_staged_test.go` — `TestStagedGenesisOversizedImportCompletes`
   (multi-part stage → genesis on an empty journal; digest equals the staged
-  ledger; fresh full replay from the self-contained record also matches);
+  ledger; fresh full replay from the self-contained record also matches — the
+  name reflects the multi-part stage, not a reduced record/memory envelope);
   `TestStagedGenesisPartialOrCorruptNeverCommits` (missing part →
   `ErrImportIncomplete`, corrupt part → `ErrCheckpointCorrupt`, journal head
   untouched in both); `TestStagedGenesisFinalizedImageIsRecoverableByEngine`
@@ -243,3 +259,201 @@ Run from `/home/omen/Documents/Project/fabric`; logs below.
   `EnableJournal` accepts a projection whose origin barrier was itself trimmed
   (today it deliberately fails closed when the projection predates the retained
   window or entry 1 is gone — correct default, not yet a reopen path).
+
+---
+
+## Residuals wave (integrator-authorized; store/ only)
+
+### 1. Recorded protected-schema migration (F16 — was PARTIAL)
+
+New `store/schema_revision.go`: a journal-protected schema revision ledger.
+`schema_meta` is one of the journal tables, so the record replays and survives
+recovery with the journal — no new SQL table was created.
+
+- `CurrentSchemaRevision = 1` is the canonical schema generation this build
+  ships; `store/migrate.go` now stamps every database it produces with
+  `schema.revision` (DO NOTHING, idempotent), so the stamp rides the genesis
+  image (plain or staged) into the journal and rides local-ledger snapshots
+  into staged imports and checkpoints.
+- `Store.SchemaRevision()` / `Store.SchemaAdvanceHistory()` read the record;
+  `Store.RecordSchemaAdvance(from, to)` records, in one journaled transaction,
+  a strict advance to `CurrentSchemaRevision` from the revision currently
+  recorded, appending a `{from,to,at_ms}` history entry. Refusals (unprotected
+  store, mismatched from, noncanonical/future target, downgrade/no-op) return
+  `ErrSchemaAdvanceRefused` before any effect.
+- Preflight (store/journal.go): opening a *protected* projection recorded under
+  a newer revision is refused (`ErrSchemaRevisionAhead`) before replay
+  (downgrade-open refusal); a genesis image (ledger rows *or* staged parts)
+  stamped with a future revision is refused before the genesis record is
+  appended. A projection with no recorded revision predates the ledger and is
+  accepted under the current canonical fingerprint — `RecordSchemaAdvance(0,1)`
+  records that adoption explicitly. The existing batch-`Schema` fingerprint
+  preflight (rows stamped with a different schema than the projection) is
+  unchanged and is now pinned by a test.
+
+Tests (store/schema_revision_test.go, 6): genesis stamps revision 1 and replays
+(reopen, fresh full replay, staged genesis); canonical 0→1 adoption records one
+journal transition and replays with revision + history on another host; refused
+advances leave journal head, revision and history untouched (incl. local-store
+refusal); future-revision projection refused on open; future-revision ledger
+refused at genesis before any append or projection marker; rows stamped with a
+foreign schema fingerprint refused before apply.
+
+### 2. Credentials gap assessment (grand-plan §3 "credentials")
+
+**Verdict: no code gap found in `store/secrets.go`/`run_secrets`; one untested
+invariant identified and now pinned by a test.** Evidence:
+
+- **Encryption at rest:** the store is crypto-free by design — it persists only
+  opaque `nonce||ct` ciphertext blobs under `wrap_key_id` (store/secrets.go,
+  secrets_test.go round-trip). Plaintext encryption/decryption lives in
+  `adapters/agentd/vault_store.go` (coordinator-vault facade), which fails
+  closed when its wrap key is unavailable and is the only non-test consumer of
+  the store API. Fabric never holds key material: `wrap_key_id` is an
+  identifier, not a key.
+- **Scope of run_secrets journaling:** `run_secrets` is one of the seven
+  journal tables (store/journal.go `journalTables`), so Save/Revoke are
+  journaled row-image transitions; live-secret survival across fresh-db
+  recovery and checkpoint recovery is already asserted (journal_test.go
+  reconstruct test; checkpoint/fault recovery fixtures compare `LoadSecrets`
+  via `assertSameState`). Revocation survival was **untested** → new
+  `store/credentials_test.go` `TestRunSecretRevocationSurvivesJournalAndCheckpointRecovery`
+  (revoked row replays as revoked through full replay AND checkpoint
+  recovery; revoked key refused by absence; never resurrected).
+- **Who can read/write:** store methods are in-process only — the journal
+  boundary plus coordinator authority gate who can mutate a protected
+  projection, and workers never receive journal/secret access (bus/nats wiring
+  comment). No plaintext or key material exists at the store to leak, and
+  ciphertext never crosses into `task_events` (secrets_test.go asserts
+  SaveSecret writes no event rows; new test asserts ciphertext absent from all
+  event payloads, which is also the tape/export surface).
+- **Notes (no code change):** run_secrets rows (ciphertext only) ride
+  checkpoints/staged imports like any journal table and are content-hashed
+  there; the SQLite ledger file itself is created with driver-default
+  permissions — deployments should rely on restrictive umask or file
+  permissions for at-rest protection of ciphertext (and of the ledger in
+  general). Local (unprotected) mode is the documented dev/single-host
+  boundary, not a credentials path.
+
+### 3. Trim authorization protocol (documentation — no behavior change)
+
+Real post-recovery prefix trimming still requires an operator authorization
+decision; nothing in this or earlier waves performs a trim:
+
+- `DenyPurge`/`DenyDelete` are enforced on the protected journal stream by
+  design (transitionlog stream config), so no journal API can trim the prefix;
+  a trim is a storage-level/maintenance action by an operator who has decided
+  the prefix is superseded by a verified checkpoint.
+- Such a storage-level trim yields `FirstSeq > 1` with retained messages
+  keeping their original absolute sequences; transitionlog `Head`/`Read` now
+  tolerate exactly that contiguous trimmed state and still reject internal
+  holes (previous wave).
+- The store intentionally fails closed today when a projection predates the
+  retained window (replay sees the first retained receipt ≠ its expected next
+  sequence) or when entry 1 (the authority barrier) is itself trimmed
+  (EnableJournal refuses a missing barrier and, from the residuals wave, a
+  recorded schema revision ahead of the build). A future wave must decide: (a)
+  who may authorize a trim and how it is recorded, (b) whether EnableJournal
+  may adopt a projection whose origin barrier was trimmed (identity then comes
+  from the projection/checkpoint record, not from log entry 1), and (c) how
+  schema-revision state is carried across that adoption. Those are protocol
+  decisions, not implementation gaps in this store.
+
+### Residuals commands and exit codes
+
+Run from `/home/omen/Documents/Project/fabric`; logs below.
+
+| Command | Exit |
+|---|---|
+| `GOTOOLCHAIN=auto go test -count=1 ./store/...` | 0 (residuals-store-full-test.*) |
+| `GOTOOLCHAIN=auto go vet ./store/` | 0 (residuals-store-vet.*) |
+| `GOTOOLCHAIN=auto go test -count=1 -v -run 'TestGenesisStamps\|TestRecordSchemaAdvance\|TestOpenRefusesProjection\|TestGenesisRefusesLedger\|TestReplayRefusesRows\|TestRunSecretRevocation' ./store/` | 0 (residuals-new-tests.*; 7/7 PASS) |
+
+---
+
+## Repairs (Wave-3.5) — store-side findings from the Wave-2 adversarial review
+
+Closed against `docs/evidence/phase2-review/findings-wave2-2026-09-05.md`.
+Store/ + the two transitionlog files needed by FNDW2-02 only. Deliberately not
+implemented here: FNDW2-01 / FNDW2-05 (cmd/fabricd e2e helper + serve()-wiring —
+integrator-owned), FNDW2-07 (NATS-suite "kill leader / lose quorum" already
+labeled, not re-run), FNDW2-08 (live-JetStream purge verification is not
+producible on the protected stream; fake-span modeling remains, see
+transitionlog/prefix_trim_test.go).
+
+- **FNDW2-03 (MAJOR) — Trim journal-awareness + corrupt-set semantics**
+  (`store/checkpoint_recovery.go`): new `inventory()` classifies every
+  `checkpoint-*` dir into committed (manifest parses), unreadable (manifest
+  exists but does not parse — bit rot), or interrupted (no manifest — never
+  committed). `Trim(ctx, log, keep)` is now journal-aware: "usable" requires
+  content validity AND journal validity when `log` is provided, so Trim can
+  never delete the journal-valid fallback to keep a newer, content-valid but
+  journal-conflicting checkpoint. `Recover` reserves `ErrNoCheckpoint` for a
+  genuinely empty/never-built root (no committed or unreadable manifests):
+  retained-but-unreadable or all-corrupt sets fail closed with
+  `ErrCheckpointCorrupt` (never `ErrNoCheckpoint`), so a caller can no longer
+  silently fall through to a full replay when retained checkpoints exist but
+  are broken. Trim refuses to GC a bit-rotted manifest that is the sole
+  retained evidence and sweeps interrupted dirs only when a usable checkpoint
+  remains (or when the root holds nothing but interrupted uploads).
+  Tests: `TestTrimKeepsJournalValidFallbackOverNewerContentValid`,
+  `TestBitRottedManifestIsNotAnInterruptedUpload`,
+  `TestBitRottedManifestAsSoleRetainedEvidenceKeptForInspection`,
+  `TestRecoverEmptyOrNeverCommittedRootFallsThrough`,
+  `TestAllCorruptRetainedSetFailsClosed`.
+
+- **FNDW2-04 (MAJOR) — staged genesis schema gate** (`store/journal.go`
+  `loadStagedGenesis`): before any append the staged manifest's `SchemaHash`
+  must be non-empty and equal to this build's `canonicalJournalSchema()`,
+  mirroring `journalOpenPreflight` (direct import) and `materializeFromDir`
+  (FinalizeImport). Foreign schema → `ErrCheckpointConflict`; absent stamp →
+  `ErrImportIncomplete`; a future `schema.revision` inside the image was
+  already refused by the genesis preflight (`ErrSchemaRevisionAhead`) — all
+  before the genesis record appends (journal head untouched). Test:
+  `TestStagedGenesisRefusesNonCanonicalSchemaBeforeAppend`.
+
+- **FNDW2-02 (MAJOR) — honest trimmed-journal read semantics**
+  (`transitionlog/log.go` + `nats.go`): new `transitionlog.ErrJournalTrimmed`
+  sentinel. `NATS.Read` no longer silently clamps an exact read that starts
+  before the retained prefix: `from == 0` ("from the beginning") returns the
+  retained span, any exact `from < FirstSeq` returns `ErrJournalTrimmed` with a
+  clear message. Store opens therefore surface the sentinel at the
+  origin-barrier read and fail closed — no silent skip, and adopting a
+  trimmed-origin projection via a verified checkpoint remains a future decision
+  (below). Tests: `TestNATSPrefixTrimmedReadReturnsOnlyRetainedWithCorrectMapping`
+  updated (exact pre-prefix reads → sentinel; `from 0` → retained),
+  `TestEnableJournalOnTrimmedJournalFailsClosed` (store boundary).
+
+- **FNDW2-09 (MINOR) — engine concurrency controls**
+  (`store/checkpoint_recovery.go`): engine mutex serializes Build / Recover /
+  Trim / StageImport / FinalizeImport on one root; materialize temp paths are
+  unique per operation (random token, not content-hash-derived); install uses
+  `noReplaceRename` (hard-link + unlink — atomic no-replace) so an existing
+  target is never overwritten even under a race. Test:
+  `TestEngineConcurrentBuildTrimRecoverIsSafe` (parallel Build/Trim/Recover on
+  one root — every successful recovery matches the reference digest; two
+  racing recoveries to one target yield exactly one winner).
+
+- **FNDW2-06 / FNDW2-10 (MINOR) — evidence wording**: "oversized staged
+  genesis" claims reworded across this README, `store/journal.go` docs, and
+  `store/genesis_staged_test.go` — staging buys provenance and upload
+  atomicity, not a reduced memory/record envelope; the single-record
+  NATS-payload bound is a stated limit. Top-of-file revision pointer added
+  (reviewed commit `3525592`, parent `f4b054c`; the 93/93 Phase-1 fixture claim
+  belongs to `f4b054c`); stale file:line refs in the gap table anchored on
+  function names. The "adopting a trimmed-origin projection via a verified
+  checkpoint is a future decision" note (residuals §3) now additionally points
+  at `ErrJournalTrimmed`.
+
+### Repairs commands and exit codes
+
+Run from `/home/omen/Documents/Project/fabric`; logs below.
+
+| Command | Exit |
+|---|---|
+| `GOTOOLCHAIN=auto go test -count=1 ./store/...` | 0 (repairs-store-full-test.*) |
+| `GOTOOLCHAIN=auto go vet ./store/` | 0 (repairs-vet.*) |
+| `go test -count=1 -v -run 'TestTrimKeepsJournalValid\|TestBitRotted\|TestRecoverEmpty\|TestAllCorrupt\|TestStagedGenesisRefusesNonCanonical\|TestEnableJournalOnTrimmed\|TestEngineConcurrent' ./store/` | 0 (repairs-new-tests.*; 8/8 PASS) |
+| sanity: `go test -count=1 ./transitionlog/...` and `./bus/nats/...` | 0 (repairs-transitionlog-test.*, repairs-bus-nats-test.*) |
+| race: `go test -race -run 'TestEngineConcurrentBuildTrimRecoverIsSafe\|TestEnableJournalOnTrimmed\|TestTrimKeepsJournalValid\|TestStagedGenesisRefusesNonCanonical' ./store/` | 0 (repairs-race-store.*) |
+| race: `go test -race -run 'TestNATSPrefixTrim\|TestNATSReadRejectsHoles' ./transitionlog/` | 0 (repairs-race-tl.*) |

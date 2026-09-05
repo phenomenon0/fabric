@@ -1,0 +1,16 @@
+=== RUN   TestRunSecretRevocationSurvivesJournalAndCheckpointRecovery
+--- PASS: TestRunSecretRevocationSurvivesJournalAndCheckpointRecovery (0.04s)
+=== RUN   TestGenesisStampsSchemaRevisionAndReplays
+--- PASS: TestGenesisStampsSchemaRevisionAndReplays (0.05s)
+=== RUN   TestRecordSchemaAdvanceCanonicalAdoptionRecordsAndReplays
+--- PASS: TestRecordSchemaAdvanceCanonicalAdoptionRecordsAndReplays (0.05s)
+=== RUN   TestRecordSchemaAdvanceRefusalsLeaveNoEffects
+--- PASS: TestRecordSchemaAdvanceRefusalsLeaveNoEffects (0.02s)
+=== RUN   TestOpenRefusesProjectionRecordedUnderFutureRevision
+--- PASS: TestOpenRefusesProjectionRecordedUnderFutureRevision (0.02s)
+=== RUN   TestGenesisRefusesLedgerRecordedUnderFutureRevision
+--- PASS: TestGenesisRefusesLedgerRecordedUnderFutureRevision (0.01s)
+=== RUN   TestReplayRefusesRowsRecordedUnderDifferentSchemaFingerprint
+--- PASS: TestReplayRefusesRowsRecordedUnderDifferentSchemaFingerprint (0.05s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.246s

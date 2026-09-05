@@ -22,10 +22,13 @@ import (
 // CheckpointEngine.StageImport: Dir is the checkpoint engine root directory
 // that holds imports/<StageID>. When JournalConfig.StagedGenesis is set, the
 // genesis row image is sourced from the staged, verified part files instead of
-// from the local ledger rows read into one in-memory batch at open time. The
-// stage must be complete and unmodified — EnableJournal fails closed before any
-// journal append on a partial or corrupt stage. Small imports may leave
-// StagedGenesis nil and keep the existing single-batch genesis behavior.
+// from the rows of the live ledger at cfg.db at open time. Staging changes the
+// image's provenance (a verified snapshot of the quiesced ledger) and its
+// upload atomicity (partial or corrupt uploads fail closed before any journal
+// append); it does not change the genesis record's size envelope — the record
+// is still one self-contained batch, identical to the direct path, and must
+// fit the configured journal payload bound. Small imports may leave
+// StagedGenesis nil and keep the existing direct genesis behavior.
 type StagedGenesisSource struct {
 	Dir     string
 	StageID string
@@ -42,10 +45,10 @@ type JournalConfig struct {
 	// VerifyArtifacts verifies referenced remote bytes before the referencing
 	// transition commits. Production protected mode supplies this callback.
 	VerifyArtifacts func(context.Context, []string) error
-	// StagedGenesis, when non-nil, sources an oversized genesis import from the
-	// named staged parts instead of the local ledger rows. See
-	// StagedGenesisSource. It is consulted only by the genesis branch; opens
-	// that replay an existing journal ignore it.
+	// StagedGenesis, when non-nil, sources genesis from the named staged parts
+	// instead of the live ledger rows. See StagedGenesisSource. It is consulted
+	// only by the genesis branch; opens that replay an existing journal ignore
+	// it.
 	StagedGenesis *StagedGenesisSource
 }
 
@@ -166,10 +169,12 @@ func journalOpenPreflight(ctx context.Context, path string, cfg JournalConfig) e
 
 // loadStagedGenesis verifies one staged genesis import (CheckpointEngine.
 // StageImport's pending parts) and decodes its row image. It fails closed — no
-// genesis record is appended — when the stage is missing, incomplete or
-// corrupt, so a partial upload is never a committed import. The decoded rows
-// are the same canonical, primary-key-ordered images genesisRows would have
-// read from a live local ledger.
+// genesis record is appended — when the stage is missing, incomplete, corrupt,
+// or not recorded under this build's canonical schema, so a partial or
+// non-canonical upload is never a committed import and rows can never be
+// applied positionally against a schema the image was not stamped with. The
+// decoded rows are the same canonical, primary-key-ordered images genesisRows
+// would have read from a live local ledger.
 func loadStagedGenesis(src *StagedGenesisSource) ([]journalChange, error) {
 	if src == nil || src.Dir == "" || src.StageID == "" ||
 		strings.ContainsAny(src.StageID, "/\\") || strings.Contains(src.StageID, "..") {
@@ -186,6 +191,21 @@ func loadStagedGenesis(src *StagedGenesisSource) ([]journalChange, error) {
 	var m ImportManifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("%w: stage %s: %v", ErrImportIncomplete, src.StageID, err)
+	}
+	// Schema gate, mirroring the direct-import path (journalOpenPreflight
+	// refuses a non-canonical source) and FinalizeImport (materialize refuses
+	// a non-matching SchemaHash): the staged image must be recorded under this
+	// build's canonical schema, or its rows could be applied positionally
+	// against a different column layout than the one they were stamped with.
+	if m.SchemaHash == "" {
+		return nil, fmt.Errorf("%w: stage %s carries no schema fingerprint", ErrImportIncomplete, src.StageID)
+	}
+	canonical, err := canonicalJournalSchema()
+	if err != nil {
+		return nil, err
+	}
+	if m.SchemaHash != canonical {
+		return nil, fmt.Errorf("%w: staged genesis schema %s is not this build's canonical schema %s", ErrCheckpointConflict, shortHash(m.SchemaHash), shortHash(canonical))
 	}
 	if err := verifyDir(stageDir, m.Parts, m.ContentHash, m.Format); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -255,6 +275,28 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	if storedSchema != "" && storedSchema != j.schema {
 		return errors.New("fabric/store: projection schema differs; explicit migration required")
 	}
+	// Schema revision ledger (F16): a projection recorded under a newer schema
+	// revision than this build understands is refused before any replay — a
+	// downgrade open can never advance rows it cannot interpret. A projection
+	// without a recorded revision predates the ledger and is accepted under the
+	// current canonical fingerprint; RecordSchemaAdvance(0, current) records
+	// that adoption explicitly.
+	if protected != 0 {
+		var revisionRaw string
+		revErr := s.w.QueryRow(`SELECT value FROM schema_meta WHERE key_name='schema.revision'`).Scan(&revisionRaw)
+		if revErr != nil && !errors.Is(revErr, sql.ErrNoRows) {
+			return revErr
+		}
+		if revErr == nil {
+			revision, convErr := parseSchemaRevision(revisionRaw)
+			if convErr != nil {
+				return convErr
+			}
+			if revision > CurrentSchemaRevision {
+				return fmt.Errorf("%w: projection revision %d vs this build's revision %d", ErrSchemaRevisionAhead, revision, CurrentSchemaRevision)
+			}
+		}
+	}
 	head, err := cfg.Log.Head(ctx)
 	if err != nil {
 		return err
@@ -318,10 +360,11 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 			if j.schema != canonical {
 				return errors.New("fabric/store: genesis schema cannot be recreated on a fresh projection; explicit canonical migration required")
 			}
-			// An oversized ledger is imported from the operator-staged, verified
-			// parts; anything else keeps reading the local rows. Both produce
-			// the same single, self-contained genesis record, so replay on a
-			// replacement host works from the journal alone.
+			// A staged genesis imports its row image from the operator-staged,
+			// verified parts (provenance + upload atomicity); anything else
+			// keeps reading the local rows. Both produce the same single,
+			// self-contained genesis record with the same size envelope, so
+			// replay on a replacement host works from the journal alone.
 			var changes []journalChange
 			if cfg.StagedGenesis != nil {
 				changes, err = loadStagedGenesis(cfg.StagedGenesis)
@@ -330,6 +373,16 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 			}
 			if err != nil {
 				return err
+			}
+			// A genesis image recorded under a future schema revision is refused
+			// before the genesis record is appended: the projection would open
+			// once, then every later open would hit the downgrade guard.
+			revision, hasRevision, revErr := schemaRevisionFromChanges(changes)
+			if revErr != nil {
+				return revErr
+			}
+			if hasRevision && revision > CurrentSchemaRevision {
+				return fmt.Errorf("%w: genesis recorded under revision %d vs this build's revision %d", ErrSchemaRevisionAhead, revision, CurrentSchemaRevision)
 			}
 			batch, _ := json.Marshal(journalBatch{Version: 1, Schema: j.schema, Changes: changes})
 			if err := verifyChangeArtifacts(ctx, j, changes); err != nil {

@@ -299,11 +299,13 @@ func (n *NATS) Head(ctx context.Context) (Head, error) {
 
 // Read returns retained entries with absolute sequence >= from, up to limit.
 // Entries keep the journal sequence they were published with, so after a
-// verified prefix trim a read that starts before the retained window simply
-// begins at the retained FirstSeq — callers (the SQLite replay, which checks
-// that the first returned receipt matches its expected next sequence) still
-// detect that history before the trim point is gone and fail closed rather
-// than skipping committed work.
+// verified prefix trim an exact read that starts before the retained window
+// fails with ErrJournalTrimmed instead of silently clamping: the requested
+// sequences no longer exist, and the caller (the SQLite replay, which checks
+// that the first returned receipt matches its expected next sequence) must
+// learn about the trim rather than skip committed-looking work. A read from
+// 0 — "from the beginning" — means "as much history as is retained" and
+// returns the retained span starting at FirstSeq.
 func (n *NATS) Read(ctx context.Context, from uint64, limit int) ([]Entry, error) {
 	if err := checkLimit(limit); err != nil {
 		return nil, err
@@ -316,10 +318,9 @@ func (n *NATS) Read(ctx context.Context, from uint64, limit int) ([]Entry, error
 		return nil, nil
 	}
 	if from == 0 {
-		from = 1
-	}
-	if from < first {
 		from = first
+	} else if from < first {
+		return nil, fmt.Errorf("%w: requested sequence %d predates retained prefix %d", ErrJournalTrimmed, from, first)
 	}
 	var out []Entry
 	for seq := from; seq <= last && len(out) < limit; seq++ {

@@ -36,6 +36,13 @@ var (
 	// ErrAmbiguous means Append cannot determine whether the command committed.
 	// Resolve the SAME CommandID or retry the identical record. Never rebase it.
 	ErrAmbiguous = errors.New("transitionlog: append outcome unknown")
+	// ErrJournalTrimmed means a read asked for an absolute sequence that
+	// predates the journal's retained prefix (the prefix was trimmed after a
+	// verified checkpoint). Callers must not treat the read as empty or clamp
+	// silently: the sequences before FirstSeq no longer exist, and a projection
+	// that needs them must be recovered from a checkpoint at or after the trim
+	// point, not by replay.
+	ErrJournalTrimmed = errors.New("transitionlog: sequence predates retained journal prefix")
 )
 
 // Record contains every input to deterministic replay. Callers supply generated

@@ -1,0 +1,5 @@
+ok  	github.com/phenomenon0/fabric/store	7.400s
+ok  	github.com/phenomenon0/fabric/transitionlog	1.049s
+ok  	github.com/phenomenon0/fabric/sched	1.033s [no tests to run]
+ok  	github.com/phenomenon0/fabric/adapters/agentd	36.827s
+ok  	github.com/phenomenon0/fabric/worker	1.030s

@@ -157,14 +157,22 @@ func TestNATSPrefixTrimmedReadReturnsOnlyRetainedWithCorrectMapping(t *testing.T
 	if !reflect.DeepEqual(kept, before[6:]) {
 		t.Fatal("post-trim read differs from the same range read before the trim")
 	}
-	// A read starting before the retained window returns only what is retained,
-	// with its original absolute sequence mapping intact.
-	fromStart, err := l.Read(t.Context(), 1, 100)
+	// An exact read starting before the retained window is refused, not
+	// silently clamped: the requested sequences no longer exist.
+	if _, err := l.Read(t.Context(), 1, 100); !errors.Is(err, ErrJournalTrimmed) {
+		t.Fatalf("read from 1 after trim = %v, want ErrJournalTrimmed", err)
+	}
+	if _, err := l.Read(t.Context(), 6, 100); !errors.Is(err, ErrJournalTrimmed) {
+		t.Fatalf("read from 6 (one before FirstSeq) = %v, want ErrJournalTrimmed", err)
+	}
+	// A read from 0 ("from the beginning") returns what is retained, with its
+	// original absolute sequence mapping intact.
+	fromStart, err := l.Read(t.Context(), 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fromStart) != 6 || fromStart[0].Receipt.Sequence != 7 {
-		t.Fatalf("read from 1 after trim = %d entries starting at %d, want retained 7..12", len(fromStart), fromStart[0].Receipt.Sequence)
+	if len(fromStart) != 6 || fromStart[0].Receipt.Sequence != 7 || fromStart[5].Receipt.Sequence != 12 {
+		t.Fatalf("read from 0 after trim = %d entries %d..%d, want retained 7..12", len(fromStart), fromStart[0].Receipt.Sequence, fromStart[len(fromStart)-1].Receipt.Sequence)
 	}
 	mid, err := l.Read(t.Context(), 9, 2)
 	if err != nil {
@@ -275,9 +283,12 @@ func TestNATSPrefixTrimConcurrentReadAndTrimSafety(t *testing.T) {
 	if head.Sequence != 40 {
 		t.Fatalf("head after concurrent trim/read = %d, want 40", head.Sequence)
 	}
-	entries, err := l.Read(t.Context(), 1, 100)
+	entries, err := l.Read(t.Context(), 0, 100) // from 0 = as much as is retained
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(entries) == 0 || entries[0].Receipt.Sequence < 2 {
+		t.Fatalf("final retained read empty or starts before the trim: %+v", entries)
 	}
 	for j := 1; j < len(entries); j++ {
 		if entries[j].Receipt.Sequence != entries[j-1].Receipt.Sequence+1 {

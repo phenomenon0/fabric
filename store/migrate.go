@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	_ "embed"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -111,6 +112,13 @@ func migrate(db *sql.DB) error {
 		if _, err := db.Exec(`INSERT INTO schema_meta(key_name,value) VALUES('contract_origin',?)`, origin); err != nil {
 			return err
 		}
+	}
+	// Schema revision ledger (F16): every database this canonical migration
+	// produces carries the current revision stamp. schema_meta is a journal
+	// table, so on genesis import the stamp rides the ledger image into the
+	// journal and replays with it.
+	if _, err := db.Exec(`INSERT INTO schema_meta(key_name,value) VALUES('schema.revision',?) ON CONFLICT(key_name) DO NOTHING`, strconv.Itoa(CurrentSchemaRevision)); err != nil {
+		return err
 	}
 	return nil
 }

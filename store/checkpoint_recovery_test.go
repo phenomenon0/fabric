@@ -653,7 +653,7 @@ func TestInterruptedCheckpointWriteIsNotCommitted(t *testing.T) {
 	if _, err := e.Recover(t.Context(), l, filepath.Join(t.TempDir(), "rec.db")); err != nil {
 		t.Fatal(err)
 	}
-	removed, err := e.Trim(t.Context(), 1)
+	removed, err := e.Trim(t.Context(), l, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,7 +795,7 @@ func TestTrimKeepsRetainedGenerationsAndNeverDeletesLastUsable(t *testing.T) {
 	if len(list) != 3 {
 		t.Fatalf("want 3 checkpoints, have %d", len(list))
 	}
-	removed, err := e.Trim(t.Context(), 2)
+	removed, err := e.Trim(t.Context(), l, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,12 +809,12 @@ func TestTrimKeepsRetainedGenerationsAndNeverDeletesLastUsable(t *testing.T) {
 	if len(list) != 2 || list[0].AppliedSeq <= list[1].AppliedSeq {
 		t.Fatalf("Trim kept wrong generations")
 	}
-	if removed, err = e.Trim(t.Context(), 1); err != nil {
+	if removed, err = e.Trim(t.Context(), l, 1); err != nil {
 		t.Fatal(err)
 	} else if removed != 1 {
 		t.Fatalf("Trim(1) removed %d, want 1", removed)
 	}
-	if removed, err = e.Trim(t.Context(), 5); err != nil {
+	if removed, err = e.Trim(t.Context(), l, 5); err != nil {
 		t.Fatal(err)
 	} else if removed != 0 {
 		t.Fatalf("Trim over generous keep removed %d", removed)
@@ -826,7 +826,7 @@ func TestTrimKeepsRetainedGenerationsAndNeverDeletesLastUsable(t *testing.T) {
 	data, _ := os.ReadFile(partPath)
 	data[len(data)/2] ^= 0xff
 	_ = os.WriteFile(partPath, data, 0o600)
-	if _, err := e.Trim(t.Context(), 1); !errors.Is(err, ErrCheckpointCorrupt) {
+	if _, err := e.Trim(t.Context(), l, 1); !errors.Is(err, ErrCheckpointCorrupt) {
 		t.Fatalf("Trim on corrupt-only checkpoint = %v, want ErrCheckpointCorrupt", err)
 	}
 	list, err = e.List()

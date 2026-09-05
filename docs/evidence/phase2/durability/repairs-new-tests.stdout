@@ -1,0 +1,18 @@
+=== RUN   TestTrimKeepsJournalValidFallbackOverNewerContentValid
+--- PASS: TestTrimKeepsJournalValidFallbackOverNewerContentValid (0.04s)
+=== RUN   TestBitRottedManifestIsNotAnInterruptedUpload
+--- PASS: TestBitRottedManifestIsNotAnInterruptedUpload (0.01s)
+=== RUN   TestBitRottedManifestAsSoleRetainedEvidenceKeptForInspection
+--- PASS: TestBitRottedManifestAsSoleRetainedEvidenceKeptForInspection (0.00s)
+=== RUN   TestRecoverEmptyOrNeverCommittedRootFallsThrough
+--- PASS: TestRecoverEmptyOrNeverCommittedRootFallsThrough (0.00s)
+=== RUN   TestAllCorruptRetainedSetFailsClosed
+--- PASS: TestAllCorruptRetainedSetFailsClosed (0.01s)
+=== RUN   TestStagedGenesisRefusesNonCanonicalSchemaBeforeAppend
+--- PASS: TestStagedGenesisRefusesNonCanonicalSchemaBeforeAppend (0.02s)
+=== RUN   TestEnableJournalOnTrimmedJournalFailsClosed
+--- PASS: TestEnableJournalOnTrimmedJournalFailsClosed (0.02s)
+=== RUN   TestEngineConcurrentBuildTrimRecoverIsSafe
+--- PASS: TestEngineConcurrentBuildTrimRecoverIsSafe (0.13s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.232s
