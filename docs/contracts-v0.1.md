@@ -619,3 +619,53 @@ structure names, wire field shapes, numeric policy/profile, lease protocol and
 fixture contracts remain reviewable drafts. No installed transport, bounded
 hardware stop, authenticated grant integration, on-node runtime or observed
 physical result is frozen or proven by this Phase 1 document.
+
+## 11. Review errata — 2026-09-05 (integrator, pre-freeze)
+
+Supersession by reference; the body text above is untouched. Sources:
+[adversarial review](evidence/phase1-review/findings-2026-09-05.md) and
+[adjudication record](phase1-freeze/adjudication-record.md). None of the
+readings below freezes, implements or measures anything.
+
+- **E1 (FND-04).** §9's sentence "Each positive fixture also runs with one
+  required grant, capability or relationship generation missing and expects no
+  activation" is an OBLIGATION for future execution, not a record of executed
+  behavior. It reads: each positive fixture must be executed with one required
+  grant/capability/relationship generation removed and must yield no
+  activation; a reproducible `drop_variant` encoding is required before any
+  execution claim.
+- **E2 (FND-06).** §4 renewal language "increasing authority where needed"
+  means: renewal extends validity and advances term/epoch numbers only, within
+  the bounds of the underlying grants. Any scope/operation/quota widening
+  requires a new or amended issuer grant and must fail when the current grant
+  is narrower. The narrow-only delegation invariant is unchanged.
+- **E3 (FND-08).** §9 EX-table row claims not statically representable in
+  `fixtures/phase1-fleet.json` (EX02 separate sender/sink protocol versions;
+  EX07 consumer quota; CT03 two-vendor exercise of EX09–11; CT14 "remote
+  capacity cannot satisfy locality") are labels for future fixture work, not
+  properties encoded in the v0.1 fixtures; see the review's fixture audit.
+  `phase1-fleet.json` is preserved unedited; the new freeze fixture pack
+  (`docs/fixtures/phase1-freeze/`) supersedes it for execution purposes once
+  it lands.
+- **E4 (FND-10, definitional readings).** `CanonicalValue`/`CanonicalObject`
+  are the canonical value grammar of §8 (`fabric-json-v1`), nothing else;
+  `data_class` is typed against the §4 `ScopedGrant.data_classes` enum (the
+  §6 "string" wording is shorthand); `renew_before_ms` is a `DurationMS`
+  (duration, not wall clock; the §4 "TimeMS" wording is a typo); the "?"
+  optional convention of §1 applies to every "?" occurrence — omitted is
+  distinct from explicit null and no field admits explicit null unless its
+  text says "null"; `window_id` is minted by the identity authority for the
+  owning source capability (never by the capturing client) and
+  `window_generation` is its observed-incarnation evidence; `max_stop_ms`
+  counts from the revocation/stop receipt timestamp accepted by the enforcing
+  lease authority, not from stop-command arrival at the device;
+  `membership_policy` (CompoundLease/DisplaySession level) is the single
+  source of required/optional destination failure behavior, and
+  `BroadcastCapability.failure_policies` must not contradict it.
+- **E5 (FND-05/FND-07).** The §1 envelope applies to every top-level document,
+  including receipts. Digest fields (`manifest_digest` and compound digest)
+  hash the canonical body excluding the digest field itself. Receipt
+  structures carry `lease_id`/`compound_lease_id` correlation. Transfer and
+  quarantine lease states and observation-provenance links are specified in
+  the freeze packet (`compound-lease-v1.md` §9; `scoped-grants-v1.md` §6) for
+  alignment with §4/§7 before any freeze.

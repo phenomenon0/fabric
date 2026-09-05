@@ -2,6 +2,15 @@
 
 Date: 2026-09-04 America/Chicago (some evidence timestamps are September 5 UTC).
 
+> **Postscript (2026-09-05):** The Phase 0 status paragraphs below were
+> superseded after this report was written. Agentd `6bf6dc0` was published to
+> origin/main, Fabric main pinned it (HEAD `37e95f3`), and the standalone exit
+> gate was re-verified with the canonical published module hash on commit
+> `ae256b9` — standalone full suite and clean module build pass (GOWORK=off,
+> no replaces). See `docs/evidence/phase01-final/phase0-exit-verification.md`.
+> Phase 0 is passed for the local release scope; Phase 1 contract freeze
+> remains OPEN.
+
 **Phase 0: locally prepared and tested; NOT fully passed.** The reviewed agentd
 revision is not remotely published. Canonical Fabric still has the old pin and
 its standalone build fails. An isolated exact-pin candidate passes a clean
