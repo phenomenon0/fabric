@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -683,7 +685,11 @@ type TaskSpec struct {
 	// (CT14), and a worker on any other node refuses the grant at assign time.
 	// Empty means any-compatible (the default for every existing caller). It
 	// is mutually exclusive with Scope.
-	RequiredNode   string
+	RequiredNode string
+	// nodeSet records that fabric.Node was applied (even with an empty or
+	// invalid name), so validateTaskSpec can reject fabric.Node("") instead of
+	// silently demoting an intended pin to any-compatible.
+	nodeSet        bool
 	EstimatedUnits int64
 	MaxCost        int64
 	// Parent is §13.2's delegation handle, threaded verbatim into
@@ -705,12 +711,29 @@ func validateTaskSpec(cap string, spec TaskSpec) error {
 		return &Error{Code: ErrSchemaMismatch.Code,
 			Message: "fabric: task resources, estimated units, max cost, and max attempts must be non-negative"}
 	}
+	// The hard source-node pin prefix is a RESERVED namespace (FNDW5-01): only
+	// the validated fabric.Node path may write it. A user Scope that carries
+	// the prefix — "required-node:node-x" as a preference typo, or
+	// "required-node:" with an empty/invalid node — must fail closed here,
+	// never silently become a hard pin the user did not ask for, and never be
+	// silently demoted to an inert preference that drops the fence.
+	if strings.HasPrefix(spec.Scope, worker.RequiredNodeScopePrefix) {
+		return &Error{Code: ErrSchemaMismatch.Code,
+			Message: "fabric: Scope " + strconv.Quote(spec.Scope) + " uses the reserved " +
+				worker.RequiredNodeScopePrefix + " prefix; use fabric.Node to pin a task to a node"}
+	}
 	// A hard node pin is a placement fence; both its syntax and its
 	// exclusivity with the scope preference are part of the contract. The node
 	// name follows the same token grammar as Config.Node — it will be compared
 	// against worker Node fields and printed in scope, so a wildcard or colon
-	// here would corrupt the wire or the durable scope encoding.
-	if spec.RequiredNode != "" {
+	// here would corrupt the wire or the durable scope encoding. nodeSet makes
+	// fabric.Node("") (an empty name) an error instead of the any-compatible
+	// default, so an intended pin can never silently disappear.
+	if spec.RequiredNode != "" || spec.nodeSet {
+		if spec.RequiredNode == "" {
+			return &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: fabric.Node requires a non-empty node name"}
+		}
 		if err := bus.CheckToken("RequiredNode", spec.RequiredNode); err != nil {
 			return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
 		}
@@ -738,7 +761,12 @@ func Scope(v string) TaskOption    { return func(s *TaskSpec) { s.Scope = v } }
 // on any other node refuses the grant. Remote capacity never substitutes
 // (CT14). Empty (the default) means any-compatible; mutually exclusive with
 // Scope, which is a preference rather than a fence.
-func Node(name string) TaskOption     { return func(s *TaskSpec) { s.RequiredNode = name } }
+func Node(name string) TaskOption {
+	return func(s *TaskSpec) {
+		s.RequiredNode = name
+		s.nodeSet = true
+	}
+}
 func MaxAttempts(n int) TaskOption    { return func(s *TaskSpec) { s.MaxAttempts = n } }
 func Deadline(t time.Time) TaskOption { return func(s *TaskSpec) { s.Deadline = t } }
 
@@ -930,7 +958,7 @@ func submitRaw(ctx context.Context, f *Fabric, cap, queue string, in, requestFP 
 	// exactly one of the two is written here.
 	scope := spec.Scope
 	if spec.RequiredNode != "" {
-		scope = "required-node:" + spec.RequiredNode
+		scope = worker.RequiredNodeScopePrefix + spec.RequiredNode
 	}
 	id, existing, err := f.st.Submit(f.cfg.Now(), store.Submission{
 		Queue: spec.Queue, Capability: cap, Scope: scope, Attrs: spec.Attrs,

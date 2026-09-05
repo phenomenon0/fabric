@@ -1,11 +1,17 @@
 # Journey-7A hard source-node placement pin
 
-Wave-5 packet (integrator-authorized) on repo `github.com/phenomenon0/fabric` at
-`c7c9f52` (working tree carries this packet's uncommitted edits only). Ownership:
-`sched/` (place.go + tests, coordinator untouched), root `fabric.go`/`types.go`
-TaskSpec/locality plumbing, `worker/` (assign-time refusal). Read-only this
-wave: `cmd/fabricd/`, `store/`, `resourcebroker/`, `adapters/llamaswap/`,
-`adapters/agentd/`, `proto/fabric/v0/`.
+Wave-5 packet (integrator-authorized). The placement-pin claims below were
+implemented and COMMITTED as `44e941a` (feat(journey7): hard source-node
+placement pin + cross-worker migration e2e + FNDW4 repairs), with the
+store-side FNDW4 companion in `d4e1ac4` (rev-1 refusal + journal-atomic
+cancel-if-unreferenced). The FNDW5 repair packet (this working tree, uncommitted)
+updates those commits: reserved-pin-prefix validation, one shared
+`worker.RequiredNodeScopePrefix` constant (writer + both parsers), a
+wall-clock-free pin e2e, and doc/claim pointers (see "FNDW5 repairs" below).
+Ownership of the original packet: `sched/` (place.go + tests), root
+`fabric.go`/`types.go` TaskSpec/locality plumbing, `worker/` (assign-time
+refusal); read-only then: `cmd/fabricd/`, `store/`, `resourcebroker/`,
+`adapters/llamaswap/`, `adapters/agentd/`, `proto/fabric/v0/`.
 
 ## Problem
 
@@ -110,3 +116,43 @@ no store, proto, or capability-contract change was needed.
 - Node identity is the worker advert's `Node` field; workers are per-boot, so
   "stale generation" is expressed as liveness/contract staleness, not a
   generation ordinal.
+
+---
+
+## FNDW5 repairs (docs/evidence/phase5-review/findings-wave5-2026-09-05.md)
+
+- **FNDW5-01 (MAJOR) — reserved pin prefix.** `validateTaskSpec` now rejects ANY
+  user `Scope` starting with `worker.RequiredNodeScopePrefix` (a preference typo
+  must fail closed, never silently become a hard pin; `"required-node:"` with an
+  empty/invalid node must never silently demote to an inert non-pin). Only the
+  validated `fabric.Node` path produces the prefix, and `fabric.Node("")` is
+  rejected (an explicit `nodeSet` marker distinguishes "no pin requested" from
+  "pin requested with an empty name"). Tests:
+  `TestReservedPinPrefixRejectedInScope` (prefix+node, bare prefix, blank,
+  invalid token) and extended `TestNodePinRidesTheDurableScopeAndIsDistinctFromScope`
+  (`Node("")` rejected; verbatim unrelated scopes unchanged).
+- **FNDW5-02 (MINOR) — one shared prefix constant.** New exported
+  `worker.RequiredNodeScopePrefix`; the writer (`fabric.go` submitRaw) and both
+  parsers (`sched/place.go`, `worker/worker.go`) and the tests reference it —
+  no raw literal remains in production code. Writer==parser symmetry tests:
+  `TestRequiredNodeScopeParserIsCanonical` (worker + sched) and the root
+  durable-scope assertion (`Node("node-a")` → row scope ==
+  `worker.RequiredNodeScopePrefix+"node-a"`).
+- **FNDW5-04 (MINOR) — wall-clock second removed.** The root pin e2e no longer
+  sleeps or awaits on a 1 s timer: the pinned-to-absent job is submitted first,
+  the pinned-to-present job is awaited to completion (the deterministic sync
+  point — the coordinator cycles that ran it also saw the remote job), then the
+  handler counter (== 1) and the remote row's waiting, unleased state are
+  asserted. State asserts are load-bearing; no wall-clock assertion remains.
+- **FNDW5-05 (MINOR) — stale claims.** No "0 -> 1" adoption wording exists in
+  this packet's files (the store/journal.go comments and the migration-e2e
+  README belong to the store/migration agents; not edited here). This README's
+  packet-time "at c7c9f52, working tree uncommitted" framing is superseded by
+  commits `44e941a` / `d4e1ac4`; the header now attaches the claims to those
+  commits.
+
+### Verification (fndw5-*.exit / fndw5-*.stdout)
+- `GOTOOLCHAIN=auto go test -count=1 ./sched/... ./worker/... .` → exit 0.
+- `GOTOOLCHAIN=auto go vet ./sched/ ./worker/ .` → exit 0.
+- `GOTOOLCHAIN=auto go test -race` scoped to the new/changed pin tests → exit 0.
+- gofmt clean. Not touched: store/, cmd/fabricd/, adapters/halgw/, registry/enroll.

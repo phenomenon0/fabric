@@ -14,6 +14,7 @@ import (
 
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 var (
@@ -65,7 +66,7 @@ func TestNodePinIgnoresRemoteCapacity(t *testing.T) {
 	f := newFx(t)
 	a := f.addWorker("A", oneCPU, nil, true, true) // blocking: holds the running state
 	b := f.addWorker("B", fourCPU, nil, true, false)
-	id := f.submitScope("pin-a", "required-node:A", true, 3)
+	id := f.submitScope("pin-a", worker.RequiredNodeScopePrefix+"A", true, 3)
 
 	f.cycle()
 	f.waitState(id, "running")
@@ -91,7 +92,7 @@ func TestNodePinIgnoresRemoteCapacity(t *testing.T) {
 func TestNodePinRequiredNodeOfflineWaits(t *testing.T) {
 	f := newFx(t)
 	b := f.addWorker("B", fourCPU, nil, true, false)
-	id := f.submitScope("pin-missing", "required-node:C", true, 3)
+	id := f.submitScope("pin-missing", worker.RequiredNodeScopePrefix+"C", true, 3)
 
 	f.cycle()
 	f.cycle()
@@ -110,7 +111,7 @@ func TestNodePinStaleRequiredNodeRefused(t *testing.T) {
 	f := newFx(t)
 	f.addWorker("A", oneCPU, nil, true, false) // heartbeats once, in Serve
 	b := f.addWorker("B", fourCPU, nil, true, false)
-	id := f.submitScope("pin-stale", "required-node:A", true, 3)
+	id := f.submitScope("pin-stale", worker.RequiredNodeScopePrefix+"A", true, 3)
 
 	f.clk.Advance(16 * time.Second) // A is now dead to placement
 	f.cycle()
@@ -130,7 +131,7 @@ func TestNodePinReconcileDoesNotMoveTheJob(t *testing.T) {
 	f := newFx(t)
 	f.addWorker("A", oneCPU, nil, true, true) // blocking: holds the first attempt
 	b := f.addWorker("B", fourCPU, nil, true, false)
-	id := f.submitScope("pin-recover", "required-node:A", true, 3)
+	id := f.submitScope("pin-recover", worker.RequiredNodeScopePrefix+"A", true, 3)
 
 	f.cycle()
 	f.waitState(id, "running")
@@ -160,8 +161,8 @@ func TestNodePinConcurrentJobsShareTheRequiredDevice(t *testing.T) {
 	f := newFx(t)
 	a := f.addWorker("A", twoCPU, nil, true, true) // room for two of oneCPU
 	b := f.addWorker("B", fourCPU, nil, true, false)
-	one := f.submitScope("pin-one", "required-node:A", true, 3)
-	two := f.submitScope("pin-two", "required-node:A", true, 3)
+	one := f.submitScope("pin-one", worker.RequiredNodeScopePrefix+"A", true, 3)
+	two := f.submitScope("pin-two", worker.RequiredNodeScopePrefix+"A", true, 3)
 
 	f.cycle()
 	f.waitState(one, "running")

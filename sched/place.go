@@ -17,6 +17,7 @@ import (
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 const placementScanLimit = 64
@@ -555,14 +556,13 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 }
 
 // requiredNodeOfScope decodes the hard source-node pin a submitter encoded
-// into a task's durable scope ("required-node:<node>", written by the root
-// package's fabric.Node option — see fabric.go/types.go). Any other scope
-// value is the historical +20 preference and is not a pin; this helper exists
-// on the placement side and its mirror lives on the worker's assign side, both
-// pinned by the same literal tests against the root encoder.
+// into a task's durable scope (worker.RequiredNodeScopePrefix + node, written
+// by the root package's fabric.Node option). Any other scope value is the
+// historical +20 preference and is not a pin; the mirror of this helper lives
+// on the worker's assign side, and both reference the same exported prefix
+// (FNDW5-02), so writer and parsers cannot drift.
 func requiredNodeOfScope(scope string) (string, bool) {
-	const prefix = "required-node:"
-	node, ok := strings.CutPrefix(scope, prefix)
+	node, ok := strings.CutPrefix(scope, worker.RequiredNodeScopePrefix)
 	if !ok || node == "" {
 		return "", false
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/phenomenon0/fabric/internal/capcontract"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 const contNow = 1_700_000_000
@@ -606,5 +607,21 @@ func TestCoordinatorRecordsSharedForSecondParentBinding(t *testing.T) {
 		t.Fatal(err)
 	} else if got.State == "cancelled" {
 		t.Fatal("shared child cancelled under parent A's cancel")
+	}
+}
+
+// TestRequiredNodeScopeParserIsCanonical (FNDW5-02): the placer's parser reads
+// the same exported worker.RequiredNodeScopePrefix the root writer and the
+// worker parser use, so the fence cannot drift between writer and readers.
+func TestRequiredNodeScopeParserIsCanonical(t *testing.T) {
+	scope := worker.RequiredNodeScopePrefix + "node-x"
+	if node, ok := requiredNodeOfScope(scope); !ok || node != "node-x" {
+		t.Fatalf("parser(%q) = %q, %v; want node-x", scope, node, ok)
+	}
+	if _, ok := requiredNodeOfScope(worker.RequiredNodeScopePrefix); ok {
+		t.Fatal("empty required-node: scope parsed as a pin")
+	}
+	if _, ok := requiredNodeOfScope("node-x"); ok {
+		t.Fatal("a non-pin scope parsed as a pin")
 	}
 }

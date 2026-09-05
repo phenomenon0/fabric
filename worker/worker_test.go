@@ -212,6 +212,27 @@ func TestParkRefusalIsDistinctFromSchemaMismatch(t *testing.T) {
 	}
 }
 
+// TestRequiredNodeScopeParserIsCanonical (FNDW5-02): the worker's pin parser
+// references the one exported RequiredNodeScopePrefix, so it agrees with the
+// root writer (fabric.Node) and the sched parser by construction; only the
+// canonical prefix+node shape is a pin, an empty node or a lookalike prefix is
+// not.
+func TestRequiredNodeScopeParserIsCanonical(t *testing.T) {
+	scope := RequiredNodeScopePrefix + "node-x"
+	if node, ok := requiredNodeOfScope(scope); !ok || node != "node-x" {
+		t.Fatalf("parser(%q) = %q, %v; want node-x", scope, node, ok)
+	}
+	if _, ok := requiredNodeOfScope(RequiredNodeScopePrefix); ok {
+		t.Fatal("empty required-node: scope parsed as a pin (it must stay inert/refused)")
+	}
+	if _, ok := requiredNodeOfScope("node-x"); ok {
+		t.Fatal("a non-pin scope parsed as a pin")
+	}
+	if _, ok := requiredNodeOfScope("required-nodeX:node-x"); ok {
+		t.Fatal("a lookalike prefix parsed as a pin")
+	}
+}
+
 // TestDependencyParkFailureReportsAttemptLossNotAComplete: the parent parks in
 // run()'s final defer, after the handler and every local cleanup have unwound.
 // If that deferred Block cannot land (this harness has no coordinator for it),

@@ -2119,14 +2119,22 @@ func sameAttrs(a, b map[string]string) bool {
 	return true
 }
 
+// RequiredNodeScopePrefix is the canonical hard source-node pin encoding
+// ("required-node:<node>") carried in a task's durable scope. One exported
+// constant is the single source of truth for the writer (the root package's
+// fabric.Node / submitRaw path), both parsers (here and in sched/place.go),
+// and the root validateTaskSpec reserved-prefix fence (FNDW5-02). The prefix
+// is a reserved namespace: user Scope values may never produce it, only the
+// validated RequiredNode path may.
+const RequiredNodeScopePrefix = "required-node:"
+
 // requiredNodeOfScope decodes the hard source-node pin a submitter encoded
-// into the task's durable scope ("required-node:<node>", written by the root
-// package's fabric.Node option). Any other scope value is the historical +20
-// preference and is not a pin. The mirror of this helper lives in
-// sched/place.go; both sides pin the same encoding by tests.
+// into the task's durable scope (RequiredNodeScopePrefix + node, written by
+// the root package's fabric.Node option). Any other scope value is the
+// historical +20 preference and is not a pin. The mirror of this helper lives
+// in sched/place.go; both reference the same exported prefix.
 func requiredNodeOfScope(scope string) (string, bool) {
-	const prefix = "required-node:"
-	node, ok := strings.CutPrefix(scope, prefix)
+	node, ok := strings.CutPrefix(scope, RequiredNodeScopePrefix)
 	if !ok || node == "" {
 		return "", false
 	}
