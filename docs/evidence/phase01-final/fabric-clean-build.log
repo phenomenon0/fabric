@@ -1,0 +1,2 @@
+clean module build: GOWORK=off, GOFLAGS= -mod=readonly
+CLEAN_BUILD_EXIT=0
