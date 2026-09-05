@@ -225,9 +225,21 @@ func New(c Config) *Broker {
 // Devices in RequireReconcile mode reject this direct form: use
 // AcquireAfterReconcile or AcquireWithEviction so observation and grant are a
 // single host lifecycle transition.
+//
+// Acquire queues behind the host gate without a bound. If the gate is held
+// longer than the caller can tolerate (a wedged lifecycle holder), the wait
+// has no deadline; callers that can bound their wait must use AcquireContext.
 func (b *Broker) Acquire(r AcquireRequest) (AcquireResult, error) {
-	// A direct Acquire has no caller context, so it queues without a bound.
-	if err := b.gate.lock(context.Background(), waiterMeta{kind: "acquire", device: r.Device, model: r.Model, id: r.ID}); err != nil {
+	return b.AcquireContext(context.Background(), r)
+}
+
+// AcquireContext is Acquire with a caller-supplied bound for its wait on the
+// host gate. The call is FIFO-fair with every other admission; when ctx ends
+// while the call is still queued it returns a *WaitError wrapping ctx.Err
+// that reports the queue position and waited time, and no ledger state was
+// touched. An already-ended context never queues.
+func (b *Broker) AcquireContext(ctx context.Context, r AcquireRequest) (AcquireResult, error) {
+	if err := b.gate.lock(ctx, waiterMeta{kind: "acquire", device: r.Device, model: r.Model, id: r.ID}); err != nil {
 		return AcquireResult{}, err
 	}
 	defer b.gate.unlock()
@@ -488,8 +500,18 @@ func (b *Broker) nextEvictableLocked(device string, tried map[string]bool) *Resi
 // backend that can replace residency independently of the broker. In this
 // mode direct Acquire calls always fail; use AcquireAfterReconcile or
 // AcquireWithEviction to observe and grant atomically.
+//
+// The call queues behind the host gate without a bound; use
+// RequireReconcileContext when the wait must be cancellable.
 func (b *Broker) RequireReconcile(device string, required bool) error {
-	if err := b.gate.lock(context.Background(), waiterMeta{kind: "configure", device: device}); err != nil {
+	return b.RequireReconcileContext(context.Background(), device, required)
+}
+
+// RequireReconcileContext is RequireReconcile with a bound for its wait on the
+// host gate; a context that ends while queued returns a *WaitError wrapping
+// ctx.Err and the mode is not changed.
+func (b *Broker) RequireReconcileContext(ctx context.Context, device string, required bool) error {
+	if err := b.gate.lock(ctx, waiterMeta{kind: "configure", device: device}); err != nil {
 		return err
 	}
 	defer b.gate.unlock()
@@ -510,11 +532,21 @@ func (b *Broker) RequireReconcile(device string, required bool) error {
 // resident set is host-wide, so two independent backends must not each submit
 // their own partial /running result as if it were complete. Multiple adapters
 // may bind the same identity; a different identity is rejected fail-closed.
+//
+// The call queues behind the host gate without a bound; use
+// BindResidentAuthorityContext when the wait must be cancellable.
 func (b *Broker) BindResidentAuthority(device, authority string) error {
+	return b.BindResidentAuthorityContext(context.Background(), device, authority)
+}
+
+// BindResidentAuthorityContext is BindResidentAuthority with a bound for its
+// wait on the host gate; a context that ends while queued returns a *WaitError
+// wrapping ctx.Err and no binding is made.
+func (b *Broker) BindResidentAuthorityContext(ctx context.Context, device, authority string) error {
 	if authority == "" {
 		return fmt.Errorf("%w: authority is required", ErrInvalidRequest)
 	}
-	if err := b.gate.lock(context.Background(), waiterMeta{kind: "configure", device: device}); err != nil {
+	if err := b.gate.lock(ctx, waiterMeta{kind: "configure", device: device}); err != nil {
 		return err
 	}
 	defer b.gate.unlock()
@@ -534,8 +566,18 @@ func (b *Broker) BindResidentAuthority(device, authority string) error {
 // MarkUncertain invalidates freshness without discarding the last accounting.
 // Existing leases remain visible and pinned work is never implicitly released;
 // only new grants are gated until a successful complete observation arrives.
+//
+// The call queues behind the host gate without a bound; use
+// MarkUncertainContext when the wait must be cancellable.
 func (b *Broker) MarkUncertain(device string) error {
-	if err := b.gate.lock(context.Background(), waiterMeta{kind: "configure", device: device}); err != nil {
+	return b.MarkUncertainContext(context.Background(), device)
+}
+
+// MarkUncertainContext is MarkUncertain with a bound for its wait on the host
+// gate; a context that ends while queued returns a *WaitError wrapping ctx.Err
+// and freshness is not changed.
+func (b *Broker) MarkUncertainContext(ctx context.Context, device string) error {
+	if err := b.gate.lock(ctx, waiterMeta{kind: "configure", device: device}); err != nil {
 		return err
 	}
 	defer b.gate.unlock()
@@ -556,8 +598,17 @@ func (b *Broker) markUncertainLocked(device string) error {
 // Evictable returns idle, observed, unpinned models in deterministic order.
 // Callers own the backend-specific unload and must reconcile again before a
 // grant. A model with any lease is retained, even if it is not pinned.
+//
+// The call queues behind the host gate without a bound; use EvictableContext
+// when the wait must be cancellable.
 func (b *Broker) Evictable(device string) ([]Resident, error) {
-	if err := b.gate.lock(context.Background(), waiterMeta{kind: "evict", device: device}); err != nil {
+	return b.EvictableContext(context.Background(), device)
+}
+
+// EvictableContext is Evictable with a bound for its wait on the host gate; a
+// context that ends while queued returns a *WaitError wrapping ctx.Err.
+func (b *Broker) EvictableContext(ctx context.Context, device string) ([]Resident, error) {
+	if err := b.gate.lock(ctx, waiterMeta{kind: "evict", device: device}); err != nil {
 		return nil, err
 	}
 	defer b.gate.unlock()
@@ -591,8 +642,19 @@ func (b *Broker) Evictable(device string) ([]Resident, error) {
 // completion may race the observation. Missing idle residents lose their
 // charge; pinned reservations remain until their active leases release, but
 // are marked non-resident so a later grant cannot adopt stale residency.
+//
+// The call queues behind the host gate without a bound; use
+// ReconcileResidentSetContext when the wait must be cancellable.
 func (b *Broker) ReconcileResidentSet(device string, residents []Resident) error {
-	if err := b.gate.lock(context.Background(), waiterMeta{kind: "reconcile", device: device}); err != nil {
+	return b.ReconcileResidentSetContext(context.Background(), device, residents)
+}
+
+// ReconcileResidentSetContext is ReconcileResidentSet with a bound for its
+// wait on the host gate. A context that ends while the call is still queued
+// returns a *WaitError wrapping ctx.Err and the observation is NOT applied
+// (callers must not treat that error as a refused reconcile).
+func (b *Broker) ReconcileResidentSetContext(ctx context.Context, device string, residents []Resident) error {
+	if err := b.gate.lock(ctx, waiterMeta{kind: "reconcile", device: device}); err != nil {
 		return err
 	}
 	defer b.gate.unlock()

@@ -58,12 +58,16 @@ func Register(f *fabric.Fabric, b *broker.Broker) error {
 		Risk:       fabric.RiskLowWrite,
 		SideEffect: fabric.SideEffectReversible,
 		Timeout:    callTimeout,
-	}, func(_ context.Context, in *fabricv0.ResourceRequest) (*fabricv0.ResourceReply, error) {
-		return handle(b, in)
+	}, func(ctx context.Context, in *fabricv0.ResourceRequest) (*fabricv0.ResourceReply, error) {
+		return handle(ctx, b, in)
 	})
 }
 
-func handle(b *broker.Broker, in *fabricv0.ResourceRequest) (*fabricv0.ResourceReply, error) {
+// handle serves one host.resource operation. The caller's context bounds the
+// operation's wait on the broker gate (AcquireContext/ReconcileResidentSet
+// Context): an operator request is never stranded invisibly behind a wedged
+// lifecycle holder.
+func handle(ctx context.Context, b *broker.Broker, in *fabricv0.ResourceRequest) (*fabricv0.ResourceReply, error) {
 	if in == nil {
 		return nil, schema("resource request is required")
 	}
@@ -79,7 +83,7 @@ func handle(b *broker.Broker, in *fabricv0.ResourceRequest) (*fabricv0.ResourceR
 		if err != nil {
 			return nil, schema(err.Error())
 		}
-		out, err := b.Acquire(broker.AcquireRequest{ID: a.GetId(), Device: a.GetDevice(), Model: a.GetModel(), Bytes: a.GetBytes(), TTL: ttl})
+		out, err := b.AcquireContext(ctx, broker.AcquireRequest{ID: a.GetId(), Device: a.GetDevice(), Model: a.GetModel(), Bytes: a.GetBytes(), TTL: ttl})
 		if err != nil {
 			return nil, brokerError(err)
 		}
@@ -93,7 +97,7 @@ func handle(b *broker.Broker, in *fabricv0.ResourceRequest) (*fabricv0.ResourceR
 		for _, resident := range r.GetResidents() {
 			residents = append(residents, broker.Resident{Model: resident.GetModel(), Bytes: resident.GetBytes()})
 		}
-		if err := b.ReconcileResidentSet(r.GetDevice(), residents); err != nil {
+		if err := b.ReconcileResidentSetContext(ctx, r.GetDevice(), residents); err != nil {
 			return nil, brokerError(err)
 		}
 		return snapshotReply(b.Snapshot()), nil
@@ -170,6 +174,7 @@ func schema(message string) error {
 
 func brokerError(err error) error {
 	code := fabric.ErrSchemaMismatch.Code
+	retryable := false
 	switch {
 	case errors.Is(err, broker.ErrNoDevice), errors.Is(err, broker.ErrLeaseNotFound):
 		code = fabric.ErrNotFound.Code
@@ -177,6 +182,12 @@ func brokerError(err error) error {
 		code = fabric.ErrAdmissionRejected.Code
 	case errors.Is(err, broker.ErrInvalidRequest), errors.Is(err, broker.ErrRequestConflict), errors.Is(err, broker.ErrPinUnderflow):
 		code = fabric.ErrSchemaMismatch.Code
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// The operation's bound ended while it waited on the broker gate: the
+		// host authority is busy, not wrong. Retryable admission rejection is
+		// the honest wire classification.
+		code = fabric.ErrAdmissionRejected.Code
+		retryable = true
 	}
-	return &fabric.Error{Code: code, Message: err.Error()}
+	return &fabric.Error{Code: code, Message: err.Error(), Retryable: retryable}
 }

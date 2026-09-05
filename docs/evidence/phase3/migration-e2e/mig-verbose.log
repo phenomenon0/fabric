@@ -1,0 +1,10 @@
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run TestE2EMig -v ./cmd/fabricd/
+=== RUN   TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce
+--- PASS: TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce (0.13s)
+=== RUN   TestE2EMigCoordinatorRestartRebindsUnclaimedChild
+--- PASS: TestE2EMigCoordinatorRestartRebindsUnclaimedChild (0.15s)
+=== RUN   TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover
+--- PASS: TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover (0.14s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	0.427s
+exit: 0

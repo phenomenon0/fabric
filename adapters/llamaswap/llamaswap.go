@@ -338,26 +338,39 @@ func (a *adapter) refresh(ctx context.Context) (bool, error) {
 	return a.refreshLocked(ctx)
 }
 
-func (a *adapter) refreshLocked(ctx context.Context) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+func (a *adapter) refreshLocked(parent context.Context) (bool, error) {
+	// Broker gate calls get their own probe-sized bound from the caller's
+	// context, not a share of the fetch probe's already-spent budget: a busy
+	// host gate (a wedged lifecycle holder) must not wedge the refresh ticker
+	// behind it, and the bound must not expire just because the probe was slow.
+	brokerCtx, brokerCancel := context.WithTimeout(parent, probeTimeout)
+	defer brokerCancel()
+	probeCtx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()
-	running, err := a.fetchRunning(ctx)
+	running, err := a.fetchRunning(probeCtx)
 	if err != nil {
 		if a.cfg.Broker != nil {
-			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
+			_ = a.cfg.Broker.MarkUncertainContext(brokerCtx, a.cfg.Device)
 		}
 		return a.probeFailed(), err
 	}
 	residents, err := a.residents(running)
 	if err != nil {
 		if a.cfg.Broker != nil {
-			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
+			_ = a.cfg.Broker.MarkUncertainContext(brokerCtx, a.cfg.Device)
 		}
 		return a.probeFailed(), err
 	}
 	if a.cfg.Broker != nil {
-		if err := a.cfg.Broker.ReconcileResidentSet(a.cfg.Device, residents); err != nil {
-			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
+		if err := a.cfg.Broker.ReconcileResidentSetContext(brokerCtx, a.cfg.Device, residents); err != nil {
+			// A context bound expiring while queued means the reconcile never
+			// ran: the host gate was busy, the ledger did not refuse this
+			// observation. The current loaded claims rest on the last
+			// successful reconcile and stay; the next tick retries.
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return false, fmt.Errorf("host resource gate: %w", err)
+			}
+			_ = a.cfg.Broker.MarkUncertainContext(brokerCtx, a.cfg.Device)
 			// The broker refused the observation (for example the observed set
 			// cannot fit the configured device), so its ledger no longer
 			// supports the residency this advert is claiming. Advertising

@@ -1610,3 +1610,71 @@ func TestDrainGivesUpRatherThanHangingForever(t *testing.T) {
 			"Close, or the supervisor's stop timeout SIGKILLs the process instead", err)
 	}
 }
+
+// TestAssignRefusesAGrantForTheWrongRequiredNode pins the journey-7A fail
+// closed on the worker's assign path (CT14 wrong-node-execution): a task whose
+// durable scope declares a required node ("required-node:<node>", fabric.Node)
+// must not be granted to a worker on any other node — even if a stale
+// coordinator or a replayed grant tried. The same grant addressed to this
+// worker's own node is accepted unchanged.
+func TestAssignRefusesAGrantForTheWrongRequiredNode(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	assign := func(task, scope string) *fabricv0.AssignAck {
+		t.Helper()
+		b, err := proto.Marshal(&fabricv0.Assign{
+			TaskId: task, Epoch: 1, CoordEpoch: 0,
+			LeaseMs:  uint64(time.Hour / time.Millisecond),
+			RunToken: "tok-" + task,
+			Task:     &fabricv0.Envelope{Id: task, Capability: "test.echo", Scope: scope, Payload: []byte(task)},
+			Reserve:  &fabricv0.Resources{Units: oneCPU},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, err := h.b.Request(context.Background(), bus.SubjAssign("home", h.w.ID()), b, time.Second)
+		if err != nil {
+			t.Fatalf("assign %s: %v", task, err)
+		}
+		var ack fabricv0.AssignAck
+		if err := proto.Unmarshal(rb, &ack); err != nil {
+			t.Fatalf("ack %s: %v", task, err)
+		}
+		return &ack
+	}
+
+	// Wrong node: this worker is on node "omen" but the job requires node-x.
+	refused := assign("P-remote", "required-node:node-x")
+	if refused.GetAccepted() {
+		t.Fatal("a grant for a node different from the job's required node was accepted")
+	}
+	if got := refused.GetError().GetCode(); got != "SCHEMA_MISMATCH" {
+		t.Fatalf("wrong-node refusal code = %q, want SCHEMA_MISMATCH", got)
+	}
+	if msg := refused.GetReason(); !strings.Contains(msg, "node-x") || !strings.Contains(msg, "omen") {
+		t.Fatalf("wrong-node refusal reason = %q, want it to name both the required and this node", msg)
+	}
+	// The refusal reserved nothing.
+	if held := h.w.Ledger().Held(); held != 0 {
+		t.Fatalf("a refused wrong-node grant reserved %d units", held)
+	}
+
+	// Same pin, matching node: accepted and runs normally.
+	h.expect("P-local", false)
+	ok := assign("P-local", "required-node:omen")
+	if !ok.GetAccepted() {
+		t.Fatalf("a grant for the job's required node was refused: %v", ok.GetError())
+	}
+	h.waitEntered("P-local")
+	h.release("P-local")
+	h.waitDone()
+
+	// A scope that is not a pin (the historical preference form) is untouched.
+	h.expect("P-pref", false)
+	ok2 := assign("P-pref", "omen/session-7")
+	if !ok2.GetAccepted() {
+		t.Fatalf("a non-pin scope assign was refused: %v", ok2.GetError())
+	}
+	h.waitEntered("P-pref")
+	h.release("P-pref")
+	h.waitDone()
+}

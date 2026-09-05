@@ -522,3 +522,89 @@ func TestDependencyRefusalTerminalAndWakeShareTheDurableChild(t *testing.T) {
 		t.Fatalf("shared child = %q, want succeeded", got.State)
 	}
 }
+
+// FNDW4-03: the coordinator's delegate-binding builder records ownership
+// 'shared' when the durable child already has a LIVE binding from a different
+// parent (childSharedWithLiveParent), so the recorded ownership reflects
+// reality instead of always saying 'owned'; and a child marked shared with a
+// live co-parent is never cascaded under the first parent's cancel.
+func TestCoordinatorRecordsSharedForSecondParentBinding(t *testing.T) {
+	now := time.Unix(contNow, 9)
+	st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	max8 := int64(8)
+	if err := st.SetQueue(store.Queue{ID: "batch", Weight: 1, MaxRunning: &max8}); err != nil {
+		t.Fatal(err)
+	}
+	c := New(Config{Store: st, Bus: inproc.New(), Cell: "home", Now: func() time.Time { return now }})
+	submit := func(key string) string {
+		t.Helper()
+		id, _, err := st.Submit(now, store.Submission{
+			Queue: "batch", Capability: "x", Request: []byte(key), Requires: map[string]int64{"cpu_milli": 1},
+			RequestFP: []byte("fp"), Idempotent: true, IdempotencyKey: "fndw4-" + key,
+			CancellationPolicy: store.TaskPolicyOwnedDescendants,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	parentA := submit("a")
+	parentB := submit("b")
+	child := submit("shared-child")
+
+	aRow, err := st.Get(parentA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.st.BindDependency(now, delegateBinding(aRow, "wait-1",
+		child, "x", "digest-a", nil, false)); err != nil {
+		t.Fatal(err)
+	}
+	// The coordinator's own detection sees A's live binding: B is the second
+	// parent of the same durable child, so its binding is 'shared'.
+	bRow, err := st.Get(parentB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := c.childSharedWithLiveParent(child, parentB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shared {
+		t.Fatal("childSharedWithLiveParent said false for a child A already binds live")
+	}
+	if _, err := c.st.BindDependency(now, delegateBinding(bRow, "wait-2",
+		child, "x", "digest-b", nil, shared)); err != nil {
+		t.Fatal(err)
+	}
+	deps, err := st.DependenciesForChild(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownership := map[string]string{}
+	for _, d := range deps {
+		ownership[d.ParentID] = d.Ownership
+	}
+	if ownership[parentA] != store.BindingOwnershipOwned || ownership[parentB] != store.BindingOwnershipShared {
+		t.Fatalf("recorded ownership = %v, want A owned and B shared", ownership)
+	}
+	// The first parent's cancel must not cascade the shared child (live rule
+	// + shared belt), and the child stays runnable for B.
+	if _, _, err := st.Cancel(now, parentA, "cancel A"); err != nil {
+		t.Fatal(err)
+	}
+	if dropped, err := c.st.CascadeCanceledOwners(now); err != nil {
+		t.Fatal(err)
+	} else if len(dropped) != 0 {
+		t.Fatalf("cascade under first parent's cancel = %+v, want no-op for the shared child", dropped)
+	}
+	if got, err := st.Get(child); err != nil {
+		t.Fatal(err)
+	} else if got.State == "cancelled" {
+		t.Fatal("shared child cancelled under parent A's cancel")
+	}
+}

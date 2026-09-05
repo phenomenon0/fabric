@@ -13,6 +13,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/phenomenon0/fabric/internal/telemetry"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/store"
 )
 
 // RenewEvery is a third of the coordinator's 30 s lease, so two renewals can be
@@ -2022,6 +2024,22 @@ func (w *Worker) onAssignInner(m bus.Msg) {
 	// where the deposed leader put it, and the superseded leader's next Assign
 	// is then obeyed.
 	w.observeCoord(a.GetCoordEpoch())
+	// Journey-7A hard node pin (CT14): a task's durable scope may declare the
+	// only node that may execute it ("required-node:<node>", written by the
+	// root fabric.Node option). A grant that lands on any other worker is a
+	// disagreement between the coordinator's placement and the job's hard
+	// locality — placement should never produce one, and the worker refusing
+	// it fail-closed is what keeps a stale coordinator or a replayed grant
+	// from running a source-local job on remote capacity. Mirrors the placer's
+	// fence in sched/place.go; both are pinned by tests against the same
+	// scope encoding.
+	if req, pinned := requiredNodeOfScope(a.GetTask().GetScope()); pinned && req != w.cfg.Node {
+		refuse(ack, "SCHEMA_MISMATCH", true,
+			"job requires node "+req+"; this worker is on node "+w.cfg.Node)
+		ack.Free = &fabricv0.Resources{Units: w.ledger.Free()}
+		w.respond(m, ack)
+		return
+	}
 	if known {
 		if e := validateTaskContract(&a, cap); e != nil {
 			refuse(ack, e.GetCode(), e.GetRetryable(), e.GetMessage())
@@ -2099,6 +2117,20 @@ func sameAttrs(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// requiredNodeOfScope decodes the hard source-node pin a submitter encoded
+// into the task's durable scope ("required-node:<node>", written by the root
+// package's fabric.Node option). Any other scope value is the historical +20
+// preference and is not a pin. The mirror of this helper lives in
+// sched/place.go; both sides pin the same encoding by tests.
+func requiredNodeOfScope(scope string) (string, bool) {
+	const prefix = "required-node:"
+	node, ok := strings.CutPrefix(scope, prefix)
+	if !ok || node == "" {
+		return "", false
+	}
+	return node, true
 }
 
 // refuse fills in both halves of a refusal: the code the coordinator branches
@@ -2291,7 +2323,7 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler, at *att
 			return
 		}
 		if err := w.call(w.ctx, bus.SubjBlock(w.cfg.Cell, w.cfg.ID), &fabricv0.Block{
-			TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID, Reason: "dependency:" + child,
+			TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID, Reason: store.DependencyBlockReason(child),
 		}); err != nil {
 			w.log.Warn("fabric/worker: dependency block", "task", id, "child", child, "err", err)
 			doneErr = err

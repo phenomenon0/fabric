@@ -22,6 +22,15 @@ import (
 // unlinks itself and receives ctx.Err, so a caller with a deadline is never
 // stuck behind work that predates it. The queue is observable while it is being
 // waited on (Broker.Waiters), which is the bounded-waiting diagnostic.
+//
+// Scope of the bounded-wait property: it applies to callers that pass a
+// context. The broker methods that predate the gate (Acquire,
+// ReconcileResidentSet, MarkUncertain, RequireReconcile,
+// BindResidentAuthority, Evictable) keep their original signatures by
+// delegating with context.Background(), so those calls wait without a bound;
+// FIFO order still holds (no waiter can be overtaken) but no waiter can
+// abandon the queue. Prefer the ctx-accepting variants (AcquireContext et al.)
+// wherever a bound exists.
 
 // Waiter is one admission currently queued behind the gate, in arrival order.
 // Position 0 is the waiter that receives the gate next. Deadline is the

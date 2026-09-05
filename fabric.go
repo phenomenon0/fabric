@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"sync"
 	"time"
 
@@ -676,6 +675,15 @@ type TaskSpec struct {
 	NotBefore      time.Time
 	MaxAttempts    int
 	Scope          string
+	// RequiredNode is the journey-7A hard source-node pin: the single physical
+	// node this task may execute on (e.g. the host of the camera binding whose
+	// feed the job consumes). Unlike Scope — the historical +20 placement
+	// preference — a required node is a fence: placement matches only that
+	// node's workers or the task waits, remote capacity never substitutes
+	// (CT14), and a worker on any other node refuses the grant at assign time.
+	// Empty means any-compatible (the default for every existing caller). It
+	// is mutually exclusive with Scope.
+	RequiredNode   string
 	EstimatedUnits int64
 	MaxCost        int64
 	// Parent is §13.2's delegation handle, threaded verbatim into
@@ -697,6 +705,21 @@ func validateTaskSpec(cap string, spec TaskSpec) error {
 		return &Error{Code: ErrSchemaMismatch.Code,
 			Message: "fabric: task resources, estimated units, max cost, and max attempts must be non-negative"}
 	}
+	// A hard node pin is a placement fence; both its syntax and its
+	// exclusivity with the scope preference are part of the contract. The node
+	// name follows the same token grammar as Config.Node — it will be compared
+	// against worker Node fields and printed in scope, so a wildcard or colon
+	// here would corrupt the wire or the durable scope encoding.
+	if spec.RequiredNode != "" {
+		if err := bus.CheckToken("RequiredNode", spec.RequiredNode); err != nil {
+			return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: " + err.Error()}
+		}
+		if spec.Scope != "" {
+			return &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: RequiredNode and Scope are mutually exclusive; Scope is a preference, " +
+					"RequiredNode is a hard source-node pin (journey 7A)"}
+		}
+	}
 	for _, ref := range spec.Inputs {
 		if !object.Valid(ref.Hash) {
 			return &Error{Code: ErrSchemaMismatch.Code, Message: "fabric: invalid input object reference " + ref.Hash}
@@ -705,10 +728,17 @@ func validateTaskSpec(cap string, spec TaskSpec) error {
 	return nil
 }
 
-func Queue(id string) TaskOption      { return func(s *TaskSpec) { s.Queue = id } }
-func Priority(p int) TaskOption       { return func(s *TaskSpec) { s.Priority = p } }
-func Needs(r Resources) TaskOption    { return func(s *TaskSpec) { s.Requires = r } }
-func Scope(v string) TaskOption       { return func(s *TaskSpec) { s.Scope = v } }
+func Queue(id string) TaskOption   { return func(s *TaskSpec) { s.Queue = id } }
+func Priority(p int) TaskOption    { return func(s *TaskSpec) { s.Priority = p } }
+func Needs(r Resources) TaskOption { return func(s *TaskSpec) { s.Requires = r } }
+func Scope(v string) TaskOption    { return func(s *TaskSpec) { s.Scope = v } }
+
+// Node pins a task to one physical node (journey 7A's source_host/exact_host
+// hard locality): only workers whose Node equals name may run it, and a worker
+// on any other node refuses the grant. Remote capacity never substitutes
+// (CT14). Empty (the default) means any-compatible; mutually exclusive with
+// Scope, which is a preference rather than a fence.
+func Node(name string) TaskOption     { return func(s *TaskSpec) { s.RequiredNode = name } }
 func MaxAttempts(n int) TaskOption    { return func(s *TaskSpec) { s.MaxAttempts = n } }
 func Deadline(t time.Time) TaskOption { return func(s *TaskSpec) { s.Deadline = t } }
 
@@ -893,8 +923,17 @@ func submitRaw(ctx context.Context, f *Fabric, cap, queue string, in, requestFP 
 	if gated {
 		block = BlockApprovalRequired
 	}
+	// The hard source-node pin rides the durable scope column (the one
+	// per-task string that placement and the worker both see — delegation
+	// inherits it, so a pinned job's child turns stay on the same node). Scope
+	// preference and the pin are mutually exclusive (validateTaskSpec), so
+	// exactly one of the two is written here.
+	scope := spec.Scope
+	if spec.RequiredNode != "" {
+		scope = "required-node:" + spec.RequiredNode
+	}
 	id, existing, err := f.st.Submit(f.cfg.Now(), store.Submission{
-		Queue: spec.Queue, Capability: cap, Scope: spec.Scope, Attrs: spec.Attrs,
+		Queue: spec.Queue, Capability: cap, Scope: scope, Attrs: spec.Attrs,
 		// §10's carrier, taken from the caller's context here because this is
 		// the last point at which it exists: placement runs on the
 		// coordinator's own goroutine minutes later, so a trace not written
@@ -1128,7 +1167,7 @@ func awaitBytes(ctx context.Context, f *Fabric, id TaskID, wantFP []byte, wantTy
 			// delegating task sees it complete exactly as if it had never
 			// parked (grand-plan Phase 3: approval wait and dependency wait are
 			// distinguishable; only the human-gated waits are reported).
-			if strings.HasPrefix(t.BlockReason, "dependency:") {
+			if _, isDependencyPark := store.ParseDependencyBlockReason(t.BlockReason); isDependencyPark {
 				break
 			}
 			// The hint is the reason's, not one reason's: §14's approval block

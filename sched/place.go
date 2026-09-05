@@ -235,6 +235,13 @@ func rank(now time.Time, t *store.Task, p *pass, note noteFn) ([]candidate, bool
 	if note == nil {
 		note = func(*store.Worker, string) {}
 	}
+	// A hard source-node pin (journey 7A, CT14): the task's durable scope
+	// carries "required-node:<node>" when the submitter demanded execution on
+	// one host (fabric.Node). That pin is a fence, not the +20 scope
+	// preference below — a job bound to the sensor's node must never move to a
+	// remote provider because that provider has spare capacity, and the only
+	// candidates are workers whose physical node is the required one.
+	requiredNode, pinned := requiredNodeOfScope(t.Scope)
 	quota := p.quotas[t.Queue]
 	var cands []candidate
 	var maxCost float64
@@ -242,6 +249,10 @@ func rank(now time.Time, t *store.Task, p *pass, note noteFn) ([]candidate, bool
 	for _, w := range p.workers {
 		if w.Draining {
 			note(w, "draining")
+			continue
+		}
+		if pinned && w.Node != requiredNode {
+			note(w, "job pinned to node "+requiredNode+"; this worker is on node "+w.Node)
 			continue
 		}
 		if age := now.Sub(w.LastHeartbeat); age > WorkerDeadAfter {
@@ -541,6 +552,21 @@ func score(t *store.Task, cd candidate, reserved map[string]map[string]int64,
 		s -= 25 * price(cd.cp) / maxCost
 	}
 	return s
+}
+
+// requiredNodeOfScope decodes the hard source-node pin a submitter encoded
+// into a task's durable scope ("required-node:<node>", written by the root
+// package's fabric.Node option — see fabric.go/types.go). Any other scope
+// value is the historical +20 preference and is not a pin; this helper exists
+// on the placement side and its mirror lives on the worker's assign side, both
+// pinned by the same literal tests against the root encoder.
+func requiredNodeOfScope(scope string) (string, bool) {
+	const prefix = "required-node:"
+	node, ok := strings.CutPrefix(scope, prefix)
+	if !ok || node == "" {
+		return "", false
+	}
+	return node, true
 }
 
 // localFrac is §8's locality term: the fraction of a task's inputs the

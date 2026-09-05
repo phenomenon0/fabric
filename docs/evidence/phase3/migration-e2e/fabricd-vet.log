@@ -1,0 +1,4 @@
+commands:
+  GOTOOLCHAIN=auto go vet ./cmd/fabricd/
+  GOTOOLCHAIN=auto go vet ./migtest/
+exit: 0

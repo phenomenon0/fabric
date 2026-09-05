@@ -824,8 +824,7 @@ func (c *Coordinator) onBlock(m bus.Msg) error {
 	if err := c.checkWorker("block", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
 		return err
 	}
-	if strings.HasPrefix(msg.GetReason(), "dependency:") {
-		child := strings.TrimPrefix(msg.GetReason(), "dependency:")
+	if child, ok := store.ParseDependencyBlockReason(msg.GetReason()); ok {
 		// The prefix is only a wire hint, not authority to suspend. Require a
 		// durable binding and a currently eligible parent capability: this lane
 		// is for handlers that explicitly opted into checkpointed delegation,
@@ -972,8 +971,12 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 			return &store.DependencyConflict{ParentID: parent.ID, Semantic: msg.GetSemanticKey(),
 				ChildID: child.ID, Existing: got, Requested: digest}
 		}
+		shared, err := c.childSharedWithLiveParent(child.ID, parent.ID)
+		if err != nil {
+			return err
+		}
 		if _, err := c.st.BindDependency(c.now(), delegateBinding(parent, msg.GetSemanticKey(),
-			child.ID, child.Capability, digest, child.Attrs)); err != nil {
+			child.ID, child.Capability, digest, child.Attrs, shared)); err != nil {
 			return err
 		}
 		fillDelegatedTaskReply(reply, child)
@@ -1018,8 +1021,12 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 	if err != nil {
 		return err
 	}
+	shared, err := c.childSharedWithLiveParent(child.ID, parent.ID)
+	if err != nil {
+		return err
+	}
 	if _, err := c.st.BindDependency(c.now(), delegateBinding(parent, msg.GetSemanticKey(),
-		child.ID, child.Capability, digest, child.Attrs)); err != nil {
+		child.ID, child.Capability, digest, child.Attrs, shared)); err != nil {
 		return err
 	}
 	fillDelegatedTaskReply(reply, child)
@@ -1061,17 +1068,50 @@ func canonicalAttrs(attrs map[string]string) string {
 // cancellation policy. An 'owned_descendants' parent owns the children it
 // creates and records cancel_when_unreferenced, so a user cancel of the parent
 // cascades to an unreferenced child; a 'detach' parent records leave_running
-// and its cancel never touches the child (the pre-ownership behaviour). The
-// binding is immutable, so the decision is frozen at creation and replayed
-// identically after a crash.
-func delegateBinding(parent *store.Task, semantic, childID, capability, digest string, attrs map[string]string) store.Dependency {
+// and its cancel never touches the child (the pre-ownership behaviour). shared
+// records that another live parent already binds the same durable child
+// (FNDW4-03), so this binding is 'shared' — ownership then reflects reality
+// and the cascade's shared belt applies. The binding is immutable, so the
+// decision is frozen at creation and replayed identically after a crash.
+func delegateBinding(parent *store.Task, semantic, childID, capability, digest string, attrs map[string]string, shared bool) store.Dependency {
 	d := store.Dependency{ParentID: parent.ID, Semantic: semantic, ChildID: childID,
 		Capability: capability, Digest: digest, AttrsJSON: canonicalAttrs(attrs),
 		Ownership: store.BindingOwnershipOwned, CancelPolicy: store.BindingLeaveRunning}
+	if shared {
+		d.Ownership = store.BindingOwnershipShared
+	}
 	if parent.CancellationPolicy == store.TaskPolicyOwnedDescendants {
 		d.CancelPolicy = store.BindingCancelWhenUnreferenced
 	}
 	return d
+}
+
+// childSharedWithLiveParent reports whether another LIVE parent already binds
+// childID. delegate() records the new binding's ownership as 'shared' in that
+// case. Today delegate() only ever mints a child under one parent, so this is
+// the seam the deferred shared-child producer feeds; the moment two parents
+// durably bind one child, the second binding carries the true ownership and
+// the cascade's belt-and-braces ('shared' + live co-parent) never cancels the
+// child under the first parent's cancel.
+func (c *Coordinator) childSharedWithLiveParent(childID, parentID string) (bool, error) {
+	deps, err := c.st.DependenciesForChild(childID)
+	if err != nil {
+		return false, err
+	}
+	for _, d := range deps {
+		if d.ParentID == parentID {
+			continue
+		}
+		other, err := c.st.Get(d.ParentID)
+		if err != nil {
+			return false, err
+		}
+		switch other.State {
+		case "pending", "eligible", "leased", "running", "blocked":
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // leasedCapability finds the exact advertised parent instance which the task
