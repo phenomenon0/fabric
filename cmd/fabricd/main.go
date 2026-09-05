@@ -148,7 +148,9 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, stop, cfg, slog.Default())
+	// Delegated to the exported app entrypoint (app.go) so the same Run
+	// surface the tests drive programmatically is the one main starts.
+	return Run(ctx, stop, cfg, slog.Default())
 }
 
 // config is what serve needs. It is separate from the flags so the test can

@@ -1,0 +1,3 @@
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s ./store/...
+ok  	github.com/phenomenon0/fabric/store	1.516s
+exit: 0

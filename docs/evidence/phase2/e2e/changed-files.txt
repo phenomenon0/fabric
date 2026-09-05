@@ -1,0 +1,11 @@
+ M cmd/fabricd/main.go
+ M store/journal.go
+ M transitionlog/nats.go
+?? cmd/fabricd/app.go
+?? cmd/fabricd/recovery_e2e_test.go
+?? docs/evidence/phase2/
+?? store/checkpoint_recovery.go
+?? store/checkpoint_recovery_test.go
+?? store/fault_injection_test.go
+?? store/genesis_staged_test.go
+?? transitionlog/prefix_trim_test.go

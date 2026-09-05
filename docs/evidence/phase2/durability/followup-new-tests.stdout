@@ -1,0 +1,16 @@
+=== RUN   TestStagedGenesisOversizedImportCompletes
+--- PASS: TestStagedGenesisOversizedImportCompletes (0.04s)
+=== RUN   TestStagedGenesisPartialOrCorruptNeverCommits
+--- PASS: TestStagedGenesisPartialOrCorruptNeverCommits (0.01s)
+=== RUN   TestStagedGenesisFinalizedImageIsRecoverableByEngine
+--- PASS: TestStagedGenesisFinalizedImageIsRecoverableByEngine (0.04s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.095s
+=== RUN   TestNATSPrefixTrimmedReadReturnsOnlyRetainedWithCorrectMapping
+--- PASS: TestNATSPrefixTrimmedReadReturnsOnlyRetainedWithCorrectMapping (0.00s)
+=== RUN   TestNATSReadRejectsHolesInsideRetainedSpan
+--- PASS: TestNATSReadRejectsHolesInsideRetainedSpan (0.00s)
+=== RUN   TestNATSPrefixTrimConcurrentReadAndTrimSafety
+--- PASS: TestNATSPrefixTrimConcurrentReadAndTrimSafety (0.02s)
+PASS
+ok  	github.com/phenomenon0/fabric/transitionlog	0.019s

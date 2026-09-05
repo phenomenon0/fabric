@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,19 @@ import (
 
 	"github.com/phenomenon0/fabric/transitionlog"
 )
+
+// StagedGenesisSource names an operator-staged genesis import produced by
+// CheckpointEngine.StageImport: Dir is the checkpoint engine root directory
+// that holds imports/<StageID>. When JournalConfig.StagedGenesis is set, the
+// genesis row image is sourced from the staged, verified part files instead of
+// from the local ledger rows read into one in-memory batch at open time. The
+// stage must be complete and unmodified — EnableJournal fails closed before any
+// journal append on a partial or corrupt stage. Small imports may leave
+// StagedGenesis nil and keep the existing single-batch genesis behavior.
+type StagedGenesisSource struct {
+	Dir     string
+	StageID string
+}
 
 // JournalConfig is installed before a Store is exposed to a coordinator. Import
 // is explicit: an existing local ledger must never silently become the genesis
@@ -27,6 +42,11 @@ type JournalConfig struct {
 	// VerifyArtifacts verifies referenced remote bytes before the referencing
 	// transition commits. Production protected mode supplies this callback.
 	VerifyArtifacts func(context.Context, []string) error
+	// StagedGenesis, when non-nil, sources an oversized genesis import from the
+	// named staged parts instead of the local ledger rows. See
+	// StagedGenesisSource. It is consulted only by the genesis branch; opens
+	// that replay an existing journal ignore it.
+	StagedGenesis *StagedGenesisSource
 }
 
 type journalState struct {
@@ -142,6 +162,38 @@ func journalOpenPreflight(ctx context.Context, path string, cfg JournalConfig) e
 		return errors.New("fabric/store: genesis schema cannot be recreated on a fresh projection; explicit canonical migration required")
 	}
 	return nil
+}
+
+// loadStagedGenesis verifies one staged genesis import (CheckpointEngine.
+// StageImport's pending parts) and decodes its row image. It fails closed — no
+// genesis record is appended — when the stage is missing, incomplete or
+// corrupt, so a partial upload is never a committed import. The decoded rows
+// are the same canonical, primary-key-ordered images genesisRows would have
+// read from a live local ledger.
+func loadStagedGenesis(src *StagedGenesisSource) ([]journalChange, error) {
+	if src == nil || src.Dir == "" || src.StageID == "" ||
+		strings.ContainsAny(src.StageID, "/\\") || strings.Contains(src.StageID, "..") {
+		return nil, fmt.Errorf("%w: invalid staged genesis source", ErrImportIncomplete)
+	}
+	stageDir := filepath.Join(src.Dir, importsDirName, src.StageID)
+	data, err := os.ReadFile(filepath.Join(stageDir, importPendingName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stage %s has no pending manifest", ErrImportIncomplete, src.StageID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var m ImportManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("%w: stage %s: %v", ErrImportIncomplete, src.StageID, err)
+	}
+	if err := verifyDir(stageDir, m.Parts, m.ContentHash, m.Format); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w: stage %s: %v", ErrImportIncomplete, src.StageID, err)
+		}
+		return nil, fmt.Errorf("%w: stage %s: %v", ErrCheckpointCorrupt, src.StageID, err)
+	}
+	return readParts(stageDir, CheckpointManifest{Format: m.Format, ContentHash: m.ContentHash, Parts: m.Parts})
 }
 
 // EnableJournal replays committed state and installs transaction-local capture.
@@ -266,7 +318,16 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 			if j.schema != canonical {
 				return errors.New("fabric/store: genesis schema cannot be recreated on a fresh projection; explicit canonical migration required")
 			}
-			changes, err := s.genesisRows(j)
+			// An oversized ledger is imported from the operator-staged, verified
+			// parts; anything else keeps reading the local rows. Both produce
+			// the same single, self-contained genesis record, so replay on a
+			// replacement host works from the journal alone.
+			var changes []journalChange
+			if cfg.StagedGenesis != nil {
+				changes, err = loadStagedGenesis(cfg.StagedGenesis)
+			} else {
+				changes, err = s.genesisRows(j)
+			}
 			if err != nil {
 				return err
 			}

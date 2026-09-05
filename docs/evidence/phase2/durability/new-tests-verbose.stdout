@@ -1,0 +1,42 @@
+=== RUN   TestCheckpointSchemaFingerprintMatchesCanonical
+--- PASS: TestCheckpointSchemaFingerprintMatchesCanonical (0.00s)
+=== RUN   TestBuildCheckpointTiesManifestToJournal
+--- PASS: TestBuildCheckpointTiesManifestToJournal (0.04s)
+=== RUN   TestBuildRequiresJournalBackedProjection
+--- PASS: TestBuildRequiresJournalBackedProjection (0.00s)
+=== RUN   TestRecoverCheckpointPlusJournalSuffixMatchesFullReplay
+--- PASS: TestRecoverCheckpointPlusJournalSuffixMatchesFullReplay (0.11s)
+=== RUN   TestCorruptNewestCheckpointFallsBackToRetainedCheckpoint
+--- PASS: TestCorruptNewestCheckpointFallsBackToRetainedCheckpoint (0.05s)
+=== RUN   TestCorruptOnlyCheckpointFailsClosedWithoutTarget
+--- PASS: TestCorruptOnlyCheckpointFailsClosedWithoutTarget (0.03s)
+=== RUN   TestInterruptedCheckpointWriteIsNotCommitted
+--- PASS: TestInterruptedCheckpointWriteIsNotCommitted (0.01s)
+=== RUN   TestRecoverRefusesExistingOrUntrackedTarget
+--- PASS: TestRecoverRefusesExistingOrUntrackedTarget (0.03s)
+=== RUN   TestRecoverWrongJournalFailsClosed
+--- PASS: TestRecoverWrongJournalFailsClosed (0.03s)
+=== RUN   TestRecoverCheckpointAheadOfJournalFailsClosed
+--- PASS: TestRecoverCheckpointAheadOfJournalFailsClosed (0.03s)
+=== RUN   TestTrimKeepsRetainedGenerationsAndNeverDeletesLastUsable
+--- PASS: TestTrimKeepsRetainedGenerationsAndNeverDeletesLastUsable (0.02s)
+=== RUN   TestStagedImportPartialUploadIsNeverCommitted
+--- PASS: TestStagedImportPartialUploadIsNeverCommitted (0.01s)
+=== RUN   TestStagedImportCompleteUploadCommitsUsableLedger
+--- PASS: TestStagedImportCompleteUploadCommitsUsableLedger (0.01s)
+=== RUN   TestFaultCrashBeforeAppendLeavesNoCommittedTrace
+--- PASS: TestFaultCrashBeforeAppendLeavesNoCommittedTrace (0.01s)
+=== RUN   TestFaultCrashAfterAppendBeforeLocalCommitRecoversRecord
+--- PASS: TestFaultCrashAfterAppendBeforeLocalCommitRecoversRecord (0.04s)
+=== RUN   TestFaultLostAckResolvesByStableCommandIdentityNoDuplicateWork
+--- PASS: TestFaultLostAckResolvesByStableCommandIdentityNoDuplicateWork (0.04s)
+=== RUN   TestFaultStaleWriterRestartFencedAfterTakeover
+--- PASS: TestFaultStaleWriterRestartFencedAfterTakeover (0.03s)
+=== RUN   TestFaultRecoveryOntoFreshDatabaseComparesRowsAndArtifactHashes
+--- PASS: TestFaultRecoveryOntoFreshDatabaseComparesRowsAndArtifactHashes (0.09s)
+=== RUN   TestFaultMissingArtifactFailsClosedAtCheckpointBuildAndRecovery
+--- PASS: TestFaultMissingArtifactFailsClosedAtCheckpointBuildAndRecovery (0.04s)
+=== RUN   TestFaultUnwritableRecoveryTargetFailsClosed
+--- PASS: TestFaultUnwritableRecoveryTargetFailsClosed (0.01s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.649s

@@ -46,6 +46,12 @@ type NATS struct {
 	// Keep publication at an injectable transport boundary so tests can lose
 	// its reply after a real quorum commit, without altering journal storage.
 	publish func(context.Context, string, []byte, ...jetstream.PublishOpt) (*jetstream.PubAck, error)
+	// info and getMsg are the same injectable seams for the read side: stream
+	// metadata and per-sequence fetches. Tests model a journal whose prefix was
+	// trimmed after a verified checkpoint (FirstSeq > 1) and concurrent
+	// trim/read activity without touching a live cluster.
+	info   func(context.Context) (*jetstream.StreamInfo, error)
+	getMsg func(context.Context, uint64) (*jetstream.RawStreamMsg, error)
 }
 
 var _ Log = (*NATS)(nil)
@@ -72,7 +78,14 @@ func OpenNATS(ctx context.Context, nc *nats.Conn, cfg Config) (*NATS, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &NATS{js: js, stream: s, cfg: cfg, publish: js.Publish}
+	n := &NATS{
+		js:      js,
+		stream:  s,
+		cfg:     cfg,
+		publish: js.Publish,
+		info:    func(ctx context.Context) (*jetstream.StreamInfo, error) { return s.Info(ctx) },
+		getMsg:  func(ctx context.Context, seq uint64) (*jetstream.RawStreamMsg, error) { return s.GetMsg(ctx, seq) },
+	}
 	if _, err := n.Readiness(ctx); err != nil {
 		return nil, err
 	}
@@ -121,7 +134,7 @@ func (n *NATS) validateConfig(c jetstream.StreamConfig) error {
 // failure or absent majority fails closed. The server-side fsync setting and
 // physical failure-domain placement remain separately attested by deployment.
 func (n *NATS) Readiness(ctx context.Context) (Readiness, error) {
-	i, err := n.stream.Info(ctx)
+	i, err := n.info(ctx)
 	if err != nil {
 		return Readiness{}, fmt.Errorf("%w: %w", ErrNotReady, err)
 	}
@@ -148,6 +161,36 @@ func (n *NATS) Readiness(ctx context.Context) (Readiness, error) {
 		return r, ErrNotReady
 	}
 	return r, nil
+}
+
+// span returns the first and last retained sequence of the journal stream. The
+// journal may have had its *prefix* trimmed after a verified checkpoint
+// (FirstSeq > 1) — the retained span must then still be contiguous and
+// hole-free, and every retained message keeps its original absolute sequence,
+// which is what makes Receipt.Sequence authoritative after a trim. Internal
+// holes or any deletion inside the retained span stay a corruption error.
+func (n *NATS) span(ctx context.Context) (first, last uint64, err error) {
+	i, err := n.info(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", ErrNotReady, err)
+	}
+	if err := n.validateConfig(i.Config); err != nil {
+		return 0, 0, err
+	}
+	st := i.State
+	if st.Msgs == 0 || st.LastSeq == 0 || st.FirstSeq == 0 {
+		return 0, 0, nil
+	}
+	if st.FirstSeq > st.LastSeq {
+		return 0, 0, fmt.Errorf("%w: journal state has inverted sequences", ErrCorrupt)
+	}
+	// Contiguity is the whole guarantee: Msgs must equal exactly the retained
+	// span [FirstSeq, LastSeq] and no message inside it may be deleted. An
+	// untrimmed journal therefore keeps the historical requirement Msgs==LastSeq.
+	if st.Msgs != st.LastSeq-st.FirstSeq+1 || st.NumDeleted != 0 {
+		return 0, 0, fmt.Errorf("%w: journal history has gaps", ErrCorrupt)
+	}
+	return st.FirstSeq, st.LastSeq, nil
 }
 
 func (n *NATS) subject(commandID string) string {
@@ -236,20 +279,14 @@ func (n *NATS) Resolve(ctx context.Context, commandID string) (Entry, error) {
 }
 
 func (n *NATS) Head(ctx context.Context) (Head, error) {
-	i, err := n.stream.Info(ctx)
+	_, last, err := n.span(ctx)
 	if err != nil {
 		return Head{}, err
 	}
-	if err := n.validateConfig(i.Config); err != nil {
-		return Head{}, err
-	}
-	if i.State.LastSeq == 0 {
+	if last == 0 {
 		return Head{}, nil
 	}
-	if i.State.FirstSeq != 1 || i.State.Msgs != i.State.LastSeq || i.State.NumDeleted != 0 {
-		return Head{}, fmt.Errorf("%w: journal history has gaps", ErrCorrupt)
-	}
-	msg, err := n.stream.GetMsg(ctx, i.State.LastSeq)
+	msg, err := n.getMsg(ctx, last)
 	if err != nil {
 		return Head{}, err
 	}
@@ -260,20 +297,33 @@ func (n *NATS) Head(ctx context.Context) (Head, error) {
 	return Head{Sequence: e.Receipt.Sequence, Term: e.Receipt.Term}, nil
 }
 
+// Read returns retained entries with absolute sequence >= from, up to limit.
+// Entries keep the journal sequence they were published with, so after a
+// verified prefix trim a read that starts before the retained window simply
+// begins at the retained FirstSeq — callers (the SQLite replay, which checks
+// that the first returned receipt matches its expected next sequence) still
+// detect that history before the trim point is gone and fail closed rather
+// than skipping committed work.
 func (n *NATS) Read(ctx context.Context, from uint64, limit int) ([]Entry, error) {
 	if err := checkLimit(limit); err != nil {
 		return nil, err
 	}
-	h, err := n.Head(ctx)
+	first, last, err := n.span(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if last == 0 {
+		return nil, nil
 	}
 	if from == 0 {
 		from = 1
 	}
+	if from < first {
+		from = first
+	}
 	var out []Entry
-	for seq := from; seq <= h.Sequence && len(out) < limit; seq++ {
-		msg, err := n.stream.GetMsg(ctx, seq)
+	for seq := from; seq <= last && len(out) < limit; seq++ {
+		msg, err := n.getMsg(ctx, seq)
 		if err != nil {
 			return nil, fmt.Errorf("reading sequence %d: %w", seq, err)
 		}

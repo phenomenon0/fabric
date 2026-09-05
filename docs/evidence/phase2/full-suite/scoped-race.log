@@ -1,0 +1,6 @@
+ok  	github.com/phenomenon0/fabric/store	16.177s
+RACE_STORE_EXIT=0
+ok  	github.com/phenomenon0/fabric/transitionlog	1.078s
+RACE_TL_EXIT=0
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	13.069s
+RACE_E2E_EXIT=0
