@@ -367,3 +367,129 @@ func TestCrashMidCascadeReconcilesWithoutDoubleCancel(t *testing.T) {
 		t.Fatalf("repeat repair = %+v, want no-op", again)
 	}
 }
+
+// FNDW4-02: the cascade's per-child cancel is journal-atomic against the
+// live-parent rule. Between the cascade's read and the cancel write a new live
+// parent may durably bind the child; CancelIfUnreferenced re-checks the rule
+// inside the same transaction as the cancel and refuses, so the CT07
+// invariant ("a shared child survives while any live parent depends on it")
+// holds even under the bind-vs-cancel race.
+func admitCascade(s *Store, now time.Time, t *testing.T, id string) {
+	t.Helper()
+	if moved, err := s.Admit(now, id); err != nil || !moved {
+		t.Fatalf("admit %s = %v, %v", id, moved, err)
+	}
+}
+
+func TestCancelIfUnreferencedRefusesWhenLiveParentBindsMidCascade(t *testing.T) {
+	now := time.Unix(1_700_000_100, 0)
+	s, submit, _ := ownedCancelFx(t, now)
+	parentA := submit(TaskPolicyOwnedDescendants, "a")
+	parentB := submit(TaskPolicyOwnedDescendants, "b")
+	child := submit(TaskPolicyDetach, "c")
+	bindCancelFx(s, now, t, parentA, "wait-1", child, BindingCancelWhenUnreferenced)
+
+	// A's cancel is durably committed (the cascade's read would see the child
+	// unreferenced) ...
+	if _, _, err := s.Cancel(now, parentA, "cancel A"); err != nil {
+		t.Fatal(err)
+	}
+	// ... and THEN, before the cascade's cancel write, parent B durably binds
+	// the same child as a live (shared) co-parent — the racing bind.
+	if _, err := s.BindDependency(now, Dependency{ParentID: parentB, Semantic: "wait-2",
+		ChildID: child, Capability: "x", Digest: "digest-b",
+		Ownership: BindingOwnershipShared, CancelPolicy: BindingCancelWhenUnreferenced}); err != nil {
+		t.Fatal(err)
+	}
+	// The journal-atomic cancel must refuse: the child survives with its live
+	// parent. Plain store.Cancel would have cancelled it underneath B.
+	moved, _, _, err := s.CancelIfUnreferenced(now, child, "cascade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved {
+		t.Fatal("CancelIfUnreferenced cancelled a child under a live parent that bound mid-cascade")
+	}
+	if got, err := s.Get(child); err != nil {
+		t.Fatal(err)
+	} else if got.State == "cancelled" {
+		t.Fatal("the child was cancelled despite its live parent")
+	}
+	// The cascade pass agrees (live rule + shared belt): nothing moves, and
+	// the child runs to completion under B.
+	if again, err := s.CascadeCanceledOwners(now); err != nil {
+		t.Fatal(err)
+	} else if len(again) != 0 {
+		t.Fatalf("cascade = %+v, want no-op while B is live", again)
+	}
+	admitCascade(s, now, t, child)
+	epoch, err := s.Lease(now, child, "worker", now.Add(time.Minute), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(now, child, epoch, "worker", []byte("done"), "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Get(child); err != nil {
+		t.Fatal(err)
+	} else if got.State != "succeeded" {
+		t.Fatalf("child after refused cancel = %q, want succeeded", got.State)
+	}
+}
+
+// FNDW4-03 belt: a child recorded 'shared' with a live co-parent is never
+// cascaded under a single parent's cancel, and the shared mark does not block
+// the final dependent's own cancel_when_unreferenced policy.
+func TestCascadeNeverCancelsSharedMarkedChildUnderSingleParentCancel(t *testing.T) {
+	now := time.Unix(1_700_000_101, 0)
+	s, submit, _ := ownedCancelFx(t, now)
+	parentA := submit(TaskPolicyOwnedDescendants, "a")
+	parentB := submit(TaskPolicyOwnedDescendants, "b")
+	child := submit(TaskPolicyDetach, "shared")
+	// A owns the child; B's binding to the same durable child is recorded
+	// 'shared' (the ownership the coordinator's delegateBinding now writes).
+	if _, err := s.BindDependency(now, Dependency{ParentID: parentA, Semantic: "wait-1",
+		ChildID: child, Capability: "x", Digest: "digest-a",
+		Ownership: BindingOwnershipOwned, CancelPolicy: BindingCancelWhenUnreferenced}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BindDependency(now, Dependency{ParentID: parentB, Semantic: "wait-2",
+		ChildID: child, Capability: "x", Digest: "digest-b",
+		Ownership: BindingOwnershipShared, CancelPolicy: BindingCancelWhenUnreferenced}); err != nil {
+		t.Fatal(err)
+	}
+	deps, err := s.DependenciesForChild(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownership := map[string]string{}
+	for _, d := range deps {
+		ownership[d.ParentID] = d.Ownership
+	}
+	if ownership[parentA] != BindingOwnershipOwned || ownership[parentB] != BindingOwnershipShared {
+		t.Fatalf("binding ownership = %v, want A owned, B shared", ownership)
+	}
+	if _, _, err := s.Cancel(now, parentA, "cancel A"); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled, err := s.CascadeCanceledOwners(now); err != nil {
+		t.Fatal(err)
+	} else if len(cancelled) != 0 {
+		t.Fatalf("cascade under single-parent cancel = %+v, want no-op for a shared child", cancelled)
+	}
+	if got, err := s.Get(child); err != nil {
+		t.Fatal(err)
+	} else if got.State == "cancelled" {
+		t.Fatal("shared child cancelled under one parent's cancel")
+	}
+	// The final dependent (B) cancels with its own cancel_when_unreferenced:
+	// the shared mark does not freeze the child forever.
+	if _, _, err := s.Cancel(now, parentB, "cancel B (final dependent)"); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled, err := s.CascadeCanceledOwners(now); err != nil {
+		t.Fatal(err)
+	} else if len(cancelled) != 1 || cancelled[0].TaskID != child {
+		t.Fatalf("final-dependent cascade = %+v, want the child", cancelled)
+	}
+}

@@ -524,3 +524,56 @@ Run from `/home/omen/Documents/Project/fabric`; logs below.
 | `GOTOOLCHAIN=auto go vet ./store/ ./transitionlog/` | 0 (fndw3-vet.*) |
 | `go test -count=1 -v -run 'TestLegacy\|TestRecordSchemaAdvanceConcurrent\|TestEngineListConcurrent\|TestTrimRequiresJournal' ./store/` | 0 (fndw3-new-tests.*) |
 | race: `go test -race -run 'TestLegacy\|TestRecordSchemaAdvanceConcurrent\|TestEngineListConcurrent\|TestEngineConcurrent\|TestTrimRequiresJournal' ./store/` | 0 (fndw3-race-store.*) |
+
+---
+
+## repairs-fndw4 (FNDW4-01 — pre-revision-2 protected projections refused)
+
+Closed against `docs/evidence/phase4-review/findings-wave4-2026-09-05.md`
+FNDW4-01. Files owned this wave: `store/journal.go`, `store/schema_revision.go`,
+`store/fndw4_test.go` (new). `store/tasks.go` / `store/dependencies.go` /
+`schema.sql` were not touched (other store agent's partition this wave).
+
+- **FNDW4-01 (MAJOR) — pre-column protected projection would open then fail
+  per-call.** Rev-2 code writes `tasks.cancellation_policy` and
+  `task_dependencies.ownership` / `cancel_policy` unconditionally, but
+  `migrate()` ALTERs never run on protected databases. A genuine rev-1
+  (pre-column) projection is self-consistent (its stored schema hash equals
+  its live rev-1 fingerprint), so it passed the stored-vs-live check and would
+  open, replay, and then fail on every Submit/BindDependency/cascade.
+  **Interim fix (full joint-migration tooling is a separate packet):** at
+  protected open, before the revision ledger guard, replay, adoption or any
+  write, `EnableJournal` checks the live table shapes for the three revision-2
+  columns (`journalShapeHasRevision2Columns` over the already-introspected
+  `j.tables`). A protected projection without them is refused with the new
+  sentinel `store.ErrSchemaMigrationRequired` — whose message names the
+  not-yet-shipped joint schema-migration tool — never opened read-write, never
+  partially migrated. Same-shape legacy (columns present, no recorded revision)
+  still reaches the FNDW3-02 adopt-on-open path unchanged (now adopting onto
+  revision 2), and current rev-2 opens are untouched. The stored-vs-live
+  fingerprint mismatch refusal remains for partially mutated databases.
+
+- **Tests (`store/fndw4_test.go`):**
+  `TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite` builds a genuine
+  old-shape projection in the test (canonical `schema.sql` executed, then the
+  three revision-2 columns and the cancel-policy index dropped via SQL — the
+  schema file itself is never mutated) with `schema.revision` = 1 and with no
+  recorded revision, plus a `fabric_projection` at applied sequence 1 against a
+  real Memory journal; protected open is refused with
+  `ErrSchemaMigrationRequired`, the message names the joint migration tool, and
+  the journal head, projection marker, recorded revision and task rows are all
+  proven unchanged (nothing replayed, no partial writes).
+  `TestFNDW4SameShapeLegacyStillAdopts` is the FNDW3-02 regression under
+  revision 2: a same-shape, no-recorded-revision projection adopts with one
+  journaled 0→2 record and rev-2 writes then succeed.
+
+### repairs-fndw4 commands and exit codes
+
+Run from `/home/omen/Documents/Project/fabric`; logs below.
+
+| Command | Exit |
+|---|---|
+| `GOTOOLCHAIN=auto go test -count=1 ./store/...` | 0 (fndw4-store-full-test.*) |
+| `GOTOOLCHAIN=auto go vet ./store/` | 0 (fndw4-vet.*) |
+| `go test -count=1 -v -run 'TestFNDW4' ./store/` | 0 (fndw4-new-tests.*; 2/2 PASS, 3 subtests) |
+| race: `go test -race -count=1 -run 'TestFNDW4' ./store/` | 0 (fndw4-race.*) |

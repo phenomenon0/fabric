@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -328,6 +329,19 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	if storedSchema != "" && storedSchema != j.schema {
 		return errors.New("fabric/store: projection schema differs; explicit migration required")
 	}
+	// Pre-column shape gate (FNDW4-01): a protected projection whose SQL shape
+	// predates revision 2's columns (tasks.cancellation_policy,
+	// task_dependencies.ownership / cancel_policy) can never be served by this
+	// build: rev-2 code writes those columns unconditionally and migrate()
+	// never runs on protected databases, so the projection would open, replay,
+	// and then fail per-call on every Submit/BindDependency/cascade. Refuse it
+	// before any replay or write with a dedicated error that names the missing
+	// joint migration tooling — never open it read-write, never partially
+	// migrate it. Same-shape legacy (columns present, no recorded revision)
+	// still reaches the FNDW3-02 adopt-on-open path below.
+	if protected != 0 && !journalShapeHasRevision2Columns(j) {
+		return ErrSchemaMigrationRequired
+	}
 	// Schema revision ledger (F16/FNDW3-02): a projection recorded under a
 	// newer schema revision than this build understands is refused before any
 	// replay — a downgrade open can never advance rows it cannot interpret. A
@@ -504,6 +518,19 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	}
 	s.journal = j
 	return nil
+}
+
+// journalShapeHasRevision2Columns reports whether the projection's live table
+// shapes carry the revision-2 columns (tasks.cancellation_policy and
+// task_dependencies.ownership / cancel_policy). j.tables is introspected from
+// the database before this gate runs, so no extra queries are needed.
+func journalShapeHasRevision2Columns(j *journalState) bool {
+	tasks := j.tables["tasks"].Columns
+	if !slices.Contains(tasks, "cancellation_policy") {
+		return false
+	}
+	deps := j.tables["task_dependencies"].Columns
+	return slices.Contains(deps, "ownership") && slices.Contains(deps, "cancel_policy")
 }
 
 func quoteIdentifier(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }

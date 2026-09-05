@@ -858,19 +858,62 @@ func (s *Store) Reap(now time.Time) ([]Reaped, error) {
 // at all. The owner is read here rather than through RETURNING because the same
 // statement clears lease_owner, and RETURNING reports the row after the update.
 func (s *Store) Cancel(now time.Time, id, reason string) (owner string, epoch uint64, err error) {
-	js, err := errJSON(&fabricv0.Error{Code: "CANCELLED", Message: reason})
+	moved, owner, epoch, err := s.cancelWhere(now, id, reason, "")
 	if err != nil {
 		return "", 0, err
 	}
+	if !moved {
+		// Either unknown or already terminal; the caller distinguishes with Get.
+		return "", 0, ErrNotFound
+	}
+	return owner, epoch, nil
+}
+
+// CancelIfUnreferenced is the cascade's journal-atomic cancel: it cancels a
+// child ONLY if, inside the same transaction as the cancel write, the child
+// still has no other LIVE parent binding (FNDW4-02). CascadeCanceledOwners
+// first reads the unreferenced set on the read pool; between that read and
+// this write a coordinator delegate() may have durably bound a new live
+// parent. Plain store.Cancel's fence (state not terminal) would then cancel
+// the child underneath that live parent — the CT07 violation. This variant
+// re-checks the live-parent predicate in the same BEGIN IMMEDIATE as the
+// UPDATE, so a racing bind either commits before this transaction and the
+// cancel is refused (moved=false, the child survives), or after it and the
+// already-cancelled child is what the new parent binds. moved=false is also
+// what an already-terminal child returns; callers treat both as "nothing to
+// cancel". Plain store.Cancel semantics for user-initiated cancels are
+// unchanged.
+func (s *Store) CancelIfUnreferenced(now time.Time, id, reason string) (moved bool, owner string, epoch uint64, err error) {
+	// The live-parent predicate, evaluated inside the cancel transaction. The
+	// cancelled parent driving the cascade is not live (its state is
+	// 'cancelled'), so its own binding does not suppress the cancel; any live
+	// parent — whatever its recorded ownership — suppresses it. The parent id
+	// is deliberately not part of the check: a child with ANY live parent must
+	// survive, and that is the CT07 guarantee.
+	const live = `('pending','eligible','leased','running','blocked')`
+	extra := ` AND NOT EXISTS (
+			SELECT 1 FROM task_dependencies x
+			JOIN tasks px ON px.task_id = x.parent_task_id
+			WHERE x.child_task_id = ? AND px.state IN ` + live + `)`
+	return s.cancelWhere(now, id, reason, extra, id)
+}
+
+// cancelWhere is Cancel's shared transaction with an optional extra predicate
+// appended to the cancel UPDATE (positional placeholders after the task id).
+func (s *Store) cancelWhere(now time.Time, id, reason, extra string, extraArgs ...any) (moved bool, owner string, epoch uint64, err error) {
+	js, err := errJSON(&fabricv0.Error{Code: "CANCELLED", Message: reason})
+	if err != nil {
+		return false, "", 0, err
+	}
 	tx, err := s.begin()
 	if err != nil {
-		return "", 0, err
+		return false, "", 0, err
 	}
 	defer tx.Rollback()
 	var held sql.NullString
 	if err = tx.QueryRow(`SELECT lease_owner FROM tasks WHERE task_id=?`, id).Scan(&held); err != nil &&
 		!errors.Is(err, sql.ErrNoRows) {
-		return "", 0, err
+		return false, "", 0, err
 	}
 	// Refund first, while the row still says what it was. A task charged at
 	// admission (§8.5, once, on attempt 0) that is cancelled before anything
@@ -885,28 +928,32 @@ func (s *Store) Cancel(now time.Time, id, reason string) (owner string, epoch ui
 		  AND window_started_at = (SELECT charged_window_at FROM tasks WHERE task_id=?1)
 		  AND (SELECT charged_window_at FROM tasks WHERE task_id=?1) IS NOT NULL`,
 		id); err != nil {
-		return "", 0, err
+		return false, "", 0, err
 	}
+	args := append([]any{ms(now), js, ms(now), id}, extraArgs...)
 	err = tx.QueryRow(`UPDATE tasks
 		SET state='cancelled', finalized_at=?, error_json=?, lease_owner=NULL, lease_node='', lease_until=NULL,
 		    reserved_json=NULL, charged_window_at=NULL, updated_at=?
-		WHERE task_id=? AND state NOT IN ('succeeded','failed','cancelled')
-		RETURNING lease_epoch`, ms(now), js, ms(now), id).Scan(&epoch)
+		WHERE task_id=? AND state NOT IN ('succeeded','failed','cancelled')`+extra+`
+		RETURNING lease_epoch`, args...).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Either unknown or already terminal; the caller distinguishes with Get.
-		return "", 0, ErrNotFound
+		// Either unknown, already terminal, or (CancelIfUnreferenced) a live
+		// parent bound between the cascade's read and here. The callers
+		// distinguish with Get when they must; the cascade treats !moved as
+		// "the shared child survived — stop cascading it".
+		return false, "", 0, nil
 	}
 	if err != nil {
-		return "", 0, err
+		return false, "", 0, err
 	}
 	if err := appendEvent(tx, id, now, epoch, "CANCELLED", "", dedupe("cancel", id, epoch)); err != nil {
-		return "", 0, err
+		return false, "", 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", 0, err
+		return false, "", 0, err
 	}
 	s.notify()
-	return held.String, epoch, nil
+	return true, held.String, epoch, nil
 }
 
 // Hold records an admission refusal on a task that stays pending (§7, §8.5).

@@ -225,3 +225,64 @@ GOTOOLCHAIN=auto go test -race -count=1 -run '<all new residual tests>'
 Out of scope (unchanged): FNDW3-02/03/04/05 are the durability agent's store/
 transitionlog area; FNDW3-07 is an operator NOTE on the workspace-gate
 compile-tag proxy.
+
+---
+
+## Repairs note — FNDW4 review findings (docs/evidence/phase4-review/findings-wave4-2026-09-05.md)
+
+Wave scope this round: `store/tasks.go` + `store/dependencies.go`,
+`sched/coordinator.go` + tests, root `fabric.go`, `worker/worker.go` (reason
+format only). The other store agent owns migrate/journal/schema-revision this
+wave (untouched); FNDW4-01/-04/-06..-10 are out of scope (store migration /
+resourcebroker / notes).
+
+### FNDW4-02 (MAJOR) — cascade cancel is now journal-atomic against the live-parent rule
+- `store/tasks.go`: `Cancel` refactored onto a shared `cancelWhere` core (plain
+  `Cancel` semantics unchanged: 0 rows still maps to `ErrNotFound`); new
+  `CancelIfUnreferenced(now, id, reason) (moved, owner, epoch, err)` appends
+  `AND NOT EXISTS (<any live parent binding this child>)` INSIDE the same
+  BEGIN IMMEDIATE as the cancel UPDATE, event and refund.
+- `store/dependencies.go` `CascadeCanceledOwners`: the per-child write is now
+  `CancelIfUnreferenced`; `moved=false` (a bind committed between the pass's
+  read and the cancel, or an already-terminal row) → the cascade stops for that
+  child (shared child survived). Belt: the SELECT additionally refuses any
+  child carrying a `shared` binding with a live co-parent.
+- Tests: `TestCancelIfUnreferencedRefusesWhenLiveParentBindsMidCascade` (bind
+  B after A's cancel, before the cancel write → refused, child survives and
+  completes); existing CT07/cascade/crash tests re-run green (cascade still
+  cancels unreferenced children).
+
+### FNDW4-03 (MINOR) — ownership recorded and consumed
+- `sched/coordinator.go`: `delegateBinding(..., shared bool)` records
+  `ownership='shared'` when the child already has a LIVE binding from another
+  parent; both delegate bind sites compute it via the new
+  `childSharedWithLiveParent(childID, parentID)`. (No producer creates
+  second-parent bindings through delegate() today — this is the seam the
+  deferred shared-child producer feeds.)
+- Cascade consumes ownership as belt-and-braces (`shared` + live co-parent
+  never cascaded under a single parent's cancel); the live-parent predicate
+  remains the source of truth, documented as such.
+- Tests: store `TestCascadeNeverCancelsSharedMarkedChildUnderSingleParentCancel`
+  (A owned / B shared → A's cancel no-op, B's final cancel_when still takes the
+  child); coordinator `TestCoordinatorRecordsSharedForSecondParentBinding`
+  (detection true, binding row ownership=shared, first parent's cancel no-op).
+
+### FNDW4-05 (MINOR) — canonical dependency block reason
+- `store/dependencies.go` exports `DependencyBlockPrefix` ("dependency:"),
+  `DependencyBlockReason(child)` and `ParseDependencyBlockReason(reason)`; the
+  durable writer (`SuspendDependency`/`ResumeDependency`), the coordinator
+  `onBlock` parse, `WakeReadyDependencies` SQL, the worker's Block hint
+  (worker now imports store for the reason builder only), and `fabric.Await`
+  all use the shared helpers instead of raw `"dependency:"` literals.
+- Test: root `fndw4_blockkind_test.go`
+  `TestAwaitBlockKindDistinguishesHumanGateFromDependencyPark` — a
+  `human:…` and a lookalike `dependency-review:…` reason both return
+  `BLOCKED`; only the canonical `dependency:<child>` park keeps Await waiting.
+
+### Verification (fndw4-*.exit/stdout)
+- `GOTOOLCHAIN=auto go test -count=1 ./store/... ./sched/... ./worker/... .` → exit 0 (store 2.4s, sched 21.5s, worker 0.6s, root 24.1s).
+- `go vet ./store/ ./sched/ ./worker/ .` → exit 0.
+- `go test -race` scoped to the new FNDW4 + CT07/cascade tests → exit 0. gofmt clean.
+
+Out of scope: FNDW4-01 (rev-1→rev-2 DDL migration; the other store agent's
+migrate/journal/schema-revision files), FNDW4-04 (resourcebroker), FNDW4-06..10 (notes).

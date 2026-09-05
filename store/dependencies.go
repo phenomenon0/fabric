@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -52,6 +53,31 @@ const (
 	// BindingLeaveRunning leaves the child running under the same conditions.
 	BindingLeaveRunning = "leave_running"
 )
+
+// DependencyBlockPrefix is the canonical block_reason format for a dependency
+// park ("dependency:<child_task_id>"). One exported constant is the single
+// source of truth for the writer of the durable reason (SuspendDependency,
+// which canonicalises it), the worker's Block hint, and every reader
+// (fabric.Await, the coordinator's onBlock, WakeReadyDependencies). The prefix
+// doubles as the kind discriminator: any other block_reason is a human gate,
+// not a continuation (FNDW4-05).
+const DependencyBlockPrefix = "dependency:"
+
+// DependencyBlockReason builds the canonical dependency block reason for a
+// child. Writers must use it so a rewording of the format cannot silently
+// change Await or wake behaviour.
+func DependencyBlockReason(child string) string { return DependencyBlockPrefix + child }
+
+// ParseDependencyBlockReason returns the child id when reason is a dependency
+// park in the canonical format, and ok=false otherwise. Readers branch on this
+// rather than on raw prefix text.
+func ParseDependencyBlockReason(reason string) (string, bool) {
+	child, ok := strings.CutPrefix(reason, DependencyBlockPrefix)
+	if !ok || child == "" {
+		return "", false
+	}
+	return child, true
+}
 
 // DependencyConflict carries the stable identity and both digests for an
 // operator-facing diagnostic while retaining errors.Is(err, ErrDependencyConflict).
@@ -242,7 +268,7 @@ func (s *Store) SuspendDependency(now time.Time, id string, epoch uint64, worker
 	if child == "" {
 		return errors.New("fabric/store: dependency child is required")
 	}
-	reason := "dependency:" + child
+	reason := DependencyBlockReason(child)
 	tx, err := s.begin()
 	if err != nil {
 		return err
@@ -287,7 +313,7 @@ func (s *Store) SuspendDependency(now time.Time, id string, epoch uint64, worker
 // lease that follows will increment attempt again, so remove the park's lease
 // increment here to keep max_attempts reserved for actual retries/failures.
 func (s *Store) ResumeDependency(now time.Time, parent, child string) (bool, error) {
-	reason := "dependency:" + child
+	reason := DependencyBlockReason(child)
 	tx, err := s.begin()
 	if err != nil {
 		return false, err
@@ -345,7 +371,7 @@ func (s *Store) WakeReadyDependencies(now time.Time) ([]string, error) {
 		FROM task_dependencies d
 		JOIN tasks p ON p.task_id=d.parent_task_id AND p.state='blocked'
 		JOIN tasks c ON c.task_id=d.child_task_id AND c.state IN ('succeeded','failed','cancelled')
-		WHERE p.block_reason='dependency:' || d.child_task_id
+		WHERE p.block_reason='` + DependencyBlockPrefix + `' || d.child_task_id
 		ORDER BY d.parent_task_id, d.child_task_id`)
 	if err != nil {
 		return nil, err
@@ -392,11 +418,14 @@ type CanceledDependent struct {
 //
 // and cancels that child. The pass loops to a fixpoint, so a cancelled child
 // that itself owned descendants cascades one level deeper, and it is
-// idempotent: a row already cancelled is never selected, a second run finds
-// nothing, and two concurrent runs fence each other on store.Cancel's state
-// predicate. That makes it safe to call both eagerly (root fabric.Cancel) and
-// periodically (the coordinator cycle), which is what repairs a crash in the
-// middle of a cascade without double-cancelling or stranding a child.
+// idempotent: a row already cancelled is never selected and a second run finds
+// nothing. Each cancellation is journal-atomic against the live-parent rule
+// (CancelIfUnreferenced), so a BindDependency racing the pass cannot leave a
+// live parent whose child was cancelled underneath it; two concurrent passes
+// fence each other on the cancel write's state predicate. That makes it safe
+// to call both eagerly (root fabric.Cancel) and periodically (the coordinator
+// cycle), which is what repairs a crash in the middle of a cascade without
+// double-cancelling or stranding a child.
 //
 // Only user cancels and deadline expiry ever land a parent row in state
 // 'cancelled' (store.Cancel, store.ExpireDeadlines). Attempt loss re-queues
@@ -430,6 +459,16 @@ func (s *Store) CascadeCanceledOwners(now time.Time) ([]CanceledDependent, error
 				JOIN tasks px ON px.task_id=x.parent_task_id
 				WHERE x.child_task_id=d.child_task_id
 				  AND px.state IN ` + live + `)
+			  -- Belt-and-braces (FNDW4-03): a child recorded 'shared' with a
+			  -- live co-parent is never cascaded under a single parent's
+			  -- cancel, even if the live-parent rule above were ever bypassed.
+			  -- ownership is audit + belt; the live-parent predicate is the
+			  -- source of truth.
+			  AND NOT EXISTS (
+				SELECT 1 FROM task_dependencies z
+				JOIN tasks pz ON pz.task_id=z.parent_task_id
+				WHERE z.child_task_id=d.child_task_id
+				  AND z.ownership='shared' AND pz.state IN ` + live + `)
 			  AND NOT EXISTS (
 				SELECT 1 FROM task_dependencies y
 				JOIN tasks py ON py.task_id=y.parent_task_id AND py.state='cancelled'
@@ -462,17 +501,21 @@ func (s *Store) CascadeCanceledOwners(now time.Time) ([]CanceledDependent, error
 		if len(cands) == 0 {
 			return out, nil
 		}
-		// Cancel each unreferenced child. No OTHER live parent exists by the
-		// query, and store.Cancel is the fence: if the row moved between the
-		// read and here (a re-lease, a concurrent cancel) Cancel reports
-		// ErrNotFound and this pass simply skips it — no double cancel.
+		// Cancel each unreferenced child with the journal-atomic expectation
+		// (FNDW4-02): no OTHER live parent may bind the child between this
+		// pass's read and the cancel write. CancelIfUnreferenced re-checks the
+		// live-parent predicate inside the same transaction as the cancel, so a
+		// racing BindDependency either lands first — the cancel is refused and
+		// the shared child survives — or lands after, on an already-cancelled
+		// row. moved=false covers that race and the already-terminal case; this
+		// pass simply stops cascading that child.
 		for _, c := range cands {
-			owner, epoch, err := s.Cancel(now, c.child, "cancelled with its only parent "+c.parent)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
+			moved, owner, epoch, err := s.CancelIfUnreferenced(now, c.child, "cancelled with its only parent "+c.parent)
 			if err != nil {
 				return out, err
+			}
+			if !moved {
+				continue
 			}
 			out = append(out, CanceledDependent{
 				TaskID: c.child, Owner: owner, Epoch: epoch, Parent: c.parent,

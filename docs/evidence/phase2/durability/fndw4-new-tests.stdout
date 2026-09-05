@@ -1,0 +1,10 @@
+=== RUN   TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite
+=== RUN   TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite/recorded-revision-1
+=== RUN   TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite/no-recorded-revision
+--- PASS: TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite (0.02s)
+    --- PASS: TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite/recorded-revision-1 (0.01s)
+    --- PASS: TestFNDW4PreColumnProjectionRefusedBeforeReplayOrWrite/no-recorded-revision (0.01s)
+=== RUN   TestFNDW4SameShapeLegacyStillAdopts
+--- PASS: TestFNDW4SameShapeLegacyStillAdopts (0.02s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.043s

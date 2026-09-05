@@ -47,6 +47,16 @@ var (
 	// operations (unprotected store, mismatched from, noncanonical or future
 	// target, downgrade or no-op). Nothing is recorded when it is returned.
 	ErrSchemaAdvanceRefused = errors.New("fabric/store: schema advance refused")
+	// ErrSchemaMigrationRequired refuses to open a protected projection whose
+	// SQL shape predates the current schema revision's columns (FNDW4-01):
+	// rev-2 code writes the revision-2 columns unconditionally, and migrate()
+	// ALTERs never run on protected databases, so a genuinely pre-column
+	// projection would otherwise open, replay, and then fail per-call on every
+	// write. The full joint migration tooling (journaled DDL + revision
+	// advance) is a separate packet; until it ships, the projection is refused
+	// before any replay or write — never opened read-write, never partially
+	// migrated.
+	ErrSchemaMigrationRequired = errors.New("fabric/store: projection predates the current schema revision columns and the joint schema-migration tool is not yet shipped; refusing to open this projection")
 )
 
 // SchemaAdvance names one recorded from/to revision advance. It is kept in
