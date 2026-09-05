@@ -1,0 +1,8 @@
+ok  	github.com/phenomenon0/fabric/resourcebroker	1.077s
+ok  	github.com/phenomenon0/fabric/adapters/llamaswap	3.884s
+ok  	github.com/phenomenon0/fabric/adapters/resourcebroker	1.035s
+
+real	0m5.672s
+user	0m3.732s
+sys	0m0.797s
+EXIT=0

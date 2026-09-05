@@ -1,0 +1,6 @@
+ok  	github.com/phenomenon0/fabric/store	4.435s
+ok  	github.com/phenomenon0/fabric/resourcebroker	1.063s
+ok  	github.com/phenomenon0/fabric/adapters/llamaswap	1.031s [no tests to run]
+ok  	github.com/phenomenon0/fabric/worker	1.038s
+ok  	github.com/phenomenon0/fabric/sched	1.679s
+ok  	github.com/phenomenon0/fabric	2.111s

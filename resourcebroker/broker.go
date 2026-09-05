@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,6 +23,9 @@ var (
 	ErrReconcileNeeded   = errors.New("resourcebroker: authoritative resident set is required before granting")
 	ErrNoEvictable       = errors.New("resourcebroker: no idle unpinned resident model can be evicted")
 	ErrAuthorityConflict = errors.New("resourcebroker: device already has a different resident authority")
+	ErrUnloadIneffective = errors.New("resourcebroker: unload reported success but the model is still resident")
+	ErrEvictionScope     = errors.New("resourcebroker: an unload removed a model with active work, not only the idle target")
+	ErrEvictionDisabled  = errors.New("resourcebroker: device eviction is disabled after an unload scope violation")
 )
 
 // Config names the devices managed by this host.  Values are bytes of capacity.
@@ -120,7 +124,14 @@ type DeviceSnapshot struct {
 	// must not rely on this accounting when reconciliation is required.
 	Observed  bool
 	Uncertain bool
-	Models    []ModelSnapshot
+	// EvictionFault, when non-empty, reports that an unload on this device
+	// removed models with active work (or otherwise violated per-model scope)
+	// and eviction-driven replacement is therefore disabled until the backend
+	// is repaired. EvictionVerified reports that at least one unload has been
+	// re-observed and confirmed to have removed exactly the idle target.
+	EvictionFault    string
+	EvictionVerified bool
+	Models           []ModelSnapshot
 }
 
 type ModelSnapshot struct {
@@ -137,9 +148,15 @@ type Snapshot struct {
 	Leases  []Lease
 }
 
+// Broker serializes every host-resource decision of one host. mu guards the
+// ledger itself; gate is the fair FIFO serialization point every admission and
+// ledger transition passes through, so observation, eviction and grant form
+// one ordered lifecycle and waiters are visible (Waiters) and bounded
+// (WaitError). No public operation may bypass the gate.
 type Broker struct {
-	mu         sync.Mutex // serializes every state transition and expiry sweep
-	grantMu    sync.Mutex // serializes backend observation and the following grant
+	mu   sync.Mutex // serializes every state transition and expiry sweep
+	gate *gate      // fair FIFO serialization of lifecycle and ledger transitions
+
 	devices    map[string]*device
 	requests   map[string]requestRecord
 	leases     map[string]*lease
@@ -155,6 +172,8 @@ type device struct {
 	requireReconcile bool
 	observed         bool
 	uncertain        bool
+	evictionFault    string
+	evictionVerified bool
 }
 
 type model struct {
@@ -190,6 +209,7 @@ func New(c Config) *Broker {
 		defaultTTL = 5 * time.Minute
 	}
 	b := &Broker{devices: make(map[string]*device, len(c.Devices)), requests: map[string]requestRecord{}, leases: map[string]*lease{}, defaultTTL: defaultTTL, now: now}
+	b.gate = newGate(now)
 	for name, capacity := range c.Devices {
 		if name == "" || capacity < 0 {
 			panic("resourcebroker: devices need non-empty names and non-negative capacity")
@@ -206,8 +226,11 @@ func New(c Config) *Broker {
 // AcquireAfterReconcile or AcquireWithEviction so observation and grant are a
 // single host lifecycle transition.
 func (b *Broker) Acquire(r AcquireRequest) (AcquireResult, error) {
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	// A direct Acquire has no caller context, so it queues without a bound.
+	if err := b.gate.lock(context.Background(), waiterMeta{kind: "acquire", device: r.Device, model: r.Model, id: r.ID}); err != nil {
+		return AcquireResult{}, err
+	}
+	defer b.gate.unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.acquireLocked(r, false)
@@ -236,11 +259,23 @@ func (b *Broker) acquireWithLifecycle(ctx context.Context, r AcquireRequest, obs
 	if observe == nil {
 		return AcquireResult{}, fmt.Errorf("%w: nil observer", ErrInvalidRequest)
 	}
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	meta := waiterMeta{kind: "acquire_lifecycle", device: r.Device, model: r.Model, id: r.ID}
+	if err := b.gate.lock(ctx, meta); err != nil {
+		return AcquireResult{}, err
+	}
+	defer b.gate.unlock()
 
+	// evicted carries the state of an unload that must be verified by the
+	// observation which follows it, before any grant is made on that
+	// observation: the target must be gone, and every model that had active
+	// work before the unload must still be resident. The verification is what
+	// makes per-model unload compatibility a precondition of replacement.
+	var evicted *evictionAttempt
 	tried := map[string]bool{}
 	for {
+		if err := ctx.Err(); err != nil {
+			return AcquireResult{}, err
+		}
 		residents, err := observe(ctx, r.Device)
 		if err != nil {
 			b.mu.Lock()
@@ -254,6 +289,12 @@ func (b *Broker) acquireWithLifecycle(ctx context.Context, r AcquireRequest, obs
 			b.mu.Unlock()
 			return AcquireResult{}, fmt.Errorf("%w: %v", ErrReconcileNeeded, err)
 		}
+		if evicted != nil {
+			if err := b.verifyEviction(r.Device, evicted, residents); err != nil {
+				return AcquireResult{}, err
+			}
+			evicted = nil
+		}
 		b.mu.Lock()
 		result, err := b.acquireLocked(r, true)
 		if err == nil {
@@ -264,16 +305,97 @@ func (b *Broker) acquireWithLifecycle(ctx context.Context, r AcquireRequest, obs
 			b.mu.Unlock()
 			return AcquireResult{}, err
 		}
+		if d := b.devices[r.Device]; d != nil && d.evictionFault != "" {
+			fault := d.evictionFault
+			b.mu.Unlock()
+			return AcquireResult{}, fmt.Errorf("%w: device=%s %s", ErrEvictionDisabled, r.Device, fault)
+		}
 		candidate := b.nextEvictableLocked(r.Device, tried)
-		b.mu.Unlock()
 		if candidate == nil {
+			b.mu.Unlock()
 			return AcquireResult{}, err
 		}
 		tried[candidate.Model] = true
+		// Record which models carry active work before this unload, so the
+		// following observation can prove the backend unloaded exactly the
+		// idle target and nothing that was serving.
+		evicted = &evictionAttempt{model: candidate.Model, pinnedBefore: b.pinnedResidentLocked(r.Device)}
+		b.mu.Unlock()
 		if unloadErr := unload(ctx, r.Device, candidate.Model); unloadErr != nil {
+			evicted = nil
 			return AcquireResult{}, unloadErr
 		}
 	}
+}
+
+// evictionAttempt is the verification state of one backend unload.
+type evictionAttempt struct {
+	model string
+	// pinnedBefore names the models that were resident with pinned leases
+	// (active work) immediately before the unload. None of them may disappear
+	// from the next complete observation.
+	pinnedBefore []string
+}
+
+// verifyEviction checks a re-observation against an unload the broker just
+// requested. Real replacement is enabled only when an unload demonstrably
+// removed exactly the idle target: the target must be gone, and a model that
+// had pinned (active) work before the unload must still be resident. A
+// backend whose unload reports success without removing the target, or whose
+// unload removes models it was not asked to remove, cannot be trusted for
+// per-model replacement; the lifecycle fails closed and, for collateral
+// eviction of active work, disables eviction-driven replacement on the device.
+func (b *Broker) verifyEviction(device string, attempt *evictionAttempt, residents []Resident) error {
+	observed := make(map[string]bool, len(residents))
+	for _, r := range residents {
+		observed[r.Model] = true
+	}
+	if observed[attempt.model] {
+		return fmt.Errorf("%w: device=%s model=%s", ErrUnloadIneffective, device, attempt.model)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d := b.devices[device]
+	if d == nil {
+		return nil
+	}
+	var lost []string
+	for _, name := range attempt.pinnedBefore {
+		m := d.models[name]
+		// A model that lost its last pin while the unload was in flight is no
+		// longer active work; only a still-pinned model that vanished is a
+		// scope violation (or an external loss, which is equally unsafe to
+		// replace into).
+		if m == nil || !modelPinned(m) || observed[name] {
+			continue
+		}
+		lost = append(lost, name)
+	}
+	if len(lost) == 0 {
+		d.evictionVerified = true
+		return nil
+	}
+	sort.Strings(lost)
+	d.evictionFault = fmt.Sprintf("unloading %s also removed active model(s) %s", attempt.model, strings.Join(lost, ","))
+	return fmt.Errorf("%w: device=%s unloading %s removed active model(s) %s", ErrEvictionScope, device, attempt.model, strings.Join(lost, ","))
+}
+
+// pinnedResidentLocked lists the models on device that are resident and have
+// at least one pinned (active) lease, in deterministic order. b.mu must be
+// held.
+func (b *Broker) pinnedResidentLocked(device string) []string {
+	d := b.devices[device]
+	if d == nil {
+		return nil
+	}
+	var out []string
+	for name, m := range d.models {
+		if m.resident && modelPinned(m) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (b *Broker) acquireLocked(r AcquireRequest, reconciled bool) (AcquireResult, error) {
@@ -367,8 +489,10 @@ func (b *Broker) nextEvictableLocked(device string, tried map[string]bool) *Resi
 // mode direct Acquire calls always fail; use AcquireAfterReconcile or
 // AcquireWithEviction to observe and grant atomically.
 func (b *Broker) RequireReconcile(device string, required bool) error {
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	if err := b.gate.lock(context.Background(), waiterMeta{kind: "configure", device: device}); err != nil {
+		return err
+	}
+	defer b.gate.unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	d := b.devices[device]
@@ -390,8 +514,10 @@ func (b *Broker) BindResidentAuthority(device, authority string) error {
 	if authority == "" {
 		return fmt.Errorf("%w: authority is required", ErrInvalidRequest)
 	}
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	if err := b.gate.lock(context.Background(), waiterMeta{kind: "configure", device: device}); err != nil {
+		return err
+	}
+	defer b.gate.unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	d := b.devices[device]
@@ -409,8 +535,10 @@ func (b *Broker) BindResidentAuthority(device, authority string) error {
 // Existing leases remain visible and pinned work is never implicitly released;
 // only new grants are gated until a successful complete observation arrives.
 func (b *Broker) MarkUncertain(device string) error {
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	if err := b.gate.lock(context.Background(), waiterMeta{kind: "configure", device: device}); err != nil {
+		return err
+	}
+	defer b.gate.unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.markUncertainLocked(device)
@@ -429,8 +557,10 @@ func (b *Broker) markUncertainLocked(device string) error {
 // Callers own the backend-specific unload and must reconcile again before a
 // grant. A model with any lease is retained, even if it is not pinned.
 func (b *Broker) Evictable(device string) ([]Resident, error) {
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	if err := b.gate.lock(context.Background(), waiterMeta{kind: "evict", device: device}); err != nil {
+		return nil, err
+	}
+	defer b.gate.unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	d := b.devices[device]
@@ -439,6 +569,9 @@ func (b *Broker) Evictable(device string) ([]Resident, error) {
 	}
 	if d.requireReconcile && d.uncertain {
 		return nil, fmt.Errorf("%w: device=%s", ErrReconcileNeeded, device)
+	}
+	if d.evictionFault != "" {
+		return nil, fmt.Errorf("%w: device=%s %s", ErrEvictionDisabled, device, d.evictionFault)
 	}
 	out := make([]Resident, 0)
 	for name, m := range d.models {
@@ -459,8 +592,10 @@ func (b *Broker) Evictable(device string) ([]Resident, error) {
 // charge; pinned reservations remain until their active leases release, but
 // are marked non-resident so a later grant cannot adopt stale residency.
 func (b *Broker) ReconcileResidentSet(device string, residents []Resident) error {
-	b.grantMu.Lock()
-	defer b.grantMu.Unlock()
+	if err := b.gate.lock(context.Background(), waiterMeta{kind: "reconcile", device: device}); err != nil {
+		return err
+	}
+	defer b.gate.unlock()
 	return b.reconcileResidentSet(device, residents)
 }
 
@@ -606,6 +741,17 @@ func (b *Broker) ReportOOM(device, modelName string) ([]string, error) {
 	return ids, nil
 }
 
+// Waiters reports the admissions currently queued behind the host gate, in
+// arrival order, with each one's queue position and, when the caller gave one,
+// its own bound (context deadline). It is the bounded-waiting diagnostic: an
+// operator can see that an admission for model X is queued behind a lifecycle
+// for model Y instead of only observing that it has not completed.
+func (b *Broker) Waiters() []Waiter {
+	b.gate.mu.Lock()
+	defer b.gate.mu.Unlock()
+	return b.gate.snapshotLocked()
+}
+
 // Snapshot performs an expiry sweep then returns a deep, deterministic view.
 func (b *Broker) Snapshot() Snapshot {
 	b.mu.Lock()
@@ -613,7 +759,7 @@ func (b *Broker) Snapshot() Snapshot {
 	b.expireLocked(b.now())
 	out := Snapshot{}
 	for name, d := range b.devices {
-		ds := DeviceSnapshot{Device: name, Capacity: d.capacity, Used: d.used, Free: d.capacity - d.used, Observed: d.observed, Uncertain: d.uncertain}
+		ds := DeviceSnapshot{Device: name, Capacity: d.capacity, Used: d.used, Free: d.capacity - d.used, Observed: d.observed, Uncertain: d.uncertain, EvictionFault: d.evictionFault, EvictionVerified: d.evictionVerified}
 		for modelName, m := range d.models {
 			ds.Models = append(ds.Models, ModelSnapshot{Model: modelName, Bytes: m.bytes, Resident: m.resident, Pending: m.pending, Leases: len(m.leases)})
 		}

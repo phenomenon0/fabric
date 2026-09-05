@@ -12,6 +12,7 @@ package llamaswap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -357,7 +358,18 @@ func (a *adapter) refreshLocked(ctx context.Context) (bool, error) {
 	if a.cfg.Broker != nil {
 		if err := a.cfg.Broker.ReconcileResidentSet(a.cfg.Device, residents); err != nil {
 			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
-			return false, fmt.Errorf("host resource reconcile: %w", err)
+			// The broker refused the observation (for example the observed set
+			// cannot fit the configured device), so its ledger no longer
+			// supports the residency this advert is claiming. Advertising
+			// readiness on top of a reconcile that failed would be a false
+			// ready — every loaded claim is dropped now, not after probeGiveUp
+			// failed probes, and the change is reported so the ticker
+			// republishes the advert cold.
+			a.mu.Lock()
+			changed := len(a.loaded) != 0
+			a.loaded = map[string]bool{}
+			a.mu.Unlock()
+			return changed, fmt.Errorf("host resource reconcile: %w", err)
 		}
 	}
 	now := readyModels(running)
@@ -532,6 +544,20 @@ func (a *adapter) acquire(ctx context.Context, req resourcebroker.AcquireRequest
 		})
 }
 
+// admissionRetryable classifies a host admission failure for the wire. Most
+// failures — a wedged probe, an unload that did not take effect, no evictable
+// idle model — describe a transient backend state that a later attempt may
+// find changed, so they are retryable. A device whose evictions were disabled
+// after an unload removed active work is not going to recover by retrying: the
+// backend itself must be repaired, so the attempt fails closed instead of
+// churning the queue.
+func admissionRetryable(err error) bool {
+	if errors.Is(err, resourcebroker.ErrEvictionDisabled) || errors.Is(err, resourcebroker.ErrEvictionScope) {
+		return false
+	}
+	return true
+}
+
 // generate is the handler for every advertised model: one OpenAI-shaped POST
 // with the model name llama-swap knows it by.
 func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
@@ -573,7 +599,7 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 		})
 		if err != nil {
 			return nil, &fabric.Error{Code: fabric.ErrAdmissionRejected.Code,
-				Message: "llm.generate host admission: " + err.Error(), Retryable: true}
+				Message: "llm.generate host admission: " + err.Error(), Retryable: admissionRetryable(err)}
 		}
 		brokerLease = admission.Lease.ID
 		if err := a.cfg.Broker.Pin(brokerLease); err != nil {
