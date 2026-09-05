@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/phenomenon0/agentd/facade"
 	"github.com/phenomenon0/fabric"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/worker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -70,6 +72,14 @@ func (c *fabricCompleter) CompletionWithTools(ctx context.Context, messages []fa
 	replyWire, err := delegateBytesWithAttrs(ctx, "llm.generate", wire,
 		"llm-turn:"+hex.EncodeToString(digest[:]), attrs)
 	if err != nil {
+		if errors.Is(err, worker.ErrDependencyWaiting) {
+			// AgentLoop treats facade.ErrSuspended as a checkpoint boundary and
+			// leaves the run nonterminal. Preserve the worker sentinel alongside
+			// it so Register can defer the fabric Block until handler cleanup,
+			// rather than mistaking a child wait for human approval.
+			return nil, fmt.Errorf("agentd: delegated model turn waiting: %w",
+				errors.Join(facade.ErrSuspended, err))
+		}
 		return nil, fmt.Errorf("agentd: delegated model turn: %w", err)
 	}
 	var out fabricv0.GenerateReply

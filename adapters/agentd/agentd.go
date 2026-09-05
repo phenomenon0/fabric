@@ -27,6 +27,7 @@ import (
 	"github.com/phenomenon0/agentd/facade"
 	"github.com/phenomenon0/fabric"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/worker"
 )
 
 // Config carries what a run needs that the fabric cannot know: where the
@@ -208,6 +209,12 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		}
 		res, err := loop.RunWithID(runCtx, in.GetPrompt(), facade.RunID(taskID))
 		if err != nil {
+			if errors.Is(err, facade.ErrSuspended) {
+				if errors.Is(err, worker.ErrDependencyWaiting) {
+					return nil, worker.ErrDependencyWaiting
+				}
+				return nil, parkSuspendedRun(runCtx, store, taskID)
+			}
 			// A lost lease is an interruption, not a failure: the attempt was
 			// re-placed and the resume will replay from the ledger. Report it
 			// retryable so a FAIL that lands before the re-lease sends the task
@@ -332,6 +339,12 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, tools []f
 		return err
 	})
 	if err := rs.RecoverNow(runCtx, facade.RunID(taskID)); err != nil {
+		if errors.Is(err, facade.ErrSuspended) {
+			if errors.Is(err, worker.ErrDependencyWaiting) {
+				return nil, worker.ErrDependencyWaiting
+			}
+			return nil, parkSuspendedRun(runCtx, store, taskID)
+		}
 		return nil, err
 	}
 	if final == nil {
@@ -349,25 +362,33 @@ func resumeRun(runCtx context.Context, store *LedgerStore, cfg Config, tools []f
 		// the journal replays the steps that already happened.
 		info, ierr := store.GetRunInfo(runCtx, facade.RunID(taskID))
 		if ierr == nil && parked(info.Status) {
-			// block_reason is the whole of what the human is shown (§14), so it
-			// carries agentd's category AND its detail: "tool_review" alone
-			// never says which tool the person is being asked to rule on.
-			reason := info.WaitingReason
-			if reason == "" {
-				reason = string(info.Status)
-			}
-			if info.LastError != "" {
-				reason += ": " + info.LastError
-			}
-			reason = "agentd " + reason
-			log.Info("agentd resume parked for review", "task", taskID, "reason", reason)
-			return nil, fabric.RequireApproval(runCtx, reason)
+			return nil, parkSuspendedRun(runCtx, store, taskID)
 		}
 		return nil, fmt.Errorf("agentd: resume of %s produced no result (parked for review?)", taskID)
 	}
 	log.Info("agentd resume", "task", taskID, "success", final.Success,
 		"steps", final.StepsUsed, "tools", final.ToolsCalled, "error", redactJournalText(final.Error))
 	return final, nil
+}
+
+// parkSuspendedRun joins agentd's durable approval state to fabric's blocked
+// task state. ErrSuspended means the agent journal has checkpointed a run and
+// deliberately ended this attempt; returning worker.ErrParked alone would
+// release local resources while leaving the coordinator row leased until its
+// timeout, where the reaper would incorrectly treat approval as a crash.
+func parkSuspendedRun(runCtx context.Context, store *LedgerStore, taskID string) error {
+	info, err := store.GetRunInfo(runCtx, facade.RunID(taskID))
+	if err != nil {
+		return fmt.Errorf("agentd: read suspended run %s: %w", taskID, err)
+	}
+	reason := info.WaitingReason
+	if reason == "" {
+		reason = string(info.Status)
+	}
+	if info.LastError != "" {
+		reason += ": " + info.LastError
+	}
+	return fabric.RequireApproval(runCtx, "agentd "+reason)
 }
 
 func completerFor(cfg Config, model string) facade.ChatCompleter {

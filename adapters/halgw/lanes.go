@@ -1,5 +1,70 @@
 package halgw
 
+// MethodContract is the policy metadata that the device wire cannot provide.
+// Door/mode are checked before dispatch; risk/side-effect are copied to the
+// Fabric advert; approval_required is intentionally explicit for privacy and
+// destructive operations instead of inferred from a method prefix.
+type MethodContract struct {
+	Supported        bool
+	Door             string
+	Mode             string
+	Risk             string
+	SideEffect       string
+	ApprovalRequired bool
+	Lease            string
+	BootFence        string
+}
+
+const (
+	ModeQuery   = "query"
+	ModeCommand = "command"
+	ModeAdmin   = "admin"
+	ModeStream  = "stream"
+)
+
+func ContractOf(method string) MethodContract {
+	supported := method == "input.subscribe" || query[method] || admin[method] || known[method]
+	mode := ModeCommand
+	switch {
+	case method == "input.subscribe":
+		mode = ModeStream
+	case query[method]:
+		mode = ModeQuery
+	case admin[method]:
+		mode = ModeAdmin
+	}
+	door := "hal"
+	if renderMethod[method] {
+		door = "render"
+	} else if cameraMethod[method] {
+		door = "cam"
+	}
+	c := MethodContract{
+		Supported: supported,
+		Door:      door, Mode: mode, Risk: "medium_write",
+		SideEffect: "external", Lease: "none", BootFence: "optional",
+	}
+	if mode == ModeQuery {
+		c.Risk, c.SideEffect, c.BootFence = "read_only", "none", "optional"
+	} else if mode == ModeCommand {
+		c.BootFence = "conditional"
+	} else if mode == ModeAdmin {
+		c.Risk, c.SideEffect, c.ApprovalRequired, c.BootFence = "dangerous", "destructive", true, "conditional"
+	} else if mode == ModeStream {
+		c.Risk, c.SideEffect, c.BootFence = "read_only", "stream", "optional"
+	}
+	if method == "record" {
+		c.Mode, c.Risk, c.SideEffect, c.ApprovalRequired, c.BootFence = ModeAdmin, "dangerous", "privacy_capture", true, "conditional"
+	}
+	if method == "wallconfig" {
+		c.Risk, c.SideEffect, c.Lease = "high_write", "presentation", "presentation"
+	}
+	if c.Mode == ModeStream {
+		c.ApprovalRequired = false
+	}
+	return c
+}
+
 // The verb table. It is data and not a heuristic on the name because the
 // consequence of getting one wrong is a reboot nobody approved, and because
 // the fleet's own descriptors carry no read/write flag to derive it from
@@ -100,6 +165,8 @@ var admin = map[string]bool{
 // prefix rule would have given it.
 func LaneOf(method string) string {
 	switch {
+	case method == "input.subscribe":
+		return CapStream
 	case query[method]:
 		return CapQuery
 	case admin[method]:
@@ -130,7 +197,7 @@ var known = map[string]bool{
 	"stream.view": true, "stream.stop": true,
 	// noderender
 	"scene": true, "scene.prepare": true, "scene.present": true,
-	"asset.put": true, "input.subscribe": true, "touch": true,
+	"asset.put": true, "touch": true,
 	"wallconfig": true,
 	// vizapphost — app.launch is manifest-gated on the device (a missing or
 	// mismatched viz.app.json refuses), so it cannot reach arbitrary code.
@@ -139,4 +206,20 @@ var known = map[string]bool{
 	"camera": true, "camera_set": true, "ptz": true, "look": true,
 	"open": true, "set": true, "add": true, "remove": true,
 	"record": true,
+}
+
+var renderMethod = map[string]bool{
+	"ping": true, "stats": true, "fxlist": true, "capture": true,
+	"capture.gl": true, "asset.has": true, "asset.put": true,
+	"asset.evict": true, "asset.stats": true, "polltouch": true,
+	"scene": true, "scene.prepare": true, "scene.present": true,
+	"wallconfig": true, "touch": true, "input.subscribe": true,
+	"lease.acquire": true, "lease.release": true, "lease.renew": true,
+	"lease.steal": true,
+}
+
+var cameraMethod = map[string]bool{
+	"status": true, "camera_controls": true, "effects": true, "record": true,
+	"camera": true, "camera_set": true, "ptz": true, "look": true,
+	"open": true, "set": true, "add": true, "remove": true,
 }

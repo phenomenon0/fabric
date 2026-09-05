@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/resourcebroker"
 	"github.com/phenomenon0/fabric/sched"
 )
 
@@ -141,13 +143,21 @@ type swap struct {
 	ready  []string
 	asked  []openaiwire.ChatRequest
 	status int
+	// unloadStatus and unloads exercise the backend-specific lifecycle seam;
+	// no test may accidentally pass by calling the unsafe all-model endpoint.
+	unloadStatus int
+	unloads      []string
+	events       []string
+	active       int
+	maxActive    int
 }
 
 func newSwap(t *testing.T, ready ...string) *swap {
-	s := &swap{ready: ready, status: http.StatusOK}
+	s := &swap{ready: ready, status: http.StatusOK, unloadStatus: http.StatusOK}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/running", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
+		s.events = append(s.events, "running")
 		defer s.mu.Unlock()
 		type ent struct {
 			Model string `json:"model"`
@@ -159,10 +169,29 @@ func newSwap(t *testing.T, ready ...string) *swap {
 		for _, m := range s.ready {
 			out.Running = append(out.Running, ent{Model: m, State: "ready"})
 		}
-		// A model that is still loading is in /running too, and it is not
-		// residency: a task placed on it waits for the same load a swap costs.
-		out.Running = append(out.Running, ent{Model: "still-loading", State: "starting"})
 		json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("/api/models/unload/", func(w http.ResponseWriter, r *http.Request) {
+		model, err := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/models/unload/"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.events = append(s.events, "unload")
+		code := s.unloadStatus
+		if code >= http.StatusOK && code < http.StatusMultipleChoices {
+			s.unloads = append(s.unloads, model)
+			ready := s.ready[:0]
+			for _, current := range s.ready {
+				if current != model {
+					ready = append(ready, current)
+				}
+			}
+			s.ready = ready
+		}
+		s.mu.Unlock()
+		w.WriteHeader(code)
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var req openaiwire.ChatRequest
@@ -171,13 +200,25 @@ func newSwap(t *testing.T, ready ...string) *swap {
 			return
 		}
 		s.mu.Lock()
+		s.events = append(s.events, "chat")
 		s.asked = append(s.asked, req)
+		s.active++
+		if s.active > s.maxActive {
+			s.maxActive = s.active
+		}
 		code := s.status
 		s.mu.Unlock()
 		if code != http.StatusOK {
+			s.mu.Lock()
+			s.active--
+			s.mu.Unlock()
 			http.Error(w, "model failed to start", code)
 			return
 		}
+		s.mu.Lock()
+		s.ready = []string{req.Model}
+		s.active--
+		s.mu.Unlock()
 		json.NewEncoder(w).Encode(map[string]any{
 			// What llama.cpp actually echoes: the file it was started with, not
 			// the alias llama-swap routes on. A stub that echoed req.Model back
@@ -381,6 +422,182 @@ func TestTheHandlerPostsTheModelAndAnswersInProto(t *testing.T) {
 	var ferr *fabric.Error
 	if !asFabricError(err, &ferr) || !ferr.Retryable {
 		t.Fatalf("a 500 from llama-swap = %v, want a retryable fabric.Error", err)
+	}
+}
+
+func TestBrokerLifecycleUnloadsOnlyIdleModelBeforeGrant(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	b := resourcebroker.New(resourcebroker.Config{Devices: map[string]int64{"gpu0": 30 << 20}})
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet(), Broker: b}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if _, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate", &fabricv0.GenerateRequest{
+		Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "swap"}}, Model: "small",
+	}); err != nil {
+		t.Fatalf("cold model after idle replacement: %v", err)
+	}
+	s.mu.Lock()
+	unloads := append([]string(nil), s.unloads...)
+	events := append([]string(nil), s.events...)
+	maxActive := s.maxActive
+	s.mu.Unlock()
+	if len(unloads) != 1 || unloads[0] != "big" {
+		t.Fatalf("backend unloads = %v, want only idle big", unloads)
+	}
+	if maxActive != 1 {
+		t.Fatalf("backend requests overlapped: max active=%d, want serialized model lifecycle", maxActive)
+	}
+	if !containsEventSequence(events, "running", "unload", "running", "chat") {
+		t.Fatalf("lifecycle events = %v, want reobserve before generation", events)
+	}
+	snap := b.Snapshot()
+	if len(snap.Devices) != 1 || len(snap.Devices[0].Models) != 1 || snap.Devices[0].Models[0].Model != "small" || snap.Devices[0].Used != snap.Devices[0].Models[0].Bytes {
+		t.Fatalf("broker snapshot after replacement = %#v, want only small charged", snap)
+	}
+}
+
+func TestUnloadFailurePreservesAccounting(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := newSwap(t, "big")
+	s.unloadStatus = http.StatusInternalServerError
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	b := resourcebroker.New(resourcebroker.Config{Devices: map[string]int64{"gpu0": 30 << 20}})
+	if err := Register(ctx, f, Config{URL: s.URL, ConfigPath: conf, Log: quiet(), Broker: b}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	_, err := fabric.Do[*fabricv0.GenerateReply](ctx, f, "llm.generate", &fabricv0.GenerateRequest{
+		Messages: []*fabricv0.ChatMessage{{Role: "user", Content: "swap"}}, Model: "small",
+	})
+	if err == nil || !strings.Contains(err.Error(), "unload model") {
+		t.Fatalf("failed unload error = %v, want backend unload failure", err)
+	}
+	snap := b.Snapshot()
+	if len(snap.Devices) != 1 || snap.Devices[0].Used == 0 || snap.Devices[0].Uncertain {
+		t.Fatalf("failed unload changed broker accounting = %#v, want known old resident retained", snap)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.unloads) != 0 {
+		t.Fatalf("failed unload recorded as successful: %v", s.unloads)
+	}
+	for _, event := range s.events {
+		if event == "chat" {
+			t.Fatalf("generation sent after unload failure: events=%v", s.events)
+		}
+	}
+}
+
+func containsEventSequence(events []string, want ...string) bool {
+	for i := 0; i+len(want) <= len(events); i++ {
+		matched := true
+		for j := range want {
+			if events[i+j] != want[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFreshBrokerReconcilesResidentAfterAdapterRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096}, model{"small", 2048})
+	b := resourcebroker.New(resourcebroker.Config{Devices: map[string]int64{"gpu0": 30 << 20}})
+	first, err := newAdapter(f, Config{URL: s.URL, ConfigPath: conf, Log: quiet(), Broker: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b2 := resourcebroker.New(resourcebroker.Config{Devices: map[string]int64{"gpu0": 30 << 20}})
+	second, err := newAdapter(f, Config{URL: s.URL, ConfigPath: conf, Log: quiet(), Broker: b2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap := b2.Snapshot()
+	if len(snap.Devices) != 1 || !snap.Devices[0].Observed || snap.Devices[0].Used == 0 {
+		t.Fatalf("fresh broker after adapter restart = %#v, want reconciled big resident", snap)
+	}
+}
+
+func TestBrokerBackedObservationRejectsUnaccountedRunningModel(t *testing.T) {
+	s := newSwap(t, "big")
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096})
+	b := resourcebroker.New(resourcebroker.Config{Devices: map[string]int64{"gpu0": 30 << 20}})
+	a, err := newAdapter(f, Config{URL: s.URL, ConfigPath: conf, Log: quiet(), Broker: b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.residents([]runningModel{{Model: "not-in-config", State: "ready"}}); err == nil {
+		t.Fatal("broker-backed observation accepted an unaccounted running model")
+	}
+	if _, err := a.residents([]runningModel{{Model: "big", State: "ready"}}); err != nil {
+		t.Fatalf("known running model rejected: %v", err)
+	}
+}
+
+func TestRunningProbeRequiresRunningFieldButAcceptsExplicitNull(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+		bad  bool
+	}{
+		{name: "missing", body: `{}`, bad: true},
+		{name: "error object", body: `{"error":"starting"}`, bad: true},
+		{name: "null", body: `{"running":null}`, want: 0},
+		{name: "empty", body: `{"running":[]}`, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
+			a := &adapter{cfg: Config{URL: ts.URL}, http: ts.Client()}
+			got, err := a.fetchRunning(t.Context())
+			if tc.bad {
+				if err == nil {
+					t.Fatalf("probe accepted malformed response %s", tc.body)
+				}
+				return
+			}
+			if err != nil || len(got) != tc.want {
+				t.Fatalf("probe = %#v, %v; want %d models", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBrokerDeviceRejectsDifferentLlamaSwapAuthority(t *testing.T) {
+	s := newSwap(t, "big")
+	other := newSwap(t)
+	f := openFabric(t)
+	conf := testConfig(t, model{"big", 4096})
+	b := resourcebroker.New(resourcebroker.Config{Devices: map[string]int64{"gpu0": 30 << 20}})
+	if _, err := newAdapter(f, Config{URL: s.URL, ConfigPath: conf, Log: quiet(), Broker: b}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newAdapter(f, Config{URL: other.URL, ConfigPath: conf, Log: quiet(), Broker: b}); !errors.Is(err, resourcebroker.ErrAuthorityConflict) {
+		t.Fatalf("different backend authority = %v, want ErrAuthorityConflict", err)
 	}
 }
 

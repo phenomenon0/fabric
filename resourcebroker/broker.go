@@ -4,6 +4,7 @@
 package resourcebroker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -12,12 +13,15 @@ import (
 )
 
 var (
-	ErrInvalidRequest  = errors.New("resourcebroker: invalid request")
-	ErrNoDevice        = errors.New("resourcebroker: unknown device")
-	ErrNoCapacity      = errors.New("resourcebroker: insufficient device capacity")
-	ErrLeaseNotFound   = errors.New("resourcebroker: unknown lease")
-	ErrRequestConflict = errors.New("resourcebroker: request ID was reused with different parameters")
-	ErrPinUnderflow    = errors.New("resourcebroker: lease is not pinned")
+	ErrInvalidRequest    = errors.New("resourcebroker: invalid request")
+	ErrNoDevice          = errors.New("resourcebroker: unknown device")
+	ErrNoCapacity        = errors.New("resourcebroker: insufficient device capacity")
+	ErrLeaseNotFound     = errors.New("resourcebroker: unknown lease")
+	ErrRequestConflict   = errors.New("resourcebroker: request ID was reused with different parameters")
+	ErrPinUnderflow      = errors.New("resourcebroker: lease is not pinned")
+	ErrReconcileNeeded   = errors.New("resourcebroker: authoritative resident set is required before granting")
+	ErrNoEvictable       = errors.New("resourcebroker: no idle unpinned resident model can be evicted")
+	ErrAuthorityConflict = errors.New("resourcebroker: device already has a different resident authority")
 )
 
 // Config names the devices managed by this host.  Values are bytes of capacity.
@@ -27,6 +31,16 @@ type Config struct {
 	DefaultTTL time.Duration
 	Clock      func() time.Time
 }
+
+// ResidentObserver is the narrow backend seam needed by AcquireAfterReconcile.
+// The broker never loads or unloads a model; the owner of the backend returns
+// a complete, authoritative resident set and keeps ownership of side effects.
+type ResidentObserver func(context.Context, string) ([]Resident, error)
+
+// ResidentUnloader performs one backend-specific unload. It is called while
+// the broker's lifecycle gate is held, but without the broker state mutex; the
+// callback must never call back into the broker synchronously.
+type ResidentUnloader func(context.Context, string, string) error
 
 // AcquireRequest requests residency for Model on Device.  ID is an idempotency
 // key, rather than a model name: reusing it with different fields is rejected.
@@ -101,7 +115,12 @@ type DeviceSnapshot struct {
 	Capacity int64
 	Used     int64
 	Free     int64
-	Models   []ModelSnapshot
+	// Observed reports that Used reflects a successful complete backend
+	// observation. Uncertain means the last observation failed and new grants
+	// must not rely on this accounting when reconciliation is required.
+	Observed  bool
+	Uncertain bool
+	Models    []ModelSnapshot
 }
 
 type ModelSnapshot struct {
@@ -120,6 +139,7 @@ type Snapshot struct {
 
 type Broker struct {
 	mu         sync.Mutex // serializes every state transition and expiry sweep
+	grantMu    sync.Mutex // serializes backend observation and the following grant
 	devices    map[string]*device
 	requests   map[string]requestRecord
 	leases     map[string]*lease
@@ -128,9 +148,13 @@ type Broker struct {
 }
 
 type device struct {
-	capacity int64
-	used     int64
-	models   map[string]*model
+	capacity         int64
+	used             int64
+	models           map[string]*model
+	authority        string
+	requireReconcile bool
+	observed         bool
+	uncertain        bool
 }
 
 type model struct {
@@ -176,11 +200,83 @@ func New(c Config) *Broker {
 }
 
 // Acquire reserves a cold model once, adopts an observed resident without a
-// new charge, or joins an existing pending load.  The caller that receives
+// new charge, or joins an existing pending load. The caller that receives
 // ColdPending should initiate the load; all callers may safely retry by ID.
+// Devices in RequireReconcile mode reject this direct form: use
+// AcquireAfterReconcile or AcquireWithEviction so observation and grant are a
+// single host lifecycle transition.
 func (b *Broker) Acquire(r AcquireRequest) (AcquireResult, error) {
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.acquireLocked(r, false)
+}
+
+// AcquireAfterReconcile observes the backend and grants one lease as one
+// serialized lifecycle transition. The observer is called without b.mu held;
+// it must return a complete snapshot or an error. A failed observation marks
+// the device uncertain, so a later direct Acquire cannot bypass the gate.
+func (b *Broker) AcquireAfterReconcile(ctx context.Context, r AcquireRequest, observe ResidentObserver) (AcquireResult, error) {
+	return b.acquireWithLifecycle(ctx, r, observe, nil)
+}
+
+// AcquireWithEviction is the complete host lifecycle transition used by a
+// model-serving adapter. Observation, idle-candidate selection, backend
+// unload, re-observation, and the eventual grant are serialized across every
+// adapter sharing this broker. The broker never performs the unload itself.
+func (b *Broker) AcquireWithEviction(ctx context.Context, r AcquireRequest, observe ResidentObserver, unload ResidentUnloader) (AcquireResult, error) {
+	if unload == nil {
+		return AcquireResult{}, fmt.Errorf("%w: nil unloader", ErrInvalidRequest)
+	}
+	return b.acquireWithLifecycle(ctx, r, observe, unload)
+}
+
+func (b *Broker) acquireWithLifecycle(ctx context.Context, r AcquireRequest, observe ResidentObserver, unload ResidentUnloader) (AcquireResult, error) {
+	if observe == nil {
+		return AcquireResult{}, fmt.Errorf("%w: nil observer", ErrInvalidRequest)
+	}
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
+
+	tried := map[string]bool{}
+	for {
+		residents, err := observe(ctx, r.Device)
+		if err != nil {
+			b.mu.Lock()
+			_ = b.markUncertainLocked(r.Device)
+			b.mu.Unlock()
+			return AcquireResult{}, fmt.Errorf("%w: %v", ErrReconcileNeeded, err)
+		}
+		if err := b.reconcileResidentSet(r.Device, residents); err != nil {
+			b.mu.Lock()
+			_ = b.markUncertainLocked(r.Device)
+			b.mu.Unlock()
+			return AcquireResult{}, fmt.Errorf("%w: %v", ErrReconcileNeeded, err)
+		}
+		b.mu.Lock()
+		result, err := b.acquireLocked(r, true)
+		if err == nil {
+			b.mu.Unlock()
+			return result, nil
+		}
+		if !errors.Is(err, ErrNoCapacity) || unload == nil {
+			b.mu.Unlock()
+			return AcquireResult{}, err
+		}
+		candidate := b.nextEvictableLocked(r.Device, tried)
+		b.mu.Unlock()
+		if candidate == nil {
+			return AcquireResult{}, err
+		}
+		tried[candidate.Model] = true
+		if unloadErr := unload(ctx, r.Device, candidate.Model); unloadErr != nil {
+			return AcquireResult{}, unloadErr
+		}
+	}
+}
+
+func (b *Broker) acquireLocked(r AcquireRequest, reconciled bool) (AcquireResult, error) {
 	b.expireLocked(b.now())
 	if old, ok := b.requests[r.ID]; ok {
 		if !sameRequest(old.req, r, b.defaultTTL) {
@@ -203,6 +299,13 @@ func (b *Broker) Acquire(r AcquireRequest) (AcquireResult, error) {
 	d := b.devices[r.Device]
 	if d == nil {
 		return AcquireResult{}, fmt.Errorf("%w: %s", ErrNoDevice, r.Device)
+	}
+	// In conservative mode, every new grant must arrive through the
+	// observe-and-grant transaction. A successful observation is not a lease
+	// on freshness: the backend may have swapped again immediately afterward,
+	// so direct Acquire must never reuse the resident snapshot.
+	if d.requireReconcile && !reconciled {
+		return AcquireResult{}, fmt.Errorf("%w: device=%s", ErrReconcileNeeded, r.Device)
 	}
 	ttl := effectiveTTL(r.TTL, b.defaultTTL)
 	now := b.now()
@@ -239,11 +342,129 @@ func (b *Broker) Acquire(r AcquireRequest) (AcquireResult, error) {
 	return result, nil
 }
 
+func (b *Broker) nextEvictableLocked(device string, tried map[string]bool) *Resident {
+	d := b.devices[device]
+	if d == nil || (d.requireReconcile && d.uncertain) {
+		return nil
+	}
+	var names []string
+	for name, m := range d.models {
+		if tried[name] || !m.resident || !m.observed || m.pending || len(m.leases) != 0 || modelPinned(m) {
+			continue
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	m := d.models[names[0]]
+	return &Resident{Model: names[0], Bytes: m.bytes}
+}
+
+// RequireReconcile enables the conservative mode used by adapters with a
+// backend that can replace residency independently of the broker. In this
+// mode direct Acquire calls always fail; use AcquireAfterReconcile or
+// AcquireWithEviction to observe and grant atomically.
+func (b *Broker) RequireReconcile(device string, required bool) error {
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d := b.devices[device]
+	if d == nil {
+		return fmt.Errorf("%w: %s", ErrNoDevice, device)
+	}
+	d.requireReconcile = required
+	if required {
+		d.uncertain = true
+	}
+	return nil
+}
+
+// BindResidentAuthority binds a device to one backend identity. A broker's
+// resident set is host-wide, so two independent backends must not each submit
+// their own partial /running result as if it were complete. Multiple adapters
+// may bind the same identity; a different identity is rejected fail-closed.
+func (b *Broker) BindResidentAuthority(device, authority string) error {
+	if authority == "" {
+		return fmt.Errorf("%w: authority is required", ErrInvalidRequest)
+	}
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d := b.devices[device]
+	if d == nil {
+		return fmt.Errorf("%w: %s", ErrNoDevice, device)
+	}
+	if d.authority != "" && d.authority != authority {
+		return fmt.Errorf("%w: device=%s existing=%q requested=%q", ErrAuthorityConflict, device, d.authority, authority)
+	}
+	d.authority = authority
+	return nil
+}
+
+// MarkUncertain invalidates freshness without discarding the last accounting.
+// Existing leases remain visible and pinned work is never implicitly released;
+// only new grants are gated until a successful complete observation arrives.
+func (b *Broker) MarkUncertain(device string) error {
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.markUncertainLocked(device)
+}
+
+func (b *Broker) markUncertainLocked(device string) error {
+	d := b.devices[device]
+	if d == nil {
+		return fmt.Errorf("%w: %s", ErrNoDevice, device)
+	}
+	d.uncertain = true
+	return nil
+}
+
+// Evictable returns idle, observed, unpinned models in deterministic order.
+// Callers own the backend-specific unload and must reconcile again before a
+// grant. A model with any lease is retained, even if it is not pinned.
+func (b *Broker) Evictable(device string) ([]Resident, error) {
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d := b.devices[device]
+	if d == nil {
+		return nil, fmt.Errorf("%w: %s", ErrNoDevice, device)
+	}
+	if d.requireReconcile && d.uncertain {
+		return nil, fmt.Errorf("%w: device=%s", ErrReconcileNeeded, device)
+	}
+	out := make([]Resident, 0)
+	for name, m := range d.models {
+		if m.resident && m.observed && !m.pending && len(m.leases) == 0 && !modelPinned(m) {
+			out = append(out, Resident{Model: name, Bytes: m.bytes})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
+	if len(out) == 0 {
+		return nil, ErrNoEvictable
+	}
+	return out, nil
+}
+
 // ReconcileResidentSet applies an authoritative, complete observation for one
-// device.  Existing cold pending loads are intentionally retained: their load
-// completion may race the observation.  Missing observed residents lose their
-// charge and invalidate their leases.
+// device. Existing cold pending loads are intentionally retained: their load
+// completion may race the observation. Missing idle residents lose their
+// charge; pinned reservations remain until their active leases release, but
+// are marked non-resident so a later grant cannot adopt stale residency.
 func (b *Broker) ReconcileResidentSet(device string, residents []Resident) error {
+	b.grantMu.Lock()
+	defer b.grantMu.Unlock()
+	return b.reconcileResidentSet(device, residents)
+}
+
+func (b *Broker) reconcileResidentSet(device string, residents []Resident) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.expireLocked(b.now())
@@ -278,12 +499,19 @@ func (b *Broker) ReconcileResidentSet(device string, residents []Resident) error
 	if used > d.capacity {
 		return fmt.Errorf("%w: reconciliation needs=%d capacity=%d", ErrNoCapacity, used, d.capacity)
 	}
+	d.observed = true
+	d.uncertain = false
 	for name, m := range d.models {
 		bytes, present := seen[name]
 		if present {
 			m.bytes, m.resident, m.pending, m.observed = bytes, true, false, true
 			continue
 		}
+		// A complete observation proves this model is no longer resident even
+		// when a pinned lease keeps its reservation alive for in-flight work.
+		// Leaving Resident=true here would let the next grant adopt stale
+		// residency and skip the backend load.
+		m.resident = false
 		m.observed = false
 		if m.pending || modelPinned(m) {
 			continue
@@ -385,7 +613,7 @@ func (b *Broker) Snapshot() Snapshot {
 	b.expireLocked(b.now())
 	out := Snapshot{}
 	for name, d := range b.devices {
-		ds := DeviceSnapshot{Device: name, Capacity: d.capacity, Used: d.used, Free: d.capacity - d.used}
+		ds := DeviceSnapshot{Device: name, Capacity: d.capacity, Used: d.used, Free: d.capacity - d.used, Observed: d.observed, Uncertain: d.uncertain}
 		for modelName, m := range d.models {
 			ds.Models = append(ds.Models, ModelSnapshot{Model: modelName, Bytes: m.bytes, Resident: m.resident, Pending: m.pending, Leases: len(m.leases)})
 		}

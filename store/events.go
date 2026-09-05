@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"log/slog"
 	"time"
@@ -60,7 +59,7 @@ type Event struct {
 // dedupe_key makes the write idempotent under replay — the same trick as
 // agentd's idx_events_dedupe, which is what lets an approval or a completion be
 // re-delivered without doubling the journal.
-func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payload, dedupeKey string) error {
+func appendEvent(tx sqlTransaction, id string, now time.Time, epoch uint64, typ, payload, dedupeKey string) error {
 	if err := journal.Validate(typ, payload, dedupeKey); err != nil {
 		return fmt.Errorf("task %s event %q: %w", id, typ, err)
 	}
@@ -93,8 +92,10 @@ func appendEvent(tx *sql.Tx, id string, now time.Time, epoch uint64, typ, payloa
 // operator has to keep an audit trail is not a question this code can answer,
 // and answering it wrongly deletes evidence rather than leaking it.
 func (s *Store) PruneEvents(before time.Time) (int64, error) {
-	r, err := s.w.Exec(`DELETE FROM task_events WHERE task_id IN (
-		SELECT task_id FROM tasks WHERE finalized_at IS NOT NULL AND finalized_at < ?)`, ms(before))
+	r, err := s.exec(`DELETE FROM task_events WHERE task_id IN (
+		SELECT task_id FROM tasks WHERE finalized_at IS NOT NULL AND finalized_at < ?
+		AND (NOT EXISTS(SELECT 1 FROM schema_meta WHERE key_name='tape.required' AND value='1')
+		OR finalized_at < COALESCE((SELECT json_extract(value,'$.finalized_ms') FROM schema_meta WHERE key_name='tape.cursor'),0)))`, ms(before))
 	if err != nil {
 		return 0, err
 	}

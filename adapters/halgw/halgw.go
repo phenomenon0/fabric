@@ -82,6 +82,7 @@ const (
 	CapQuery   = "device.query"
 	CapCommand = "device.command"
 	CapAdmin   = "device.admin"
+	CapStream  = "device.stream"
 )
 
 const (
@@ -117,6 +118,11 @@ type Config struct {
 	Attrs map[string]map[string]string
 	// Refresh overrides refreshEvery. Tests set it; nothing else should.
 	Refresh time.Duration
+	// Withdraw is the narrow seam for Fabric's future atomic capability
+	// replacement API. It is called with each lane when the reachable roster is
+	// empty; nil preserves current compatibility but leaves the advert layer's
+	// withdrawal to the parent integration.
+	Withdraw func(capability string) error
 }
 
 // Register advertises the three lanes for every endpoint halgw can currently
@@ -183,6 +189,17 @@ func (a *adapter) onRoster(ep string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return slices.ContainsFunc(a.eps, func(e endpoint) bool { return e.Name == ep })
+}
+
+func (a *adapter) kindOf(ep string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.eps {
+		if e.Name == ep {
+			return e.Kind, true
+		}
+	}
+	return "", false
 }
 
 func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
@@ -315,6 +332,13 @@ func (a *adapter) provide() error {
 	if len(eps) == 0 {
 		a.log.Warn("fabric/halgw: no endpoint is reachable; advertising nothing",
 			"url", a.cfg.URL, "hint", "the worker is healthy and serves none of the three device lanes")
+		if a.cfg.Withdraw != nil {
+			for _, lane := range []string{CapQuery, CapCommand, CapAdmin} {
+				if err := a.cfg.Withdraw(lane); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	for _, lane := range []struct {
 		name       string
@@ -368,8 +392,9 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 		// hole straight through the approval gate.
 		if got := LaneOf(method); got != lane {
 			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "method",
-				Message: "fabric/halgw: " + method + " is not on " + lane,
-				Hint:    "it is classified " + got}
+				Message: "fabric/halgw: " + method + " is not on " + lane +
+					" (dedicated lane " + got + ")",
+				Hint: "it is classified " + got}
 		}
 		// Placed is §8's chosen instance on the task lane and nil on the
 		// Command lane, where nothing was reserved and the caller must address
@@ -403,6 +428,23 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 				Message: "fabric/halgw: " + ep + " is not on the reachable roster",
 				Hint:    "halgw's /list no longer reports it; the advert is stale until the next refresh"}
 		}
+		contract := ContractOf(method)
+		if !contract.Supported {
+			return nil, &fabric.Error{Code: fabric.ErrNotFound.Code, Field: "method",
+				Message: "fabric/halgw: " + method + " is not a reviewed gateway method",
+				Hint:    "refresh the method contract before dispatching firmware extensions"}
+		}
+		if contract.Mode == ModeStream {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "method",
+				Message: "fabric/halgw: " + method + " is a stream",
+				Hint:    "use the dedicated stream adapter; pooled device.command never carries subscriptions"}
+		}
+		if kind, ok := a.kindOf(ep); ok && contract.Door != kind {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "endpoint",
+				Message: "fabric/halgw: " + method + " belongs to the " + contract.Door +
+					" door, but " + ep + " is " + kind,
+				Hint: "place against an endpoint with the matching kind attribute"}
+		}
 
 		body := map[string]any{"endpoint": ep, "method": method}
 		if want := fields["boot_id"].GetStringValue(); want != "" {
@@ -416,13 +458,34 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 		if ms := fields["timeout_ms"].GetNumberValue(); ms > 0 {
 			body["timeout_ms"] = int64(ms)
 		}
+		for _, name := range []string{"action_id", "expires_at_ms"} {
+			if v := fields[name]; v != nil {
+				if name == "action_id" && v.GetStringValue() != "" {
+					body[name] = v.GetStringValue()
+				} else if name == "expires_at_ms" && v.GetNumberValue() > 0 {
+					body[name] = int64(v.GetNumberValue())
+				}
+			}
+		}
+		if digest := fields["request_digest"].GetStringValue(); digest != "" {
+			body["request_digest"] = digest
+		}
+		if p := fields["preconditions"].GetStructValue(); p != nil {
+			body["preconditions"] = p.AsMap()
+		}
+		if approval := fields["approval"].GetStructValue(); approval != nil {
+			body["approval"] = approval.AsMap()
+		}
 		var res struct {
-			OK     bool           `json:"ok"`
-			MS     float64        `json:"ms"`
-			BootID string         `json:"boot_id"`
-			Fence  bool           `json:"fence"`
-			Result map[string]any `json:"result"`
-			Error  halErr         `json:"error"`
+			OK       bool           `json:"ok"`
+			MS       float64        `json:"ms"`
+			BootID   string         `json:"boot_id"`
+			ActionID string         `json:"action_id"`
+			Digest   string         `json:"request_digest"`
+			Receipt  map[string]any `json:"receipt"`
+			Fence    bool           `json:"fence"`
+			Result   map[string]any `json:"result"`
+			Error    halErr         `json:"error"`
 		}
 		if err := a.post(ctx, "/call", body, &res); err != nil {
 			return nil, callTransportError(lane, ep+" "+method, err)
@@ -439,6 +502,15 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 			return nil, res.Error.toFabric(lane, ep+" "+method)
 		}
 		out := map[string]any{"endpoint": ep, "method": method, "ms": res.MS}
+		if res.ActionID != "" {
+			out["action_id"] = res.ActionID
+		}
+		if res.Digest != "" {
+			out["request_digest"] = res.Digest
+		}
+		if res.Receipt != nil {
+			out["receipt"] = res.Receipt
+		}
 		if res.Result != nil {
 			out["result"] = res.Result
 		}
@@ -472,12 +544,13 @@ func callTransportError(lane, what string, err error) error {
 // halErr is host/halgw/halgw.py's classify() shape, the one error form every
 // transport in that fleet is folded into.
 type halErr struct {
-	Category  string `json:"category"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
-	Holder    string `json:"holder"`
-	Source    string `json:"source"`
-	Code      int    `json:"code"`
+	Category  string         `json:"category"`
+	Message   string         `json:"message"`
+	Retryable bool           `json:"retryable"`
+	Holder    string         `json:"holder"`
+	Source    string         `json:"source"`
+	Code      int            `json:"code"`
+	Receipt   map[string]any `json:"receipt"`
 }
 
 // toFabric maps halgw's five categories onto §4.2's thirteen codes. Invariant
@@ -491,6 +564,12 @@ type halErr struct {
 // is INTERRUPTED_NON_IDEMPOTENT, which is exactly what §5.3 calls it.
 func (e halErr) toFabric(lane, what string) error {
 	msg := "fabric/halgw: " + what + ": " + e.Message
+	receiptHint := ""
+	if e.Receipt != nil {
+		if b, err := json.Marshal(e.Receipt); err == nil {
+			receiptHint = " receipt=" + string(b)
+		}
+	}
 	switch e.Category {
 	case "unsupported", "not_found":
 		return &fabric.Error{Code: fabric.ErrNotFound.Code, Message: msg,
@@ -510,9 +589,9 @@ func (e halErr) toFabric(lane, what string) error {
 			Hint: "held by " + h + "; halgw never steals a lease"}
 	case "transient":
 		if lane == CapQuery {
-			return &fabric.Error{Code: fabric.ErrTimeout.Code, Retryable: true, Message: msg}
+			return &fabric.Error{Code: fabric.ErrTimeout.Code, Retryable: true, Message: msg + receiptHint}
 		}
-		return &fabric.Error{Code: fabric.ErrInterruptedNonIdempotent.Code, Message: msg,
+		return &fabric.Error{Code: fabric.ErrInterruptedNonIdempotent.Code, Message: msg + receiptHint,
 			Hint: "at-most-once: a timeout cannot be told from a slow success, so this is not re-sent"}
 	default:
 		// §4.2 names SCHEMA_MISMATCH as what a failure outside the thirteen

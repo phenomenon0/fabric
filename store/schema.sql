@@ -98,6 +98,19 @@ CREATE TABLE IF NOT EXISTS task_events (
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS task_events_dedupe ON task_events(task_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 
+-- Immutable parent-scoped child intent, recoverable without live discovery.
+CREATE TABLE IF NOT EXISTS task_dependencies (
+  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  semantic_key TEXT NOT NULL,
+  child_task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  capability TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  attrs_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (parent_task_id, semantic_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS task_dependencies_child ON task_dependencies(child_task_id);
+
 -- §C.2.1 in the coordinator store (§C.3): the ledger half of the secrets vault,
 -- the same table shape as agentd's own SQLite vault. Fabric never encrypts —
 -- ciphertext is an opaque nonce||ct blob agentd produced — and never rewrites

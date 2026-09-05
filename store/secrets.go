@@ -26,7 +26,7 @@ type Secret struct {
 // before this call; fabric stays crypto-free. `now` is a parameter like every
 // other write in this package, so tests are deterministic.
 func (s *Store) SaveSecret(now time.Time, runID, keyName string, ciphertext []byte, wrapKeyID string) error {
-	_, err := s.w.Exec(`INSERT INTO run_secrets (run_id, key_name, ciphertext, wrap_key_id, created_at)
+	_, err := s.exec(`INSERT INTO run_secrets (run_id, key_name, ciphertext, wrap_key_id, created_at)
 		VALUES (?,?,?,?,?)
 		ON CONFLICT(run_id, key_name) DO NOTHING`, runID, keyName, ciphertext, wrapKeyID, ms(now))
 	return err
@@ -62,7 +62,7 @@ func (s *Store) LoadSecrets(runID string) ([]Secret, error) {
 // A run that already started keeps the key it started with; a new attempt
 // refuses it through LoadSecrets' absence (§C.2.6).
 func (s *Store) RevokeSecret(now time.Time, runID, keyName string) error {
-	_, err := s.w.Exec(`UPDATE run_secrets SET revoked_at=? WHERE run_id=? AND key_name=? AND revoked_at IS NULL`,
+	_, err := s.exec(`UPDATE run_secrets SET revoked_at=? WHERE run_id=? AND key_name=? AND revoked_at IS NULL`,
 		ms(now), runID, keyName)
 	return err
 }

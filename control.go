@@ -37,11 +37,12 @@ import (
 // ss, pgrep, sqlite — and an agent that has to assemble the state of the world
 // from seven partial views will eventually assemble a wrong one.
 type Snapshot struct {
-	Now     time.Time
-	Workers []WorkerSummary
-	Caps    []CapSummary
-	Queues  []QueueSummary
-	Blocked []BlockedTask
+	Durability store.Durability
+	Now        time.Time
+	Workers    []WorkerSummary
+	Caps       []CapSummary
+	Queues     []QueueSummary
+	Blocked    []BlockedTask
 	// Next is the commands this snapshot implies — an approve line per blocked
 	// task, a describe line per capability. The surface teaches itself rather
 	// than requiring a second document that can go stale.
@@ -129,7 +130,11 @@ func Overview(st *store.Store, now time.Time) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snap := Snapshot{Now: now}
+	durability, err := st.Durability()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap := Snapshot{Now: now, Durability: durability}
 	byName := map[string]*CapSummary{}
 	for _, w := range ws {
 		alive := !w.Draining && now.Sub(w.LastHeartbeat) <= sched.WorkerDeadAfter

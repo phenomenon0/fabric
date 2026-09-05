@@ -23,6 +23,17 @@ var schemaSQL string
 // only thing that applies it. Both paths run every open, which is how a
 // half-applied upgrade heals itself.
 var alters = []string{
+	`CREATE TABLE IF NOT EXISTS task_dependencies (
+	  parent_task_id TEXT NOT NULL REFERENCES tasks(task_id),
+	  semantic_key TEXT NOT NULL,
+	  child_task_id TEXT NOT NULL REFERENCES tasks(task_id),
+	  capability TEXT NOT NULL,
+	  request_digest TEXT NOT NULL,
+	  attrs_json TEXT NOT NULL,
+	  created_at INTEGER NOT NULL,
+	  PRIMARY KEY (parent_task_id, semantic_key)
+	) STRICT`,
+	`CREATE INDEX IF NOT EXISTS task_dependencies_child ON task_dependencies(child_task_id)`,
 	// §13.2's delegation handle, added by the owner between phase 0 and phase 1.
 	`ALTER TABLE tasks ADD COLUMN parent TEXT`,
 	// Tier 2 run identity (§B.3.2): the submitter principal and the ValueHash

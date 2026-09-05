@@ -1,5 +1,6 @@
-// Command fabricd is the coordinator (BLUEPRINT §9.3): the SQLite ledger, the
-// scheduler, and the embedded NATS server every worker dials.
+// Command fabricd is the coordinator (BLUEPRINT §9.3): the scheduler and its
+// SQLite store. Default mode embeds NATS; protected -journal mode joins an
+// external quorum and treats SQLite as a replayable indexed projection.
 //
 // One process, one ledger, and §13.1's three mechanisms over it: fabricd holds
 // FABRIC_CELLS/coord.<cell> by CAS (rule 1), stamps the epoch it won onto every
@@ -36,6 +37,7 @@ import (
 	"github.com/phenomenon0/fabric/replica"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/transitionlog"
 )
 
 func main() {
@@ -47,8 +49,12 @@ func main() {
 
 func run() error {
 	var (
-		cfg config
-		db  = flag.String("db", "fabric.db", "SQLite ledger path")
+		cfg              config
+		journal          = flag.Bool("journal", false, "use quorum-backed operational journal and replayable SQLite projection (requires external three-server NATS)")
+		journalProvision = flag.Bool("journal-provision", false, "explicitly provision absent protected storage buckets and journal")
+		journalImport    = flag.Bool("journal-import", false, "explicitly import this quiesced ledger as the empty journal's genesis")
+		journalSync      = flag.Bool("journal-sync-always-attested", false, "attest all three independent NATS hosts use persistent storage and sync_interval: always")
+		db               = flag.String("db", "fabric.db", "SQLite ledger path")
 		// Loopback by default. §9.4's v0 trust boundary is Tailscale
 		// membership, and without -auth the embedded server has no auth at
 		// all: anything that can reach the port gets full JetStream admin — it
@@ -133,6 +139,7 @@ func run() error {
 		pc = *creds
 	}
 	cfg = config{
+		journal: *journal, journalProvision: *journalProvision, journalImport: *journalImport, journalSync: *journalSync,
 		db: *db, host: *host, port: *port, cell: *cellN, creds: *creds, auth: *auth, httpAddr: *httpAddr,
 		tape:    tapeURL(*tape),
 		natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate,
@@ -148,7 +155,8 @@ func run() error {
 // drive the whole shutdown shape — the thing §13.1's "loses the lease ⇒ exit"
 // actually is — rather than the one pure predicate inside it.
 type config struct {
-	db, host, cell, creds string
+	journal, journalProvision, journalImport, journalSync bool
+	db, host, cell, creds                                 string
 	// natsURL, when set, makes this coordinator a client of an existing server
 	// rather than the host of a new one. host and port are then unused.
 	natsURL string
@@ -192,6 +200,16 @@ type config struct {
 const coordinatorCredentialRenewEvery = enroll.CredentialTTL / 2
 
 func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error {
+	// Own cancellation even when startup fails before the main select. Every
+	// component must be quiesced before its deferred Close waits for it.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if cfg.journal && (cfg.natsURL == "" || !cfg.journalSync || cfg.replicate > 0) {
+		return errors.New("-journal requires external -nats and -journal-sync-always-attested; asynchronous -replicate cannot be combined with protected mode")
+	}
+	if !cfg.journal && (cfg.journalProvision || cfg.journalImport || cfg.journalSync) {
+		return errors.New("journal options require -journal")
+	}
 	// The coordinator mints every subject in §9.2 from this one name, and it
 	// never reaches fabric.Open — where the same guard runs for an embedder —
 	// because fabricd builds the scheduler directly. `-cell '*'` would put this
@@ -212,6 +230,10 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		}
 	}
 	bcfg := natsbus.Config{Cell: cfg.cell, Creds: cfg.creds}
+	if cfg.journal {
+		bcfg.DurableReplicas = 3
+		bcfg.ProvisionStorage = cfg.journalProvision
+	}
 	if cfg.auth {
 		// A joiner hosts no server, so it has nothing to put in operator-trusted
 		// mode — and its own host authority is not the one the leader trusts.
@@ -304,6 +326,16 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		}
 		return fmt.Errorf("coordinator lease: %w", err)
 	}
+	// Recovery can exceed a lease TTL. Renew from acquisition, not from the
+	// first scheduler pass, and cancel replay immediately on authority loss.
+	lost, renewed := maintainLeadership(ctx, cancel, lease, cfg.renew, log)
+	defer func() {
+		cancel()
+		<-renewed
+		if err := lease.Release(context.WithoutCancel(ctx)); err != nil {
+			log.Warn("fabricd: releasing leadership lease", "err", err)
+		}
+	}()
 
 	// Between winning the lease and opening the ledger, and nowhere else.
 	// After, because a standby that restored while the old leader still held
@@ -324,11 +356,38 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 			log.Info("fabricd: no newer replica to restore", "db", cfg.db)
 		}
 	}
-	st, err := store.Open(cfg.db)
+	var st *store.Store
+	if cfg.journal {
+		journal, openErr := b.OpenTransitionLog(ctx, transitionlog.Config{Stream: "FABRIC_JOURNAL_" + cfg.cell, SubjectPrefix: "fabric." + cfg.cell + ".journal", Provision: cfg.journalProvision, SyncAlwaysAttested: cfg.journalSync})
+		if openErr != nil {
+			return fmt.Errorf("opening operational journal: %w", openErr)
+		}
+		head, headErr := journal.Head(ctx)
+		if headErr != nil {
+			return headErr
+		}
+		_, err = journal.Append(ctx, transitionlog.Record{Version: transitionlog.Version, CommandID: "term:" + owner, Term: lease.Epoch(), ExpectedSequence: head.Sequence, Kind: transitionlog.KindTerm})
+		if err != nil {
+			return fmt.Errorf("establishing journal authority: %w", err)
+		}
+		st, err = store.OpenJournal(ctx, cfg.db, store.JournalConfig{Log: journal, Term: lease.Epoch(), Import: cfg.journalImport, VerifyArtifacts: b.ArtifactVerifier()})
+	} else {
+		st, err = store.Open(cfg.db)
+	}
 	if err != nil {
 		return err
 	}
 	defer st.Close()
+	if cfg.tape != "" {
+		if err := st.EnableTapeRetention(); err != nil {
+			return err
+		}
+	}
+	if cfg.journal {
+		if err := lease.Renew(ctx); err != nil {
+			return fmt.Errorf("leadership after journal recovery: %w", err)
+		}
+	}
 
 	co := sched.New(sched.Config{
 		Store: st, Bus: b, Cell: cfg.cell, Now: time.Now,
@@ -337,18 +396,12 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	if err := co.Start(ctx); err != nil {
 		return err
 	}
-	defer co.Close()
+	defer func() { cancel(); co.Close() }()
 
 	// Losing leadership is an exit, and it has to be an exit the shell can see:
 	// a coordinator that keeps running with a dead lease is the split brain the
 	// epoch exists to prevent, and reporting success on the way out would let a
 	// supervisor treat it as a clean shutdown and not restart it.
-	lost := make(chan error, 1)
-	renewed := make(chan struct{})
-	go func() {
-		defer close(renewed)
-		renew(ctx, lease, cfg.renew, lost, log)
-	}()
 	if cfg.replicate > 0 {
 		// Shipping is started after the scheduler, not before: the first
 		// snapshot should contain whatever the takeover's REAP wrote, so that
@@ -379,7 +432,7 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		if err != nil {
 			return fmt.Errorf("attaching %s for the control surface: %w", cfg.cell, err)
 		}
-		defer local.Close()
+		defer func() { cancel(); local.Close() }()
 		shutdown, err := serveHTTP(ctx, cfg.httpAddr, local, st, filepath.Join(filepath.Dir(cfg.db), "http.token"), log)
 		if err != nil {
 			return fmt.Errorf("control surface: %w", err)
@@ -392,7 +445,7 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		if err != nil {
 			return fmt.Errorf("tape: %w", err)
 		}
-		defer wait()
+		defer func() { cancel(); wait() }()
 	}
 
 	if cfg.parent != "" {
@@ -404,7 +457,7 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		if err != nil {
 			return fmt.Errorf("attaching %s for federation: %w", cfg.cell, err)
 		}
-		defer child.Close()
+		defer func() { cancel(); child.Close() }()
 		bridge, err := celladapter.Register(ctx, celladapter.Config{
 			Parent: cfg.parent, Cell: cfg.cell, Node: hostname,
 			Bus: parentBus, Child: child, Resources: cfg.parentRes, Log: log,
@@ -416,24 +469,17 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		// tearing the bridge and its Attach'd Fabric down while st/co are
 		// still open lets Close's own in-flight relay finish landing its
 		// last AwaitBytes instead of reading from a closed store.
-		defer bridge.Close()
+		defer func() { cancel(); bridge.Close() }()
 		log.Info("fabricd: federated", "cell", cfg.cell, "parent", cfg.parent)
 	}
 	select {
 	case <-ctx.Done():
-		// Wait for the renew goroutine before handing the lease back. Both see
-		// ctx.Done, but a renewal already on the wire would land *after* the
-		// release and write a live `until` at the same revision — Release reads
-		// that as a lost CAS and reports success, and the restart that follows
-		// gets ErrHeld for a full TTL. Which is the outage the release exists
-		// to prevent.
 		<-renewed
-		// Hand the lease back rather than letting it time out. Without this a
-		// restart waits out the full LeaseTTL before it can claim coord.<cell>
-		// again, so every deploy is a 30 s outage. WithoutCancel because ctx is
-		// the signal context and is already dead by the time we get here.
-		if err := lease.Release(context.WithoutCancel(ctx)); err != nil {
-			log.Warn("fabricd: releasing leadership lease", "err", err)
+		select {
+		case err := <-lost:
+			stop()
+			return err
+		default:
 		}
 		log.Info("fabricd: stopping")
 		return nil
@@ -454,6 +500,25 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		stop()
 		return fmt.Errorf("renew coordinator credentials: %w", err)
 	}
+}
+
+// maintainLeadership covers recovery as well as serving. A failed fence
+// cancels the owner context before any later startup stage can publish work.
+func maintainLeadership(ctx context.Context, cancel context.CancelFunc, lease *cell.Lease, every time.Duration, log *slog.Logger) (chan error, <-chan struct{}) {
+	lost := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		failure := make(chan error, 1)
+		renew(ctx, lease, every, failure, log)
+		select {
+		case err := <-failure:
+			lost <- err
+			cancel()
+		default:
+		}
+	}()
+	return lost, done
 }
 
 // renewCoordinatorCredentials keeps fabricd's self-minted credential from

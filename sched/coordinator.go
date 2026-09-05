@@ -10,6 +10,7 @@ package sched
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -414,6 +415,11 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 		// statement about the process, not about the work.
 		c.expired(now, reaped)
 	}
+	if woken, err := c.st.WakeReadyDependencies(now); err != nil {
+		fail("wake dependencies", err)
+	} else if len(woken) > 0 {
+		c.log.Info("fabric/sched: woke delegated parents", "n", len(woken))
+	}
 	if err := c.admit(now); err != nil {
 		fail("admit", err)
 	}
@@ -608,6 +614,15 @@ var errUnauthorized = errors.New("fabric/sched: task-op subject worker does not 
 
 var errDelegateSchema = errors.New("fabric/sched: invalid delegated task request")
 
+// checkpointedCapabilities is deliberately narrow until Capability grows a
+// typed continuation contract. Delegates alone authorizes creating a child;
+// it does not promise that the parent handler can reconstruct its state after
+// yielding. agent.run is the only adapter that currently has that journaled
+// replay implementation.
+var checkpointedCapabilities = map[string]bool{"agent.run": true}
+
+var errDependencyUnsupported = errors.New("fabric/sched: capability does not support checkpointed dependency continuation")
+
 // unauthorizedPayload is the Tier 1 denial's context in the journal row's
 // payload_json: the worker the subject named, the worker_id the body claimed,
 // the op, and the epoch the body claimed.
@@ -751,6 +766,12 @@ func (c *Coordinator) wireError(err error) *fabricv0.Error {
 		return &fabricv0.Error{Code: "UNAUTHORIZED", Message: err.Error()}
 	case errors.Is(err, errDelegateSchema):
 		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
+	case errors.Is(err, errDependencyUnsupported):
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
+	case errors.Is(err, store.ErrDependencyNotFound):
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
+	case errors.Is(err, store.ErrDependencyConflict):
+		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
 	}
 	// A store failure the worker cannot classify. TIMEOUT because from the
 	// worker's side "the coordinator did not answer usefully" is exactly that,
@@ -787,7 +808,67 @@ func (c *Coordinator) onBlock(m bus.Msg) error {
 	if err := c.checkWorker("block", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
 		return err
 	}
-	return c.st.Block(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), msg.GetReason())
+	if strings.HasPrefix(msg.GetReason(), "dependency:") {
+		child := strings.TrimPrefix(msg.GetReason(), "dependency:")
+		// The prefix is only a wire hint, not authority to suspend. Require a
+		// durable binding and a currently eligible parent capability: this lane
+		// is for handlers that explicitly opted into checkpointed delegation,
+		// not an alternate spelling of human approval.
+		if err := c.dependencyEligible(msg.GetTaskId(), child); err != nil {
+			return err
+		}
+		err := c.st.SuspendDependency(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), child)
+		if err == nil {
+			// A dependency submission can nudge a cycle before this Block lands.
+			// Nudge again after the parent reservation is released so a max-running
+			// one queue does not wait for the next periodic tick.
+			c.Nudge()
+		}
+		return err
+	}
+	err := c.st.Block(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId(), msg.GetReason())
+	if err == nil {
+		c.Nudge()
+	}
+	return err
+}
+
+// dependencyEligible proves that a dependency block came from a capability
+// that declared delegation authority. The dependency table proves the child
+// was created through DelegateBytes; the live parent advert proves the
+// currently running handler still has that policy. Both are needed because a
+// reason string alone is forgeable and a stale binding alone must not grant a
+// newly registered handler a checkpointing escape hatch.
+func (c *Coordinator) dependencyEligible(parentID, childID string) error {
+	deps, err := c.st.DependenciesForChild(childID)
+	if err != nil {
+		return err
+	}
+	var dep *store.Dependency
+	for i := range deps {
+		if deps[i].ParentID == parentID {
+			dep = &deps[i]
+			break
+		}
+	}
+	if dep == nil {
+		return store.ErrDependencyNotFound
+	}
+	parent, err := c.st.Get(parentID)
+	if err != nil {
+		return err
+	}
+	capability, err := c.leasedCapability(parent)
+	if err != nil {
+		return err
+	}
+	if !checkpointedCapabilities[parent.Capability] {
+		return errDependencyUnsupported
+	}
+	if !delegatesTo(capability, dep.Capability) {
+		return errUnauthorized
+	}
+	return nil
 }
 
 // onDelegate is the scoped child-task lane.  The sender first proves the
@@ -827,6 +908,10 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 		c.log.Error("fabric/sched: delegate run token denied", "task", msg.GetTaskId(), "worker", msg.GetWorkerId())
 		return errUnauthorized
 	}
+	// The parent capability is the caller's authority boundary. Check it before
+	// looking up a durable child so a replay with a different capability cannot
+	// turn the dependency index into an oracle for an otherwise unauthorized
+	// worker. The child provider itself is consulted only on a cache miss below.
 	parentCap, err := c.leasedCapability(parent)
 	if err != nil {
 		return err
@@ -836,6 +921,52 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 			"parent_capability", parent.Capability, "requested_capability", msg.GetCapability())
 		return errUnauthorized
 	}
+	// Resolve the parent-scoped child binding before consulting live providers.
+	// A completed child is a durable result and must remain readable during a
+	// provider outage; retrying placement first would turn recovery into a
+	// dependency on the very worker that may have just disappeared.
+	digest, err := delegationDigest(msg.GetCapability(), msg.GetAttrs(), msg.GetRequest())
+	if err != nil {
+		return err
+	}
+	key := "delegate/" + parent.ID + "/" + msg.GetSemanticKey()
+	if d, found, err := c.st.LookupDependency(parent.ID, msg.GetSemanticKey()); err != nil {
+		return err
+	} else if found {
+		if d.Digest != digest || d.Capability != msg.GetCapability() {
+			return &store.DependencyConflict{ParentID: parent.ID, Semantic: msg.GetSemanticKey(),
+				ChildID: d.ChildID, Existing: d.Digest, Requested: digest}
+		}
+		child, err := c.st.Get(d.ChildID)
+		if err != nil {
+			return err
+		}
+		fillDelegatedTaskReply(reply, child)
+		return nil
+	}
+	// A coordinator may have crashed after Submit committed but before the
+	// dependency row. Recover that orphan by tasks' existing queue/idempotency
+	// uniqueness, then bind it without requiring a live target advert.
+	if child, err := c.st.LookupTaskByIdempotency(parent.Queue, key); err == nil {
+		if got, derr := delegationDigest(child.Capability, child.Attrs, child.Request); derr != nil {
+			return derr
+		} else if got != digest {
+			return &store.DependencyConflict{ParentID: parent.ID, Semantic: msg.GetSemanticKey(),
+				ChildID: child.ID, Existing: got, Requested: digest}
+		}
+		if _, err := c.st.BindDependency(c.now(), store.Dependency{ParentID: parent.ID,
+			Semantic: msg.GetSemanticKey(), ChildID: child.ID, Capability: child.Capability,
+			Digest: digest, AttrsJSON: canonicalAttrs(child.Attrs)}); err != nil {
+			return err
+		}
+		fillDelegatedTaskReply(reply, child)
+		return nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+
+	// No durable child exists: this is the only path that needs the target's
+	// live provider contract. A replaying parent already returned above.
 	target, err := c.delegatedCapability(msg.GetCapability(), msg.GetAttrs())
 	if err != nil {
 		return err
@@ -845,7 +976,6 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 	// this key an unambiguous parent+semantic-key namespace while retaining the
 	// human-chosen suffix in the ledger.  Store.Submit's unique index is the
 	// concurrency-safe dedupe mechanism.
-	key := "delegate/" + parent.ID + "/" + msg.GetSemanticKey()
 	attempts := int64(3)
 	if !target.GetIdempotent() {
 		attempts = 1
@@ -859,6 +989,7 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 		Request: msg.GetRequest(), IdempotencyKey: key, Idempotent: target.GetIdempotent(),
 		EstCostMicro: target.GetCost().GetPerCallMicro(), MaxAttempts: attempts,
 		CoordEpoch: c.epoch, Parent: c.cell + "/" + parent.ID,
+		SubmitterPrincipal: parent.Principal,
 	})
 	if err != nil {
 		return err
@@ -870,8 +1001,43 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 	if err != nil {
 		return err
 	}
+	if _, err := c.st.BindDependency(c.now(), store.Dependency{ParentID: parent.ID,
+		Semantic: msg.GetSemanticKey(), ChildID: child.ID, Capability: child.Capability,
+		Digest: digest, AttrsJSON: canonicalAttrs(child.Attrs)}); err != nil {
+		return err
+	}
 	fillDelegatedTaskReply(reply, child)
 	return nil
+}
+
+// delegationDigest is the immutable input identity for a parent semantic key.
+// encoding/json sorts map keys, and the request is represented as bytes (rather
+// than interpreted JSON) so schema ownership remains with the child provider.
+func delegationDigest(capability string, attrs map[string]string, request []byte) (string, error) {
+	if attrs == nil {
+		attrs = map[string]string{}
+	}
+	b, err := json.Marshal(struct {
+		Capability string            `json:"capability"`
+		Attrs      map[string]string `json:"attrs"`
+		Request    []byte            `json:"request"`
+	}{capability, attrs, request})
+	if err != nil {
+		return "", err
+	}
+	d := sha256.Sum256(b)
+	return fmt.Sprintf("%x", d[:]), nil
+}
+
+func canonicalAttrs(attrs map[string]string) string {
+	if attrs == nil {
+		attrs = map[string]string{}
+	}
+	b, err := json.Marshal(attrs)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 // leasedCapability finds the exact advertised parent instance which the task
@@ -1222,11 +1388,19 @@ func (c *Coordinator) onComplete(m bus.Msg) error {
 			werr.GetRetryable(), store.Backoff(t.Attempt)); err != nil {
 			return err
 		}
+		c.completed(msg.GetWorkerId())
+		if child, err := c.st.Get(msg.GetTaskId()); err != nil {
+			return err
+		} else if child.State == "failed" {
+			if _, err := c.st.WakeDependencies(now, child.ID); err != nil {
+				return err
+			}
+			c.Nudge()
+		}
 		// After the fence, never before it. A Complete that failed the fence is
 		// the late answer of an attempt the reaper already took away — which is
 		// the flap itself, not evidence against it — and clearing on one lets a
 		// node absolve itself of every expiry simply by finishing afterwards.
-		c.completed(msg.GetWorkerId())
 		return nil
 	}
 	if len(msg.GetResult()) > object.MaxInline {
@@ -1256,5 +1430,9 @@ func (c *Coordinator) onComplete(m bus.Msg) error {
 		return err
 	}
 	c.completed(msg.GetWorkerId())
+	if _, err := c.st.WakeDependencies(now, msg.GetTaskId()); err != nil {
+		return err
+	}
+	c.Nudge()
 	return nil
 }

@@ -112,6 +112,9 @@ type taper struct {
 
 // serveTape starts the forwarder and returns a function that waits for it.
 func serveTape(ctx context.Context, st *store.Store, cursorPath, baseURL string, log *slog.Logger) (func(), error) {
+	if err := st.EnableTapeRetention(); err != nil {
+		return nil, err
+	}
 	t := &taper{st: st, base: baseURL, path: cursorPath, log: log}
 	if err := t.load(); err != nil {
 		return nil, err
@@ -140,6 +143,16 @@ func serveTape(ctx context.Context, st *store.Store, cursorPath, baseURL string,
 }
 
 func (t *taper) load() error {
+	if t.st != nil {
+		cursor, err := t.st.TapeCursor()
+		if err != nil {
+			return err
+		}
+		if cursor.FinalizedMS != 0 || cursor.TaskID != "" {
+			t.cursor = tapeCursor{FinalizedMS: cursor.FinalizedMS, TaskID: cursor.TaskID}
+			return nil
+		}
+	}
 	b, err := os.ReadFile(t.path)
 	if os.IsNotExist(err) {
 		return nil
@@ -155,7 +168,33 @@ func (t *taper) save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(t.path, b, 0o600)
+	file, err := os.CreateTemp(filepath.Dir(t.path), ".tape-cursor-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if err = file.Chmod(0o600); err == nil {
+		_, err = file.Write(b)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(file.Name(), t.path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(t.path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // poll forwards one batch of finalized tasks. It stops at the first task it
@@ -183,7 +222,11 @@ func (t *taper) poll(ctx context.Context) error {
 			}
 			evs = evs[n:]
 		}
-		t.cursor = tapeCursor{FinalizedMS: task.FinalizedAt.UnixMilli(), TaskID: task.ID}
+		cursor := store.ExportCursor{FinalizedMS: task.FinalizedAt.UnixMilli(), TaskID: task.ID}
+		if err := t.st.SaveTapeCursor(cursor); err != nil {
+			return err
+		}
+		t.cursor = tapeCursor{FinalizedMS: cursor.FinalizedMS, TaskID: cursor.TaskID}
 		if err := t.save(); err != nil {
 			return err
 		}

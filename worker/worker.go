@@ -391,8 +391,9 @@ type Worker struct {
 }
 
 type attempt struct {
-	epoch  uint64
-	cancel context.CancelFunc
+	epoch      uint64
+	capability string
+	cancel     context.CancelFunc
 	// expires is the lease_until the Assign carried, pushed forward by every
 	// renew the coordinator answers. Zero means the coordinator granted no
 	// deadline, which is what the command lane and the worker's own tests do.
@@ -408,12 +409,14 @@ type attempt struct {
 	// deadline is the capability's own execution timeout. Unlike the lease,
 	// renewals must never extend it; otherwise a handler that ignores ctx.Done
 	// can occupy a worker forever while RenewAll keeps refreshing its lease.
-	deadline    time.Time
-	replyFp     []byte
-	replyType   string
-	stopTimeout func() bool
-	timedOut    atomic.Bool
-	postCommit  *postCommitHook
+	deadline        time.Time
+	replyFp         []byte
+	replyType       string
+	stopTimeout     func() bool
+	timedOut        atomic.Bool
+	postCommit      *postCommitHook
+	dependencyMu    sync.Mutex
+	dependencyChild string
 }
 
 func New(cfg Config) *Worker {
@@ -1052,6 +1055,12 @@ func (w *Worker) advanced(id string, epoch uint64) {
 // Complete would only fail a fence this attempt no longer holds.
 var ErrParked = errors.New("fabric: task parked for approval")
 
+// ErrDependencyWaiting is returned after a parent has durably yielded its
+// reservation to a child. It is distinct from context cancellation and
+// lease loss: the coordinator has intentionally moved the parent to blocked,
+// and completion must not spend an attempt or report a failed child wait.
+var ErrDependencyWaiting = errors.New("fabric: task waiting for delegated dependency")
+
 // RequireApproval is §14's gate at handler level: the handler half of the Block
 // op. §14's Submit-time gate judges a capability (the advert's Risk and
 // SideEffect); this judges a call — the case where a capability's risk depends
@@ -1089,6 +1098,52 @@ func RequireApproval(ctx context.Context, reason string) error {
 		return err
 	}
 	return ErrParked
+}
+
+// RequireDependency parks the current task until child reaches a terminal
+// state. It uses the same fenced Block wire lane as approval, while the store
+// records a dependency-specific reason so the child completion path can wake
+// the parent without a human decision.
+func RequireDependency(ctx context.Context, childID string) error {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	if w == nil || CallID(ctx) == "" || CallEpoch(ctx) == 0 {
+		return &RemoteError{E: &fabricv0.Error{Code: "NOT_FOUND",
+			Message: "worker.RequireDependency: ctx is not a leased task attempt"}}
+	}
+	if childID == "" {
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.RequireDependency: child task id is required"}}
+	}
+	w.mu.Lock()
+	at := w.held[CallID(ctx)]
+	if at == nil || at.epoch != CallEpoch(ctx) {
+		w.mu.Unlock()
+		return &RemoteError{E: &fabricv0.Error{Code: "LEASE_LOST", Retryable: true,
+			Message: "worker.RequireDependency: attempt no longer holds its lease"}}
+	}
+	// Until Capability carries a typed continuation contract, agent.run is the
+	// sole worker capability whose handler is known to replay from a journal.
+	// Other delegating handlers retain synchronous poll/await behavior.
+	if at.capability != "agent.run" {
+		w.mu.Unlock()
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.RequireDependency: capability is not checkpoint-capable"}}
+	}
+	at.dependencyMu.Lock()
+	if at.dependencyChild != "" && at.dependencyChild != childID {
+		at.dependencyMu.Unlock()
+		w.mu.Unlock()
+		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+			Message: "worker.RequireDependency: attempt already waits for another child"}}
+	}
+	at.dependencyChild = childID
+	at.dependencyMu.Unlock()
+	w.mu.Unlock()
+	// The fenced Block is sent by run's final defer, after the handler has
+	// returned and the attempt's local reservation has been released. Sending
+	// it here lets a fast coordinator place the child while this handler still
+	// owns the worker's physical resource ledger.
+	return ErrDependencyWaiting
 }
 
 // DelegateBytes submits and awaits one explicitly-authorized child task from a
@@ -1142,12 +1197,31 @@ func DelegateBytesWithAttrs(ctx context.Context, capability string, request []by
 			}
 			return reply.GetResult(), nil
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
+		// A pending/running child must release this parent's queue slot before
+		// waiting. The coordinator wakes the blocked parent when the child is
+		// terminal; replay then asks for the same durable child by semantic key.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if w.checkpointed(ctx) {
+			if err := RequireDependency(ctx, reply.GetChildTaskId()); err != nil {
+				return nil, err
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
 	}
+}
+
+func (w *Worker) checkpointed(ctx context.Context) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	at := w.held[CallID(ctx)]
+	return at != nil && at.epoch == CallEpoch(ctx) && at.capability == "agent.run"
 }
 
 // RunJournalPage is one bounded page of a task's journal. NextSeq is the
@@ -2103,7 +2177,7 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler, cap *fabricv0.Capability) 
 		}
 		ctx = timed
 	}
-	at := &attempt{epoch: a.GetEpoch(), cancel: cancel, deadline: deadline, postCommit: postCommit}
+	at := &attempt{epoch: a.GetEpoch(), capability: a.GetTask().GetCapability(), cancel: cancel, deadline: deadline, postCommit: postCommit}
 	if cap != nil {
 		at.replyFp = append([]byte(nil), cap.GetReplyFp()...)
 		at.replyType = cap.GetReplyType()
@@ -2161,6 +2235,24 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler, cap *fabricv0.Capability) 
 
 func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler, at *attempt) (doneErr error) {
 	id, epoch := a.GetTaskId(), a.GetEpoch()
+	// A dependency wait is an explicit checkpoint boundary. Keep the parent
+	// lease fenced until the handler and all local cleanup have unwound, then
+	// park it and release the queue slot. This defer is registered first, so it
+	// executes last, after post-commit cleanup and releaseAttempt below.
+	defer func() {
+		at.dependencyMu.Lock()
+		child := at.dependencyChild
+		at.dependencyMu.Unlock()
+		if child == "" {
+			return
+		}
+		if err := w.call(w.ctx, bus.SubjBlock(w.cfg.Cell, w.cfg.ID), &fabricv0.Block{
+			TaskId: id, Epoch: epoch, WorkerId: w.cfg.ID, Reason: "dependency:" + child,
+		}); err != nil {
+			w.log.Warn("fabric/worker: dependency block", "task", id, "child", child, "err", err)
+			doneErr = err
+		}
+	}()
 	// Release this attempt's reservation, and only this attempt's: by the time
 	// a stalled handler returns, the reaper may have requeued the task and this
 	// same worker may be holding a newer attempt of it. Releasing by task id
@@ -2230,6 +2322,10 @@ func (w *Worker) run(ctx context.Context, a *fabricv0.Assign, h Handler, at *att
 	// the fleet ends with the worker logging LEASE_LOST and OnDone reporting a
 	// failure for a task that did exactly what it was asked to do, and a
 	// LEASE_LOST that fires on the happy path is one operators learn to ignore.
+	if errors.Is(herr, ErrDependencyWaiting) {
+		w.log.Info("fabric/worker: attempt parked for delegated dependency", "task", id, "epoch", epoch)
+		return
+	}
 	if errors.Is(herr, ErrParked) {
 		w.log.Info("fabric/worker: attempt parked for approval", "task", id, "epoch", epoch)
 		return

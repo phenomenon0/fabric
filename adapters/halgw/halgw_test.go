@@ -40,6 +40,9 @@ type fake struct {
 	// expectedBootIDs records the wire-level fence.  There must be no separate
 	// /describe read between this check and the simulated dispatch.
 	expectedBootIDs []string
+	actionIDs       []string
+	digests         []string
+	expires         []int64
 	describes       int
 	reply           map[string]any   // /call's body; nil means a plain ok
 	eps             []map[string]any // the roster /list returns; mutable
@@ -70,9 +73,15 @@ func newFake(t *testing.T, endpoints ...map[string]any) *fake {
 		var body struct {
 			Method         string `json:"method"`
 			ExpectedBootID string `json:"expected_boot_id"`
+			ActionID       string `json:"action_id"`
+			Digest         string `json:"request_digest"`
+			Expires        int64  `json:"expires_at_ms"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		f.expectedBootIDs = append(f.expectedBootIDs, body.ExpectedBootID)
+		f.actionIDs = append(f.actionIDs, body.ActionID)
+		f.digests = append(f.digests, body.Digest)
+		f.expires = append(f.expires, body.Expires)
 		if body.ExpectedBootID != "" && body.ExpectedBootID != f.bootID {
 			w.WriteHeader(http.StatusBadGateway)
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "fence": true, "boot_id": f.bootID,
@@ -158,6 +167,77 @@ func TestAnUnknownVerbIsGatedNotRun(t *testing.T) {
 		if got := LaneOf(m); got != CapAdmin {
 			t.Errorf("LaneOf(%q) = %s, want %s: an unrecognised verb must fail closed", m, got, CapAdmin)
 		}
+	}
+}
+
+func TestMethodContractsKeepStreamsAndPrivacyOnExplicitPaths(t *testing.T) {
+	if got := LaneOf("input.subscribe"); got != CapStream {
+		t.Fatalf("input.subscribe lane = %s, want %s", got, CapStream)
+	}
+	if c := ContractOf("input.subscribe"); c.Mode != ModeStream || c.Door != "render" {
+		t.Fatalf("stream contract = %+v", c)
+	}
+	if c := ContractOf("record"); c.Mode != ModeAdmin || !c.ApprovalRequired || c.Door != "cam" {
+		t.Fatalf("record contract = %+v", c)
+	}
+	if c := ContractOf("wallconfig"); c.Lease != "presentation" || c.Door != "render" {
+		t.Fatalf("wallconfig contract = %+v", c)
+	}
+}
+
+func TestAStreamCannotRideThePooledCommandHandler(t *testing.T) {
+	f := openFabric(t)
+	s := newFake(t, pad("ipad-b", "render"))
+	a := register(t, f, s, Config{})
+	_, err := call(t, a, CapCommand, map[string]any{
+		"endpoint": "hal://fleet/ipad-b/render", "method": "input.subscribe"})
+	if err == nil || !strings.Contains(err.Error(), CapStream) {
+		t.Fatalf("stream command err = %v, want dedicated stream lane", err)
+	}
+	if len(s.calls) != 0 {
+		t.Fatalf("stream command reached gateway: %v", s.calls)
+	}
+}
+
+func TestAnUnreviewedVerbCannotRideTheAdminHandler(t *testing.T) {
+	f := openFabric(t)
+	s := newFake(t, pad("ipad-b", "hal"))
+	a := register(t, f, s, Config{})
+	_, err := call(t, a, CapAdmin, map[string]any{
+		"endpoint": "hal://fleet/ipad-b/hal", "method": "firmware.erase"})
+	if err == nil || !strings.Contains(err.Error(), "not a reviewed gateway method") {
+		t.Fatalf("unreviewed admin err = %v, want unsupported method", err)
+	}
+	if len(s.calls) != 0 {
+		t.Fatalf("unreviewed method reached gateway: %v", s.calls)
+	}
+}
+
+func TestActionProofFieldsReachGateway(t *testing.T) {
+	f := openFabric(t)
+	s := newFake(t, pad("ipad-b", "hal"))
+	a := register(t, f, s, Config{})
+	expiry := time.Now().Add(time.Minute).UnixMilli()
+	_, err := call(t, a, CapCommand, map[string]any{
+		"endpoint":       "hal://fleet/ipad-b/hal",
+		"method":         "display.setBrightness",
+		"action_id":      "brightness-1",
+		"request_digest": "sha256:" + strings.Repeat("a", 64),
+		"expires_at_ms":  expiry,
+		"preconditions":  map[string]any{},
+		"approval":       map[string]any{"grant": "test"},
+	})
+	if err != nil {
+		t.Fatalf("proof-bearing call: %v", err)
+	}
+	if got := s.actionIDs[len(s.actionIDs)-1]; got != "brightness-1" {
+		t.Fatalf("action_id = %q, want brightness-1", got)
+	}
+	if got := s.digests[len(s.digests)-1]; got != "sha256:"+strings.Repeat("a", 64) {
+		t.Fatalf("request_digest = %q, want caller proof", got)
+	}
+	if got := s.expires[len(s.expires)-1]; got != expiry {
+		t.Fatalf("expires_at_ms = %d, want %d", got, expiry)
 	}
 }
 
@@ -708,6 +788,7 @@ func asFabric(err error, out **fabric.Error) bool {
 // because -adapters halgw resolved perfectly well.
 func TestAnUnreachableFleetIsSaidOutLoud(t *testing.T) {
 	var buf bytes.Buffer
+	var withdrawn []string
 	f := openFabric(t)
 	s := newFake(t)
 	for _, e := range []map[string]any{pad("ipad-b", "hal"), pad("ipad-e", "render")} {
@@ -715,6 +796,10 @@ func TestAnUnreachableFleetIsSaidOutLoud(t *testing.T) {
 		s.eps = append(s.eps, e)
 	}
 	cfg := Config{Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	cfg.Withdraw = func(name string) error {
+		withdrawn = append(withdrawn, name)
+		return nil
+	}
 	cfg.URL, cfg.Token = s.URL, "tok"
 	a, err := newAdapter(f, cfg)
 	if err != nil {
@@ -731,5 +816,8 @@ func TestAnUnreachableFleetIsSaidOutLoud(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "advertising nothing") {
 		t.Fatalf("registered with no reachable endpoint and said nothing; log = %q", buf.String())
+	}
+	if got := strings.Join(withdrawn, ","); got != CapQuery+","+CapCommand+","+CapAdmin {
+		t.Fatalf("withdraw callback = %q, want all three lanes", got)
 	}
 }

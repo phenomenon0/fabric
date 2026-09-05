@@ -1,0 +1,287 @@
+package transitionlog
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+
+	nats "github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Config describes a dedicated journal stream. Provision only creates an
+// absent stream; it never changes a preexisting stream's durability settings.
+// Every hosting nats-server must use persistent storage and sync_interval:
+// always. JetStream's stream API does NOT expose that server setting, so
+// SyncAlwaysAttested is an explicit deployment attestation, not a measurement.
+// Likewise, three distinct servers do not prove independent hosts or disks.
+type Config struct {
+	Stream             string
+	SubjectPrefix      string
+	Provision          bool
+	SyncAlwaysAttested bool
+	Placement          *jetstream.Placement
+}
+
+type Readiness struct {
+	Replicas           int
+	AvailableReplicas  int
+	Leader             string
+	SyncAlwaysAttested bool
+}
+
+// NATS uses normal (leader-served) stream gets, conditional quorum publishes,
+// and permanent per-command subjects. It neither owns nor closes the caller's
+// connection. Only trusted coordinator credentials may publish to this stream.
+type NATS struct {
+	js     jetstream.JetStream
+	stream jetstream.Stream
+	cfg    Config
+	// Keep publication at an injectable transport boundary so tests can lose
+	// its reply after a real quorum commit, without altering journal storage.
+	publish func(context.Context, string, []byte, ...jetstream.PublishOpt) (*jetstream.PubAck, error)
+}
+
+var _ Log = (*NATS)(nil)
+
+func OpenNATS(ctx context.Context, nc *nats.Conn, cfg Config) (*NATS, error) {
+	if nc == nil || !validName(cfg.Stream, false) || !validName(cfg.SubjectPrefix, true) || !cfg.SyncAlwaysAttested {
+		return nil, fmt.Errorf("%w: require connection, stream, subject prefix and explicit sync-always attestation", ErrUnsafeConfig)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return nil, err
+	}
+	s, err := js.Stream(ctx, cfg.Stream)
+	if errors.Is(err, jetstream.ErrStreamNotFound) && cfg.Provision {
+		s, err = js.CreateStream(ctx, streamConfig(cfg))
+		// Another authorized provisioner may have won creation. Bind and
+		// validate; never repair its configuration implicitly.
+		if err != nil && ctx.Err() == nil {
+			if existing, bindErr := js.Stream(ctx, cfg.Stream); bindErr == nil {
+				s, err = existing, nil
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	n := &NATS{js: js, stream: s, cfg: cfg, publish: js.Publish}
+	if _, err := n.Readiness(ctx); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+func validName(s string, dots bool) bool {
+	if s == "" || strings.ContainsAny(s, "*>/\\") {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || (!dots && r == '.') {
+			return false
+		}
+	}
+	return !strings.HasPrefix(s, ".") && !strings.HasSuffix(s, ".") && !strings.Contains(s, "..")
+}
+
+func streamConfig(cfg Config) jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name: cfg.Stream, Subjects: []string{cfg.SubjectPrefix + ".>"},
+		Storage: jetstream.FileStorage, Replicas: 3,
+		Retention: jetstream.LimitsPolicy, Discard: jetstream.DiscardNew,
+		MaxMsgs: -1, MaxBytes: -1, MaxMsgsPerSubject: -1,
+		DenyDelete: true, DenyPurge: true, Placement: cfg.Placement,
+		Metadata: map[string]string{"fabric.transitionlog.version": "1"},
+	}
+}
+
+func (n *NATS) validateConfig(c jetstream.StreamConfig) error {
+	if c.Name != n.cfg.Stream || len(c.Subjects) != 1 || c.Subjects[0] != n.cfg.SubjectPrefix+".>" ||
+		c.Storage != jetstream.FileStorage || c.Replicas != 3 || c.Retention != jetstream.LimitsPolicy ||
+		c.Discard != jetstream.DiscardNew || c.MaxAge != 0 || c.NoAck || !c.DenyDelete || !c.DenyPurge ||
+		c.AllowRollup || c.AllowDirect || c.MirrorDirect || c.Sealed || c.Mirror != nil || len(c.Sources) != 0 ||
+		c.SubjectTransform != nil || c.AllowMsgTTL || c.SubjectDeleteMarkerTTL != 0 ||
+		c.AllowMsgCounter || c.AllowAtomicPublish || c.AllowMsgSchedules || c.FirstSeq > 1 ||
+		c.Metadata["fabric.transitionlog.version"] != "1" {
+		return fmt.Errorf("%w: stream %s must be an untransformed, append-only, acknowledged, three-replica file journal without expiry", ErrUnsafeConfig, n.cfg.Stream)
+	}
+	// Finite storage limits are safe with DiscardNew: capacity exhaustion must
+	// reject NEW appends, never evict acknowledged history.
+	return nil
+}
+
+// Readiness verifies exposed stream settings and a live majority. An API
+// failure or absent majority fails closed. The server-side fsync setting and
+// physical failure-domain placement remain separately attested by deployment.
+func (n *NATS) Readiness(ctx context.Context) (Readiness, error) {
+	i, err := n.stream.Info(ctx)
+	if err != nil {
+		return Readiness{}, fmt.Errorf("%w: %w", ErrNotReady, err)
+	}
+	if err := n.validateConfig(i.Config); err != nil {
+		return Readiness{}, err
+	}
+	r := Readiness{Replicas: 3, SyncAlwaysAttested: n.cfg.SyncAlwaysAttested}
+	if i.Cluster == nil || i.Cluster.Leader == "" || len(i.Cluster.Replicas) != 2 {
+		return r, fmt.Errorf("%w: three distinct journal peers required", ErrNotReady)
+	}
+	r.Leader = i.Cluster.Leader
+	r.AvailableReplicas = 1
+	names := map[string]bool{r.Leader: true}
+	for _, peer := range i.Cluster.Replicas {
+		if peer == nil || peer.Name == "" || names[peer.Name] {
+			return r, fmt.Errorf("%w: distinct peer identities required", ErrUnsafeConfig)
+		}
+		names[peer.Name] = true
+		if peer.Current && !peer.Offline {
+			r.AvailableReplicas++
+		}
+	}
+	if r.AvailableReplicas < 2 {
+		return r, ErrNotReady
+	}
+	return r, nil
+}
+
+func (n *NATS) subject(commandID string) string {
+	h := sha256.Sum256([]byte(commandID))
+	return n.cfg.SubjectPrefix + ".command." + hex.EncodeToString(h[:])
+}
+
+func (n *NATS) Append(ctx context.Context, r Record) (Receipt, error) {
+	r, data, digest, err := CanonicalRecord(r)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if _, err := n.Readiness(ctx); err != nil {
+		return Receipt{}, err
+	}
+	if existing, err := n.Resolve(ctx, r.CommandID); err == nil {
+		return matchCommand(existing, digest)
+	} else if !errors.Is(err, ErrNotFound) {
+		return Receipt{}, err
+	}
+	h, err := n.Head(ctx)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if err := checkAppend(h, r); err != nil {
+		return Receipt{}, err
+	}
+	// Both predicates are checked atomically by the stream leader. The first
+	// orders every transition against takeover. The second forbids reusing a
+	// command ID even when concurrent callers supply different expected heads.
+	ack, err := n.publish(ctx, n.subject(r.CommandID), data,
+		jetstream.WithExpectStream(n.cfg.Stream),
+		jetstream.WithExpectLastSequence(r.ExpectedSequence),
+		jetstream.WithExpectLastSequencePerSubject(0))
+	if err == nil {
+		if ack.Stream != n.cfg.Stream || ack.Sequence != r.ExpectedSequence+1 || ack.Duplicate {
+			return Receipt{}, fmt.Errorf("%w: unexpected publish receipt", ErrCorrupt)
+		}
+		return receipt(r, ack.Sequence, digest), nil
+	}
+	// A timeout may mean the write committed. Resolve while the caller's
+	// context permits, otherwise return an explicit ambiguous outcome. Never
+	// advance ExpectedSequence or issue a new command ID here.
+	if existing, resolveErr := n.Resolve(ctx, r.CommandID); resolveErr == nil {
+		return matchCommand(existing, digest)
+	}
+	var apiErr *jetstream.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence {
+		return Receipt{}, fmt.Errorf("%w: %w", ErrConflict, err)
+	}
+	return Receipt{}, fmt.Errorf("%w: command %q: %w", ErrAmbiguous, r.CommandID, err)
+}
+
+func matchCommand(e Entry, digest string) (Receipt, error) {
+	if e.Receipt.Digest != digest {
+		return Receipt{}, ErrCommandConflict
+	}
+	return e.Receipt, nil
+}
+
+func (n *NATS) decode(msg *jetstream.RawStreamMsg) (Entry, error) {
+	var r Record
+	if err := json.Unmarshal(msg.Data, &r); err != nil {
+		return Entry{}, fmt.Errorf("%w: sequence %d: %v", ErrCorrupt, msg.Sequence, err)
+	}
+	r, canonical, digest, err := CanonicalRecord(r)
+	if err != nil || !bytes.Equal(canonical, msg.Data) || r.ExpectedSequence+1 != msg.Sequence || msg.Subject != n.subject(r.CommandID) {
+		return Entry{}, fmt.Errorf("%w: invalid record at sequence %d", ErrCorrupt, msg.Sequence)
+	}
+	return Entry{Record: r, Receipt: receipt(r, msg.Sequence, digest)}, nil
+}
+
+func (n *NATS) Resolve(ctx context.Context, commandID string) (Entry, error) {
+	msg, err := n.stream.GetLastMsgForSubject(ctx, n.subject(commandID))
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		return Entry{}, ErrNotFound
+	}
+	if err != nil {
+		return Entry{}, err
+	}
+	e, err := n.decode(msg)
+	if err == nil && e.Record.CommandID != commandID {
+		return Entry{}, ErrCorrupt
+	}
+	return e, err
+}
+
+func (n *NATS) Head(ctx context.Context) (Head, error) {
+	i, err := n.stream.Info(ctx)
+	if err != nil {
+		return Head{}, err
+	}
+	if err := n.validateConfig(i.Config); err != nil {
+		return Head{}, err
+	}
+	if i.State.LastSeq == 0 {
+		return Head{}, nil
+	}
+	if i.State.FirstSeq != 1 || i.State.Msgs != i.State.LastSeq || i.State.NumDeleted != 0 {
+		return Head{}, fmt.Errorf("%w: journal history has gaps", ErrCorrupt)
+	}
+	msg, err := n.stream.GetMsg(ctx, i.State.LastSeq)
+	if err != nil {
+		return Head{}, err
+	}
+	e, err := n.decode(msg)
+	if err != nil {
+		return Head{}, err
+	}
+	return Head{Sequence: e.Receipt.Sequence, Term: e.Receipt.Term}, nil
+}
+
+func (n *NATS) Read(ctx context.Context, from uint64, limit int) ([]Entry, error) {
+	if err := checkLimit(limit); err != nil {
+		return nil, err
+	}
+	h, err := n.Head(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if from == 0 {
+		from = 1
+	}
+	var out []Entry
+	for seq := from; seq <= h.Sequence && len(out) < limit; seq++ {
+		msg, err := n.stream.GetMsg(ctx, seq)
+		if err != nil {
+			return nil, fmt.Errorf("reading sequence %d: %w", seq, err)
+		}
+		e, err := n.decode(msg)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}

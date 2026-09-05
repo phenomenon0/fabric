@@ -551,7 +551,7 @@ func (s *Store) LeaseAt(now time.Time, id, worker, node string, until time.Time,
 // Start is leased → running, fenced. The worker sends it when the handler
 // actually begins.
 func (s *Store) Start(now time.Time, id string, epoch uint64, worker string) error {
-	return s.fenced(now, id, epoch, "STARTED", "", "", func(tx *sql.Tx) (sql.Result, error) {
+	return s.fenced(now, id, epoch, "STARTED", "", "", func(tx sqlTransaction) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks SET state='running', updated_at=?
 			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state='leased' AND lease_until>?`,
 			ms(now), id, epoch, worker, ms(now))
@@ -619,7 +619,7 @@ func (s *Store) Renew(now time.Time, worker string, leases []LeaseRef, until tim
 // Progress is PROGRESS's journal row under the same predicate as RENEW: an
 // unfenced progress report is a stale worker writing into a live task's journal.
 func (s *Store) Progress(now time.Time, id string, epoch uint64, worker string, payload string) error {
-	return s.fenced(now, id, epoch, "PROGRESS", payload, "", func(tx *sql.Tx) (sql.Result, error) {
+	return s.fenced(now, id, epoch, "PROGRESS", payload, "", func(tx sqlTransaction) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks SET updated_at=?
 			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running') AND lease_until>?`,
 			ms(now), id, epoch, worker, ms(now))
@@ -632,7 +632,7 @@ func (s *Store) Progress(now time.Time, id string, epoch uint64, worker string, 
 // cost is §8.5's actual: nil means the adapter reported nothing, which leaves
 // the queue's spend at the estimate rather than correcting it to zero.
 func (s *Store) Commit(now time.Time, id string, epoch uint64, worker string, result []byte, ref string, cost *int64) error {
-	return s.fenced(now, id, epoch, "COMPLETED", "", dedupe("complete", id, epoch), func(tx *sql.Tx) (sql.Result, error) {
+	return s.fenced(now, id, epoch, "COMPLETED", "", dedupe("complete", id, epoch), func(tx sqlTransaction) (sql.Result, error) {
 		r, err := tx.Exec(`UPDATE tasks
 			SET state='succeeded', finalized_at=?, result=?, result_ref=?, cost_micro=?,
 			    lease_owner=NULL, lease_node='', lease_until=NULL, reserved_json=NULL, updated_at=?
@@ -667,7 +667,7 @@ func (s *Store) Fail(now time.Time, id string, epoch uint64, worker string, werr
 		return err
 	}
 	typ := "FAILED"
-	return s.fenced(now, id, epoch, typ, "", dedupe("fail", id, epoch), func(tx *sql.Tx) (sql.Result, error) {
+	return s.fenced(now, id, epoch, typ, "", dedupe("fail", id, epoch), func(tx sqlTransaction) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks
 			SET state        = CASE WHEN ?1 AND attempt < max_attempts THEN 'pending' ELSE 'failed' END,
 			    not_before   = CASE WHEN ?1 AND attempt < max_attempts THEN ?2 + ?3 END,
@@ -994,7 +994,7 @@ func (s *Store) HoldEligible(now time.Time, id string, werr *fabricv0.Error) err
 // by the agentd requestID survives the epoch change, where fabric's own
 // per-attempt keys would not.
 func (s *Store) AppendRunEvent(now time.Time, id string, epoch uint64, worker, typ, payload, dedupeKey string) error {
-	return s.fenced(now, id, epoch, typ, payload, dedupeKey, func(tx *sql.Tx) (sql.Result, error) {
+	return s.fenced(now, id, epoch, typ, payload, dedupeKey, func(tx sqlTransaction) (sql.Result, error) {
 		return tx.Exec(`UPDATE tasks SET updated_at=?
 			WHERE task_id=? AND lease_epoch=? AND lease_owner=? AND state IN ('leased','running') AND lease_until>?`,
 			ms(now), id, epoch, worker, ms(now))
@@ -1241,7 +1241,7 @@ func (s *Store) Pick(skip map[string]bool) (string, error) {
 // GiB when batch starves agents off the GPU; that is dominant-resource fairness
 // with no new column.
 func (s *Store) Promote(queue string, cost float64) error {
-	_, err := s.w.Exec(`UPDATE queues SET pass = pass + (?*?)/weight WHERE queue_id=?`, float64(stride), cost, queue)
+	_, err := s.exec(`UPDATE queues SET pass = pass + (?*?)/weight WHERE queue_id=?`, float64(stride), cost, queue)
 	return err
 }
 
@@ -1461,7 +1461,7 @@ func (s *Store) SpendTask(now time.Time, id string) (ok bool, retryAfter time.Du
 // spendTx updates one queue inside the caller's write transaction and returns
 // the identity of the budget window that received the charge. A queue without
 // a budget has no window identity and is always accepted.
-func spendTx(tx *sql.Tx, now time.Time, queue string, micro int64) (ok bool, retryAfter time.Duration, windowStart sql.NullInt64, err error) {
+func spendTx(tx sqlTransaction, now time.Time, queue string, micro int64) (ok bool, retryAfter time.Duration, windowStart sql.NullInt64, err error) {
 	if micro < 0 {
 		return false, 0, windowStart, errors.New("fabric/store: budget spend cannot be negative")
 	}
@@ -1538,7 +1538,7 @@ func budgetRetryAfter(nowMS, startedMS, windowMS int64) time.Duration {
 // same budget window. The CASE orders subtraction before addition and checks
 // the remaining headroom, so two valid int64 operands cannot make SQLite
 // promote an overflowing sum to REAL and poison the integer counter.
-func correctCostTx(tx *sql.Tx, id string, cost int64) error {
+func correctCostTx(tx sqlTransaction, id string, cost int64) error {
 	if cost < 0 {
 		return errors.New("fabric/store: actual task cost cannot be negative")
 	}
@@ -1588,7 +1588,7 @@ func (s *Store) Refund(queue string, micro int64) error {
 	if micro == 0 {
 		return nil
 	}
-	_, err := s.w.Exec(`UPDATE queues SET spent_micro=MAX(0, spent_micro-?) WHERE queue_id=?`, micro, queue)
+	_, err := s.exec(`UPDATE queues SET spent_micro=MAX(0, spent_micro-?) WHERE queue_id=?`, micro, queue)
 	return err
 }
 
@@ -1735,7 +1735,7 @@ func (s *Store) list(where string, args ...any) ([]*Task, error) {
 // transaction, and turns "not exactly one row" into ErrLeaseLost. Nothing else
 // in this package decides what the fence means.
 func (s *Store) fenced(now time.Time, id string, epoch uint64, evType, payload, dedupeKey string,
-	stmt func(*sql.Tx) (sql.Result, error)) error {
+	stmt func(sqlTransaction) (sql.Result, error)) error {
 	tx, err := s.begin()
 	if err != nil {
 		return err

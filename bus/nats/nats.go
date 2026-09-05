@@ -53,9 +53,14 @@ const (
 // thing and the two could disagree (§9.3's topology is "one embedded server,
 // everyone else dials it").
 type Config struct {
-	URL   string // "nats://100.108.6.13:4222"; empty starts an embedded server
-	Cell  string // "home"
-	Creds string // §9.4 nkey credentials file; empty = no client auth
+	// ProvisionStorage is for an explicitly authorized external coordinator,
+	// never inferred from worker connection order. DurableReplicas=3 selects
+	// protected storage; existing incompatible buckets are refused, not changed.
+	ProvisionStorage bool
+	DurableReplicas  int
+	URL              string // "nats://100.108.6.13:4222"; empty starts an embedded server
+	Cell             string // "home"
+	Creds            string // §9.4 nkey credentials file; empty = no client auth
 
 	// Host, Port and StoreDir configure the embedded server and are ignored
 	// when URL is set. Port 0 means §9.3's 4222; -1 asks the OS for a free one,
@@ -124,10 +129,12 @@ func (sa *ServerAuth) apply(o *natsserver.Options) error {
 
 // Bus is the §9.1 Bus and, for the CAS half, bus.KV.
 type Bus struct {
-	nc   *natsgo.Conn
-	js   jetstream.JetStream
-	srv  *natsserver.Server // nil unless embedded
-	cell string
+	provisionStorage bool
+	durableReplicas  int
+	nc               *natsgo.Conn
+	js               jetstream.JetStream
+	srv              *natsserver.Server // nil unless embedded
+	cell             string
 
 	workers jetstream.KeyValue
 	cells   jetstream.KeyValue
@@ -154,7 +161,13 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	if cfg.Cell == "" {
 		cfg.Cell = "home"
 	}
-	b := &Bus{cell: cfg.Cell, streams: map[string]jetstream.Stream{}}
+	if cfg.DurableReplicas != 0 && cfg.DurableReplicas != 3 {
+		return nil, errors.New("fabric/bus/nats: protected storage requires three replicas")
+	}
+	if cfg.DurableReplicas == 3 && cfg.URL == "" {
+		return nil, errors.New("fabric/bus/nats: protected storage requires an independent NATS cluster")
+	}
+	b := &Bus{cell: cfg.Cell, streams: map[string]jetstream.Stream{}, provisionStorage: cfg.ProvisionStorage, durableReplicas: cfg.DurableReplicas}
 
 	url := cfg.URL
 	if url == "" {
@@ -243,7 +256,7 @@ func Open(ctx context.Context, cfg Config) (*Bus, error) {
 	// every stream in the account — including the FABRIC_CELLS bucket whose
 	// epoch Invariant XV's fence is built on. Made here, the worker only ever
 	// binds it and needs no such verb.
-	if b.srv != nil {
+	if b.srv != nil || b.provisionStorage || b.durableReplicas == 3 {
 		if _, err := b.objectStore(ctx); err != nil {
 			b.Close()
 			return nil, fmt.Errorf("fabric/bus/nats: %s: %w", objectsBucket, err)
@@ -296,6 +309,20 @@ func privateInboxPrefix(credsPath string) (string, error) {
 // openKV creates the bucket when this process is the embedded server and binds
 // it otherwise.
 func (b *Bus) openKV(ctx context.Context, cfg jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
+	if b.durableReplicas == 3 {
+		cfg.Replicas = 3
+		kv, err := b.js.KeyValue(ctx, cfg.Bucket)
+		if errors.Is(err, jetstream.ErrBucketNotFound) && b.provisionStorage {
+			return b.js.CreateKeyValue(ctx, cfg)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := b.validateReplicatedStream(ctx, "KV_"+cfg.Bucket, false); err != nil {
+			return nil, err
+		}
+		return kv, nil
+	}
 	if b.srv == nil {
 		return b.js.KeyValue(ctx, cfg.Bucket)
 	}
@@ -1005,6 +1032,11 @@ func isWrongRevision(err error) bool {
 // ---- objects (FABRIC_OBJECTS) --------------------------------------------
 
 func (b *Bus) PutObject(ctx context.Context, name string, r io.Reader) error {
+	if b.durableReplicas == 3 {
+		if err := b.validateReplicatedStream(ctx, "OBJ_"+objectsBucket, true); err != nil {
+			return err
+		}
+	}
 	os, err := b.objectStore(ctx)
 	if err != nil {
 		return err
@@ -1037,6 +1069,20 @@ func (b *Bus) objectStore(ctx context.Context) (jetstream.ObjectStore, error) {
 	// succeeds either way — it cost a worker the $JS.API.STREAM.CREATE verb,
 	// account-wide, to do what a bind does.
 	open := b.js.ObjectStore
+	if b.durableReplicas == 3 {
+		os, err := open(ctx, objectsBucket)
+		if errors.Is(err, jetstream.ErrBucketNotFound) && b.provisionStorage {
+			os, err = b.js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: objectsBucket, Storage: jetstream.FileStorage, Replicas: 3})
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := b.validateReplicatedStream(ctx, "OBJ_"+objectsBucket, true); err != nil {
+			return nil, err
+		}
+		b.objects = os
+		return os, nil
+	}
 	if b.srv != nil {
 		open = func(ctx context.Context, _ string) (jetstream.ObjectStore, error) {
 			return b.js.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: objectsBucket})

@@ -3,10 +3,12 @@ package agentd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/phenomenon0/agentd/facade"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/worker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -33,6 +35,21 @@ func TestCompletionFromProtoPreservesToolCall(t *testing.T) {
 	}
 	if out.Usage.TotalTokens != 14 {
 		t.Fatalf("usage changed: %#v", out.Usage)
+	}
+}
+
+func TestFabricCompleterPreservesDependencySuspension(t *testing.T) {
+	original := delegateBytesWithAttrs
+	defer func() { delegateBytesWithAttrs = original }()
+	delegateBytesWithAttrs = func(context.Context, string, []byte, string, map[string]string) ([]byte, error) {
+		return nil, worker.ErrDependencyWaiting
+	}
+	_, err := newFabricCompleter("qwen").CompletionWithTools(context.Background(), nil, nil)
+	if !errors.Is(err, facade.ErrSuspended) {
+		t.Fatalf("dependency wait does not reach agentd suspension boundary: %v", err)
+	}
+	if !errors.Is(err, worker.ErrDependencyWaiting) {
+		t.Fatalf("dependency wait lost worker sentinel: %v", err)
 	}
 }
 

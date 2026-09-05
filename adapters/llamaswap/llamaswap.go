@@ -13,11 +13,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +61,11 @@ const (
 	// worst swap or every cold placement fails instead of being slow.
 	callTimeout = 10 * time.Minute
 
+	// unloadTimeout bounds the backend-specific graceful stop. The adapter
+	// never calls llama-swap's all-model endpoint: only an idle, unpinned model
+	// selected by the local broker may be unloaded.
+	unloadTimeout = 30 * time.Second
+
 	// kvBytesPerToken is §8.2's "KV estimate", one number for every model.
 	// llama.cpp's real figure is 2·n_layer·n_kv_head·head_dim·bytes_per_element
 	// and none of those are in llama-swap's config — they are in the GGUF
@@ -83,12 +91,29 @@ type adapter struct {
 	// fabric.ProvideAll against a live fabric cannot be made to fail.
 	publish func() error
 
-	mu     sync.Mutex
-	loaded map[string]bool
+	mu sync.Mutex
+	// backendMu serializes requests that may cause llama-swap to replace a
+	// process. llama-swap starts/swaps on the OpenAI request itself, so the
+	// request must remain inside this critical section; there is no separate
+	// portable "load" API to lock around.
+	backendMu *sync.Mutex
+	loaded    map[string]bool
 	// fails counts consecutive probe failures. A stale `loaded` is worth +50 in
 	// §8's score, so re-advertising the last good snapshot while llama-swap is
 	// down aims every llm.generate on the fabric at a model that is not there.
 	fails int
+}
+
+var backendLocks sync.Map // canonical backend URL -> *sync.Mutex
+
+func backendLock(rawURL string) *sync.Mutex {
+	key := strings.TrimRight(rawURL, "/")
+	if existing, ok := backendLocks.Load(key); ok {
+		return existing.(*sync.Mutex)
+	}
+	created := &sync.Mutex{}
+	actual, _ := backendLocks.LoadOrStore(key, created)
+	return actual.(*sync.Mutex)
 }
 
 // probeGiveUp is how many consecutive failed probes make the advert drop back
@@ -152,7 +177,7 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 		return nil, err
 	}
 	a := &adapter{
-		cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}, log: cfg.Log,
+		cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}, log: cfg.Log, backendMu: backendLock(cfg.URL),
 		vram: map[string]int64{}, loaded: map[string]bool{},
 	}
 	a.publish = a.provide
@@ -172,6 +197,18 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 	}
 	if len(a.models) == 0 {
 		return nil, fmt.Errorf("fabric/llamaswap: %s names no model this node can serve", cfg.ConfigPath)
+	}
+	if cfg.Broker != nil {
+		// A device ledger is host-wide, while /running is backend-scoped. Bind
+		// this adapter to one canonical URL so another backend cannot erase this
+		// backend's occupancy with a partial observation. Multiple adapters for
+		// the same llama-swap URL remain valid and share broker serialization.
+		if err := cfg.Broker.BindResidentAuthority(cfg.Device, strings.TrimRight(cfg.URL, "/")); err != nil {
+			return nil, fmt.Errorf("fabric/llamaswap: broker device %s authority: %w", cfg.Device, err)
+		}
+		if err := cfg.Broker.RequireReconcile(cfg.Device, true); err != nil {
+			return nil, fmt.Errorf("fabric/llamaswap: broker device %s: %w", cfg.Device, err)
+		}
 	}
 	return a, nil
 }
@@ -280,57 +317,50 @@ func (a *adapter) tick(ctx context.Context, pending bool) bool {
 
 // running is llama-swap's GET /running.
 type running struct {
-	Running []struct {
-		Model string `json:"model"`
-		State string `json:"state"`
-	} `json:"running"`
+	Running []runningModel `json:"running"`
+}
+
+type runningModel struct {
+	Model string `json:"model"`
+	State string `json:"state"`
 }
 
 // refresh reads which models are resident and reports whether that changed.
 // The bool is meaningful even when the error is non-nil: a probe that keeps
 // failing eventually changes the advert, by giving up on the last snapshot.
 func (a *adapter) refresh(ctx context.Context) (bool, error) {
+	if a.backendMu == nil {
+		a.backendMu = backendLock(a.cfg.URL)
+	}
+	a.backendMu.Lock()
+	defer a.backendMu.Unlock()
+	return a.refreshLocked(ctx)
+}
+
+func (a *adapter) refreshLocked(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.URL+"/running", nil)
+	running, err := a.fetchRunning(ctx)
 	if err != nil {
+		if a.cfg.Broker != nil {
+			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
+		}
 		return a.probeFailed(), err
 	}
-	resp, err := a.http.Do(req)
+	residents, err := a.residents(running)
 	if err != nil {
-		return a.probeFailed(), err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return a.probeFailed(), fmt.Errorf("GET /running: %s", resp.Status)
-	}
-	var r running
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		if a.cfg.Broker != nil {
+			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
+		}
 		return a.probeFailed(), err
 	}
 	if a.cfg.Broker != nil {
-		residents := make([]resourcebroker.Resident, 0, len(r.Running))
-		for _, row := range r.Running {
-			if row.State != "" && row.State != "ready" {
-				continue
-			}
-			if bytes := a.vram[row.Model]; bytes > 0 {
-				residents = append(residents, resourcebroker.Resident{Model: row.Model, Bytes: bytes})
-			}
-		}
 		if err := a.cfg.Broker.ReconcileResidentSet(a.cfg.Device, residents); err != nil {
+			_ = a.cfg.Broker.MarkUncertain(a.cfg.Device)
 			return false, fmt.Errorf("host resource reconcile: %w", err)
 		}
 	}
-	now := map[string]bool{}
-	for _, e := range r.Running {
-		// "ready" is the only state that has answered a request; a model that
-		// is still loading is not residency the score should credit, because a
-		// task placed on it waits for the same load a swap would have cost.
-		if e.State == "ready" {
-			now[e.Model] = true
-		}
-	}
+	now := readyModels(running)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	changed := len(now) != len(a.loaded)
@@ -342,6 +372,72 @@ func (a *adapter) refresh(ctx context.Context) (bool, error) {
 	a.loaded = now
 	a.fails = 0
 	return changed, nil
+}
+
+func (a *adapter) fetchRunning(ctx context.Context) ([]runningModel, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.URL+"/running", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET /running: %s", resp.Status)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	payload, ok := raw["running"]
+	if !ok {
+		return nil, fmt.Errorf("GET /running: response has no running field")
+	}
+	if strings.TrimSpace(string(payload)) == "null" {
+		return nil, nil
+	}
+	var models []runningModel
+	if err := json.Unmarshal(payload, &models); err != nil {
+		return nil, fmt.Errorf("GET /running: invalid running field: %w", err)
+	}
+	return models, nil
+}
+
+func (a *adapter) residents(running []runningModel) ([]resourcebroker.Resident, error) {
+	residents := make([]resourcebroker.Resident, 0, len(running))
+	seen := make(map[string]bool, len(running))
+	for _, row := range running {
+		// A known model in any backend running state consumes capacity. In
+		// particular, counting only ready models would let a second grant race
+		// a model that is already starting and double-book the device.
+		bytes := a.vram[row.Model]
+		if bytes <= 0 {
+			if a.cfg.Broker != nil {
+				return nil, fmt.Errorf("llama-swap /running reports unaccounted model %q", row.Model)
+			}
+			continue
+		}
+		if !seen[row.Model] {
+			residents = append(residents, resourcebroker.Resident{Model: row.Model, Bytes: bytes})
+			seen[row.Model] = true
+		}
+	}
+	return residents, nil
+}
+
+func readyModels(running []runningModel) map[string]bool {
+	now := map[string]bool{}
+	for _, e := range running {
+		// "ready" is the only state that has answered a request; a model that
+		// is still loading is charged by the broker but not rewarded in the
+		// placement advert.
+		if e.State == "ready" {
+			now[e.Model] = true
+		}
+	}
+	return now
 }
 
 // probeFailed records one failed probe and reports whether the advert has to be
@@ -376,6 +472,66 @@ func (a *adapter) resident() string {
 	return ""
 }
 
+// observeForGrant is the backend observation used by Broker's atomic grant
+// gate. It deliberately counts known models in every running state: a model
+// that is starting already consumes device capacity, even though it is not
+// advertised as ready yet.
+func (a *adapter) observeForGrant(ctx context.Context, device string) ([]resourcebroker.Resident, error) {
+	if device != a.cfg.Device {
+		return nil, fmt.Errorf("llama-swap is configured for device %q, got %q", a.cfg.Device, device)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	running, err := a.fetchRunning(probeCtx)
+	if err != nil {
+		return nil, err
+	}
+	// The backend observation is authoritative for the advert even if a later
+	// broker admission rejects it for capacity. The broker remains the gate for
+	// grants; this keeps the published residency from going stale.
+	a.mu.Lock()
+	a.loaded = readyModels(running)
+	a.fails = 0
+	a.mu.Unlock()
+	return a.residents(running)
+}
+
+// unloadModel is the backend-specific eviction seam. llama-swap documents a
+// per-model POST endpoint; the all-model endpoint is intentionally never used
+// because it could evict a model another local lease has pinned.
+func (a *adapter) unloadModel(ctx context.Context, model string) error {
+	if model == "" {
+		return fmt.Errorf("llama-swap: empty model cannot be unloaded")
+	}
+	unloadCtx, cancel := context.WithTimeout(ctx, unloadTimeout)
+	defer cancel()
+	endpoint := a.cfg.URL + "/api/models/unload/" + url.PathEscape(model)
+	req, err := http.NewRequestWithContext(unloadCtx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("unload model %q: %w", model, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("unload model %q: %s", model, resp.Status)
+	}
+	return nil
+}
+
+func (a *adapter) acquire(ctx context.Context, req resourcebroker.AcquireRequest) (resourcebroker.AcquireResult, error) {
+	if a.cfg.Broker == nil {
+		return resourcebroker.AcquireResult{}, fmt.Errorf("resourcebroker: nil broker")
+	}
+	return a.cfg.Broker.AcquireWithEviction(ctx, req, a.observeForGrant,
+		func(ctx context.Context, _ string, model string) error {
+			return a.unloadModel(ctx, model)
+		})
+}
+
 // generate is the handler for every advertised model: one OpenAI-shaped POST
 // with the model name llama-swap knows it by.
 func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*fabricv0.GenerateReply, error) {
@@ -383,6 +539,11 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 		return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
 			Message: "llm.generate: no messages"}
 	}
+	if a.backendMu == nil {
+		a.backendMu = backendLock(a.cfg.URL)
+	}
+	a.backendMu.Lock()
+	defer a.backendMu.Unlock()
 	// The instance placement chose wins over the one the body names
 	// (Invariant XI); with no placement — a `Do`, which has neither a task row
 	// nor a reservation — the resident model is the fallback, because that is
@@ -407,7 +568,7 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 		if fabric.CallID(ctx) == "" {
 			requestID = fmt.Sprintf("llm:command:%d", time.Now().UnixNano())
 		}
-		admission, err := a.cfg.Broker.Acquire(resourcebroker.AcquireRequest{
+		admission, err := a.acquire(ctx, resourcebroker.AcquireRequest{
 			ID: requestID, Device: a.cfg.Device, Model: model, Bytes: a.vram[model], TTL: -1,
 		})
 		if err != nil {
@@ -432,7 +593,7 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	// observed set the next broker truth before releasing this active-use pin.
 	// A failed probe leaves the pending reservation conservative until expiry.
 	if a.cfg.Broker != nil {
-		if _, reconcileErr := a.refresh(context.WithoutCancel(ctx)); reconcileErr != nil {
+		if _, reconcileErr := a.refreshLocked(context.WithoutCancel(ctx)); reconcileErr != nil {
 			a.log.Warn("fabric/llamaswap: post-generation broker reconcile", "model", model, "err", reconcileErr)
 		}
 	}

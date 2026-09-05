@@ -49,7 +49,9 @@ var ErrUnauthorized = errors.New("fabric/store: unauthorized")
 // r is a read-only pool so Watch, Await and the HTTP surface never queue behind
 // the scheduler's writes.
 type Store struct {
-	w, r *sql.DB
+	w, r            *sql.DB
+	journal         *journalState
+	projectionFresh bool
 
 	// txns counts the write transactions this store has begun. It is an
 	// instrument, not bookkeeping: §5.3's whole reason for batching RENEW is
@@ -81,9 +83,9 @@ type Store struct {
 // begin starts the one writer's transaction. _txlock=immediate makes it
 // BEGIN IMMEDIATE, so it takes the write lock now rather than discovering
 // halfway through that it needs one.
-func (s *Store) begin() (*sql.Tx, error) {
+func (s *Store) begin() (*transaction, error) {
 	s.txns.Add(1)
-	return s.w.Begin()
+	return s.beginTransaction()
 }
 
 // Txns is the number of write transactions begun, for tests that assert the
@@ -124,6 +126,12 @@ func OpenReadOnly(path string) (*Store, error) {
 // Open opens (creating if needed) the coordinator database and seeds §7's four
 // queues on first use.
 func Open(path string) (*Store, error) {
+	return openStore(path, false)
+}
+
+func openStore(path string, journalOpen bool) (*Store, error) {
+	info, statErr := os.Stat(path)
+	fresh := path == ":memory:" || os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0)
 	w, err := sql.Open("sqlite", dsn(path, false))
 	if err != nil {
 		return nil, err
@@ -132,19 +140,34 @@ func Open(path string) (*Store, error) {
 	// database/sql open a second connection only converts a wait into a
 	// SQLITE_BUSY error under load.
 	w.SetMaxOpenConns(1)
-	if err := migrate(w); err != nil {
+	var protected int
+	if err := w.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='fabric_projection'`).Scan(&protected); err != nil {
 		w.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+		return nil, err
+	}
+	if protected > 0 && !journalOpen {
+		w.Close()
+		return nil, errors.New("fabric/store: journal-backed projection requires OpenJournal; local writes refused")
+	}
+	// Existing projections must be schema-checked against their journal before
+	// any migration is allowed to change operational rows.
+	if protected == 0 {
+		if err := migrate(w); err != nil {
+			w.Close()
+			return nil, fmt.Errorf("migrate: %w", err)
+		}
 	}
 	r, err := sql.Open("sqlite", dsn(path, true))
 	if err != nil {
 		w.Close()
 		return nil, err
 	}
-	s := &Store{w: w, r: r, done: make(chan struct{}), subs: map[int]chan struct{}{}}
-	if err := s.seedQueues(); err != nil {
-		s.Close()
-		return nil, err
+	s := &Store{w: w, r: r, projectionFresh: fresh, done: make(chan struct{}), subs: map[int]chan struct{}{}}
+	if protected == 0 {
+		if err := s.seedQueues(); err != nil {
+			s.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -233,7 +256,7 @@ func (s *Store) seedQueues() error {
 	for _, q := range DefaultQueues {
 		// DO NOTHING, not UPSERT: an operator who retuned a weight or a budget
 		// must not have it reset by the next process start.
-		_, err := s.w.Exec(`INSERT INTO queues (queue_id, weight, max_running) VALUES (?,?,?)
+		_, err := s.exec(`INSERT INTO queues (queue_id, weight, max_running) VALUES (?,?,?)
 			ON CONFLICT(queue_id) DO NOTHING`, q.ID, q.Weight, q.MaxRunning)
 		if err != nil {
 			return err
@@ -264,7 +287,7 @@ func (s *Store) SetQueue(q Queue) error {
 	if q.Quota != nil {
 		quotaArg = quota
 	}
-	_, err = s.w.Exec(`INSERT INTO queues
+	_, err = s.exec(`INSERT INTO queues
 		  (queue_id, weight, max_running, max_pending, quota_json, budget_micro, budget_window_ms)
 		VALUES (?,?,?,?,?,?,?)
 		ON CONFLICT(queue_id) DO UPDATE SET
@@ -340,7 +363,7 @@ func (s *Store) UpsertWorker(now time.Time, ad *fabricv0.Advert) error {
 	if ad.GetDraining() {
 		draining = 1
 	}
-	_, err = s.w.Exec(`INSERT INTO workers (worker_id,node,boot_id,advert,total_json,last_heartbeat_at,draining)
+	_, err = s.exec(`INSERT INTO workers (worker_id,node,boot_id,advert,total_json,last_heartbeat_at,draining)
 		VALUES (?,?,?,?,?,?,?)
 		ON CONFLICT(worker_id) DO UPDATE SET advert=excluded.advert, total_json=excluded.total_json,
 		  last_heartbeat_at=excluded.last_heartbeat_at, draining=excluded.draining`,
@@ -371,7 +394,7 @@ func ValidateWorkerIdentity(workerID, node, bootID string) error {
 // delete or a purge in FABRIC_WORKERS — is the prompt half of §6's "a worker
 // that stops heartbeating disappears from placement in ≤15 s".
 func (s *Store) DeleteWorker(id string) error {
-	_, err := s.w.Exec(`DELETE FROM workers WHERE worker_id=?`, id)
+	_, err := s.exec(`DELETE FROM workers WHERE worker_id=?`, id)
 	return err
 }
 
@@ -383,7 +406,7 @@ func (s *Store) DeleteWorker(id string) error {
 // filter all of them forever. §5.2 makes workers durability class C: rebuilt
 // from heartbeats, so nothing is lost by forgetting one.
 func (s *Store) PruneWorkers(before time.Time) (int64, error) {
-	r, err := s.w.Exec(`DELETE FROM workers WHERE last_heartbeat_at < ?`, ms(before))
+	r, err := s.exec(`DELETE FROM workers WHERE last_heartbeat_at < ?`, ms(before))
 	if err != nil {
 		return 0, err
 	}

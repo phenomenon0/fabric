@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -86,6 +87,28 @@ func TestDelegateCreatesDedupedConstrainedChild(t *testing.T) {
 	}
 	if again.GetChildTaskId() != first.GetChildTaskId() {
 		t.Fatalf("dedupe child = %q, first = %q", again.GetChildTaskId(), first.GetChildTaskId())
+	}
+	// The child binding is durable: removing the child capability from the live
+	// advert must not make a replay of the pending child depend on placement.
+	if err := st.UpsertWorker(now, &fabricv0.Advert{
+		WorkerId: workerID, Node: "omen", BootId: "boot",
+		Total: &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 4}},
+		Free:  &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 4}},
+		Caps:  []*fabricv0.Capability{parentCap},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var providerGone fabricv0.DelegateReply
+	if err := c.delegate(msg, &providerGone); err != nil {
+		t.Fatalf("replay with child provider gone: %v", err)
+	}
+	if providerGone.GetChildTaskId() != first.GetChildTaskId() {
+		t.Fatalf("provider-gone child = %q, first = %q", providerGone.GetChildTaskId(), first.GetChildTaskId())
+	}
+	conflict := proto.Clone(msg).(*fabricv0.Delegate)
+	conflict.Request = []byte("different child request")
+	if err := c.delegate(conflict, &fabricv0.DelegateReply{}); !errors.Is(err, store.ErrDependencyConflict) {
+		t.Fatalf("digest mismatch = %v, want dependency conflict", err)
 	}
 	badToken := proto.Clone(msg).(*fabricv0.Delegate)
 	badToken.RunToken = "not-the-parent-run"
