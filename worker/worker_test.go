@@ -119,22 +119,96 @@ func TestDelegateWaitWithoutContinuationContractIsRefused(t *testing.T) {
 		t.Fatalf("assign refused: %v", ack.GetError())
 	}
 	h.waitDone()
-	if err := <-outcome; err == nil || Code(err) != "SCHEMA_MISMATCH" {
-		t.Fatalf("delegate wait error = %v, want a SCHEMA_MISMATCH continuation refusal", err)
+	if err := <-outcome; err == nil || Code(err) != "DEPENDENCY_UNSUPPORTED" {
+		t.Fatalf("delegate wait error = %v, want a DEPENDENCY_UNSUPPORTED continuation refusal", err)
 	}
 	if n := delegated.Load(); n != 1 {
 		t.Fatalf("delegate round trips = %d, want exactly 1: the refused wait must not poll", n)
 	}
 	select {
 	case c := <-h.completes:
-		if got := c.GetError().GetCode(); got != "SCHEMA_MISMATCH" {
-			t.Fatalf("complete error = %q, want SCHEMA_MISMATCH", got)
+		if got := c.GetError().GetCode(); got != "DEPENDENCY_UNSUPPORTED" {
+			t.Fatalf("complete error = %q, want DEPENDENCY_UNSUPPORTED", got)
 		}
 		if msg := c.GetError().GetMessage(); !strings.Contains(msg, "continuation contract") || !strings.Contains(msg, "child-7") {
 			t.Fatalf("complete message = %q, want it to name the continuation gap and the child", msg)
 		}
 	default:
 		t.Fatal("no Complete was reported for the refused attempt")
+	}
+}
+
+// TestParkRefusalIsDistinctFromSchemaMismatch pins FNDW3-01 end to end at the
+// worker boundary: a dependency-park refusal (pending delegated child, no
+// continuation contract) carries DEPENDENCY_UNSUPPORTED on the Complete this
+// worker reports, while a genuine request-vs-capability violation on the same
+// worker API still carries SCHEMA_MISMATCH. Existing consumers read
+// SCHEMA_MISMATCH as a capability-contract mismatch and attribute placement
+// evidence from it, so the two must never share a code.
+func TestParkRefusalIsDistinctFromSchemaMismatch(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	if _, err := h.b.Subscribe(bus.SubjDelegate("home", h.w.ID()), "coordinator", func(m bus.Msg) {
+		rep, err := proto.Marshal(&fabricv0.DelegateReply{ChildTaskId: "child-9"})
+		if err != nil {
+			t.Errorf("marshal delegate reply: %v", err)
+			return
+		}
+		m.Reply(rep)
+	}); err != nil {
+		t.Fatalf("subscribe delegate: %v", err)
+	}
+	if err := h.w.Register(&fabricv0.Capability{Name: "pipeline.run", Requires: &fabricv0.Resources{Units: oneCPU}}, func(ctx context.Context, req []byte) ([]byte, error) {
+		switch string(req) {
+		case "schema":
+			// A real schema violation on the same API: the delegated request
+			// exceeds the inline delegation limit.
+			_, err := DelegateBytes(ctx, "llm.generate", bytes.Repeat([]byte("x"), object.MaxInline+1), "turn-1")
+			return nil, err
+		default:
+			// A pending delegated child under a non-resumable handler: the park
+			// refusal.
+			_, err := DelegateBytes(ctx, "llm.generate", req, "turn-1")
+			return nil, err
+		}
+	}); err != nil {
+		t.Fatalf("register pipeline.run: %v", err)
+	}
+	wantCode := map[string]string{"P-schema": "SCHEMA_MISMATCH", "P-park": "DEPENDENCY_UNSUPPORTED"}
+	for task, code := range wantCode {
+		payload := "park"
+		if code == "SCHEMA_MISMATCH" {
+			payload = "schema"
+		}
+		b, err := proto.Marshal(&fabricv0.Assign{
+			TaskId: task, Epoch: 1, CoordEpoch: 0,
+			LeaseMs:  uint64(time.Hour / time.Millisecond),
+			RunToken: "tok-" + task,
+			Task:     &fabricv0.Envelope{Id: task, Capability: "pipeline.run", Payload: []byte(payload)},
+			Reserve:  &fabricv0.Resources{Units: oneCPU},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, err := h.b.Request(context.Background(), bus.SubjAssign("home", h.w.ID()), b, time.Second)
+		if err != nil {
+			t.Fatalf("assign %s: %v", task, err)
+		}
+		var ack fabricv0.AssignAck
+		if err := proto.Unmarshal(rb, &ack); err != nil {
+			t.Fatalf("ack %s: %v", task, err)
+		}
+		if !ack.GetAccepted() {
+			t.Fatalf("assign %s refused: %v", task, ack.GetError())
+		}
+		h.waitDone()
+		select {
+		case c := <-h.completes:
+			if got := c.GetError().GetCode(); got != code {
+				t.Fatalf("%s complete error = %q, want %q", task, got, code)
+			}
+		default:
+			t.Fatalf("no Complete was reported for %s", task)
+		}
 	}
 }
 
@@ -148,7 +222,11 @@ func TestDelegateWaitWithoutContinuationContractIsRefused(t *testing.T) {
 // for an attempt that did not run to completion.
 func TestDependencyParkFailureReportsAttemptLossNotAComplete(t *testing.T) {
 	h := newHarness(t, oneCPU)
-	if err := h.w.Register(&fabricv0.Capability{Name: "agent.run", Requires: &fabricv0.Resources{Units: oneCPU}}, func(ctx context.Context, _ []byte) ([]byte, error) {
+	// The capability is explicitly resumable (the typed continuation marker
+	// agentd declares for agent.run): the worker gate is the marker, not the
+	// capability name, so parking is allowed and the failure below is a failed
+	// deferred park, not a refusal.
+	if err := h.w.Register(&fabricv0.Capability{Name: "agent.run", Resumable: true, Requires: &fabricv0.Resources{Units: oneCPU}}, func(ctx context.Context, _ []byte) ([]byte, error) {
 		// The handler unwinds through ErrDependencyWaiting; the deferred park
 		// after it will fail because nothing answers the Block subject.
 		return nil, RequireDependency(ctx, "child-1")

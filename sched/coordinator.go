@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/apierror"
 	"github.com/phenomenon0/fabric/internal/capcontract"
 	"github.com/phenomenon0/fabric/internal/protocol"
 	"github.com/phenomenon0/fabric/object"
@@ -423,6 +424,18 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 	if err := c.admit(now); err != nil {
 		fail("admit", err)
 	}
+	// §5 owned-descendant cancellation: run after admit (which expires
+	// deadlines) and before placement, so a parent cancelled by an operator or
+	// expired by its deadline cascades to its unreferenced children before a
+	// new cycle could re-lease them. It is idempotent, which is also what
+	// repairs a crash between a user Cancel and the rest of its cascade: the
+	// next cycle finds the cancelled parent's unreferenced child and cancels
+	// it, with no double cancel.
+	if cascaded, err := c.st.CascadeCanceledOwners(now); err != nil {
+		fail("cascade owned descendants", err)
+	} else if len(cascaded) > 0 {
+		c.log.Info("fabric/sched: cancelled orphaned children of cancelled parents", "n", len(cascaded))
+	}
 	if err := c.place(ctx, now); err != nil {
 		fail("place", err)
 	}
@@ -614,14 +627,12 @@ var errUnauthorized = errors.New("fabric/sched: task-op subject worker does not 
 
 var errDelegateSchema = errors.New("fabric/sched: invalid delegated task request")
 
-// checkpointedCapabilities is deliberately narrow until Capability grows a
-// typed continuation contract. Delegates alone authorizes creating a child;
-// it does not promise that the parent handler can reconstruct its state after
-// yielding. agent.run is the only adapter that currently has that journaled
-// replay implementation.
-var checkpointedCapabilities = map[string]bool{"agent.run": true}
-
-var errDependencyUnsupported = errors.New("fabric/sched: capability does not support checkpointed dependency continuation")
+// errDependencyUnsupported is what a parent gets when it tries to park on a
+// delegated child without the typed continuation marker (Capability.Resumable).
+// Delegates alone authorizes creating a child; it does not promise that the
+// parent handler can reconstruct its state after yielding. Only a resumable
+// handler may checkpoint and release its reservation to a child.
+var errDependencyUnsupported = errors.New("fabric/sched: capability is not resumable; checkpointed dependency continuation unsupported")
 
 // unauthorizedPayload is the Tier 1 denial's context in the journal row's
 // payload_json: the worker the subject named, the worker_id the body claimed,
@@ -767,7 +778,12 @@ func (c *Coordinator) wireError(err error) *fabricv0.Error {
 	case errors.Is(err, errDelegateSchema):
 		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
 	case errors.Is(err, errDependencyUnsupported):
-		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
+		// A dependency-park refusal is a runtime continuation-state outcome,
+		// not a capability-contract mismatch: it must not ride SCHEMA_MISMATCH,
+		// which placement/evidence consumers read as a worker/capability
+		// contract disagreement (FNDW3-01). DEPENDENCY_UNSUPPORTED is
+		// non-retryable — re-parking the same handler refuses the same way.
+		return &fabricv0.Error{Code: apierror.ErrDependencyUnsupported.Code, Message: err.Error()}
 	case errors.Is(err, store.ErrDependencyNotFound):
 		return &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: err.Error()}
 	case errors.Is(err, store.ErrDependencyConflict):
@@ -862,7 +878,9 @@ func (c *Coordinator) dependencyEligible(parentID, childID string) error {
 	if err != nil {
 		return err
 	}
-	if !checkpointedCapabilities[parent.Capability] {
+	// The typed continuation marker, not a capability name: the live advert
+	// proves the currently running handler still declares itself resumable.
+	if !capability.GetResumable() {
 		return errDependencyUnsupported
 	}
 	if !delegatesTo(capability, dep.Capability) {
@@ -954,9 +972,8 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 			return &store.DependencyConflict{ParentID: parent.ID, Semantic: msg.GetSemanticKey(),
 				ChildID: child.ID, Existing: got, Requested: digest}
 		}
-		if _, err := c.st.BindDependency(c.now(), store.Dependency{ParentID: parent.ID,
-			Semantic: msg.GetSemanticKey(), ChildID: child.ID, Capability: child.Capability,
-			Digest: digest, AttrsJSON: canonicalAttrs(child.Attrs)}); err != nil {
+		if _, err := c.st.BindDependency(c.now(), delegateBinding(parent, msg.GetSemanticKey(),
+			child.ID, child.Capability, digest, child.Attrs)); err != nil {
 			return err
 		}
 		fillDelegatedTaskReply(reply, child)
@@ -1001,9 +1018,8 @@ func (c *Coordinator) delegate(msg *fabricv0.Delegate, reply *fabricv0.DelegateR
 	if err != nil {
 		return err
 	}
-	if _, err := c.st.BindDependency(c.now(), store.Dependency{ParentID: parent.ID,
-		Semantic: msg.GetSemanticKey(), ChildID: child.ID, Capability: child.Capability,
-		Digest: digest, AttrsJSON: canonicalAttrs(child.Attrs)}); err != nil {
+	if _, err := c.st.BindDependency(c.now(), delegateBinding(parent, msg.GetSemanticKey(),
+		child.ID, child.Capability, digest, child.Attrs)); err != nil {
 		return err
 	}
 	fillDelegatedTaskReply(reply, child)
@@ -1038,6 +1054,24 @@ func canonicalAttrs(attrs map[string]string) string {
 		return "{}"
 	}
 	return string(b)
+}
+
+// delegateBinding builds the durable parent→child binding for a delegated
+// child with the §5 ownership semantics derived from the parent task's
+// cancellation policy. An 'owned_descendants' parent owns the children it
+// creates and records cancel_when_unreferenced, so a user cancel of the parent
+// cascades to an unreferenced child; a 'detach' parent records leave_running
+// and its cancel never touches the child (the pre-ownership behaviour). The
+// binding is immutable, so the decision is frozen at creation and replayed
+// identically after a crash.
+func delegateBinding(parent *store.Task, semantic, childID, capability, digest string, attrs map[string]string) store.Dependency {
+	d := store.Dependency{ParentID: parent.ID, Semantic: semantic, ChildID: childID,
+		Capability: capability, Digest: digest, AttrsJSON: canonicalAttrs(attrs),
+		Ownership: store.BindingOwnershipOwned, CancelPolicy: store.BindingLeaveRunning}
+	if parent.CancellationPolicy == store.TaskPolicyOwnedDescendants {
+		d.CancelPolicy = store.BindingCancelWhenUnreferenced
+	}
+	return d
 }
 
 // leasedCapability finds the exact advertised parent instance which the task

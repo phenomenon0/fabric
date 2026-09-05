@@ -26,6 +26,33 @@ var (
 	ErrDependencyNotFound = errors.New("fabric/store: delegated dependency not found")
 )
 
+// §5 owned-descendant cancellation vocabulary (contract draft Task and
+// SemanticChildBinding). TaskPolicyDetach and TaskPolicyOwnedDescendants are
+// what tasks.cancellation_policy stores; the binding columns use the other
+// four.
+const (
+	// TaskPolicyDetach leaves a task's delegated children running when the
+	// task is cancelled: the cancelled parent's wait ends, the child runs on.
+	// This is the default and the pre-ownership behaviour.
+	TaskPolicyDetach = "detach"
+	// TaskPolicyOwnedDescendants makes a task own the children it delegated:
+	// when the task is cancelled and a child has no other live parent, the
+	// child is cancelled too.
+	TaskPolicyOwnedDescendants = "owned_descendants"
+
+	// BindingOwnershipOwned marks the binding whose parent created/owns the
+	// child (the only producer today). BindingOwnershipShared is what a second
+	// parent binding an existing child will record.
+	BindingOwnershipOwned  = "owned"
+	BindingOwnershipShared = "shared"
+
+	// BindingCancelWhenUnreferenced cancels the child when its parent is
+	// cancelled and no other live parent depends on it.
+	BindingCancelWhenUnreferenced = "cancel_when_unreferenced"
+	// BindingLeaveRunning leaves the child running under the same conditions.
+	BindingLeaveRunning = "leave_running"
+)
+
 // DependencyConflict carries the stable identity and both digests for an
 // operator-facing diagnostic while retaining errors.Is(err, ErrDependencyConflict).
 type DependencyConflict struct {
@@ -46,14 +73,37 @@ func (e *DependencyConflict) Unwrap() error { return ErrDependencyConflict }
 // Dependency is the immutable binding between one parent semantic operation
 // and one child task. AttrsJSON is canonical JSON supplied by the coordinator;
 // it is retained for audit and should not be reconstructed from live adverts.
+// Ownership and CancelPolicy are §5's binding semantics: Ownership records
+// whether this parent owns the child or shares it, CancelPolicy decides what
+// happens to the child when this parent's cancellation leaves it unreferenced.
 type Dependency struct {
-	ParentID   string
-	Semantic   string
-	ChildID    string
-	Capability string
-	Digest     string
-	AttrsJSON  string
-	CreatedAt  time.Time
+	ParentID     string
+	Semantic     string
+	ChildID      string
+	Capability   string
+	Digest       string
+	AttrsJSON    string
+	Ownership    string
+	CancelPolicy string
+	CreatedAt    time.Time
+}
+
+// depCols is the SELECT column list every dependency read shares; keep it in
+// sync with the scans below and with BindDependency's INSERT.
+const depCols = `parent_task_id, semantic_key, child_task_id, capability, request_digest,
+	attrs_json, ownership, cancel_policy, created_at`
+
+// normalizeDependency fills the default binding semantics for callers that
+// predate §5 ownership: pre-ownership bindings own their child and leave it
+// running, which is exactly the pre-ownership cancellation behaviour.
+func normalizeDependency(d Dependency) Dependency {
+	if d.Ownership == "" {
+		d.Ownership = BindingOwnershipOwned
+	}
+	if d.CancelPolicy == "" {
+		d.CancelPolicy = BindingLeaveRunning
+	}
+	return d
 }
 
 // LookupDependency reads the durable binding before provider discovery.  A
@@ -63,10 +113,10 @@ type Dependency struct {
 func (s *Store) LookupDependency(parent, semantic string) (Dependency, bool, error) {
 	var d Dependency
 	var created int64
-	err := s.r.QueryRow(`SELECT parent_task_id, semantic_key, child_task_id,
-		capability, request_digest, attrs_json, created_at
+	err := s.r.QueryRow(`SELECT `+depCols+`
 		FROM task_dependencies WHERE parent_task_id=? AND semantic_key=?`, parent, semantic).
-		Scan(&d.ParentID, &d.Semantic, &d.ChildID, &d.Capability, &d.Digest, &d.AttrsJSON, &created)
+		Scan(&d.ParentID, &d.Semantic, &d.ChildID, &d.Capability, &d.Digest, &d.AttrsJSON,
+			&d.Ownership, &d.CancelPolicy, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Dependency{}, false, nil
 	}
@@ -100,6 +150,7 @@ func (s *Store) BindDependency(now time.Time, d Dependency) (Dependency, error) 
 	if d.ParentID == "" || d.Semantic == "" || d.ChildID == "" || d.Capability == "" || d.Digest == "" {
 		return Dependency{}, errors.New("fabric/store: incomplete dependency binding")
 	}
+	d = normalizeDependency(d)
 	if d.AttrsJSON == "" {
 		d.AttrsJSON = "{}"
 	}
@@ -110,14 +161,14 @@ func (s *Store) BindDependency(now time.Time, d Dependency) (Dependency, error) 
 	defer tx.Rollback()
 	var existing Dependency
 	var created int64
-	err = tx.QueryRow(`SELECT parent_task_id, semantic_key, child_task_id,
-		capability, request_digest, attrs_json, created_at
+	err = tx.QueryRow(`SELECT `+depCols+`
 		FROM task_dependencies WHERE parent_task_id=? AND semantic_key=?`, d.ParentID, d.Semantic).
 		Scan(&existing.ParentID, &existing.Semantic, &existing.ChildID, &existing.Capability,
-			&existing.Digest, &existing.AttrsJSON, &created)
+			&existing.Digest, &existing.AttrsJSON, &existing.Ownership, &existing.CancelPolicy, &created)
 	if err == nil {
 		existing.CreatedAt = time.UnixMilli(created)
-		if existing.ChildID != d.ChildID || existing.Digest != d.Digest || existing.Capability != d.Capability || existing.AttrsJSON != d.AttrsJSON {
+		if existing.ChildID != d.ChildID || existing.Digest != d.Digest || existing.Capability != d.Capability ||
+			existing.AttrsJSON != d.AttrsJSON || existing.Ownership != d.Ownership || existing.CancelPolicy != d.CancelPolicy {
 			return Dependency{}, &DependencyConflict{ParentID: d.ParentID, Semantic: d.Semantic,
 				ChildID: existing.ChildID, Existing: existing.Digest, Requested: d.Digest}
 		}
@@ -130,8 +181,10 @@ func (s *Store) BindDependency(now time.Time, d Dependency) (Dependency, error) 
 		return Dependency{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO task_dependencies
-		(parent_task_id, semantic_key, child_task_id, capability, request_digest, attrs_json, created_at)
-		VALUES (?,?,?,?,?,?,?)`, d.ParentID, d.Semantic, d.ChildID, d.Capability, d.Digest, d.AttrsJSON, ms(now)); err != nil {
+		(parent_task_id, semantic_key, child_task_id, capability, request_digest, attrs_json,
+		 ownership, cancel_policy, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`, d.ParentID, d.Semantic, d.ChildID, d.Capability, d.Digest, d.AttrsJSON,
+		d.Ownership, d.CancelPolicy, ms(now)); err != nil {
 		return Dependency{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -144,18 +197,36 @@ func (s *Store) BindDependency(now time.Time, d Dependency) (Dependency, error) 
 // DependenciesForChild is used after a child reaches a terminal state to
 // wake all parents waiting on that exact child.
 func (s *Store) DependenciesForChild(child string) ([]Dependency, error) {
-	rows, err := s.r.Query(`SELECT parent_task_id, semantic_key, child_task_id,
-		capability, request_digest, attrs_json, created_at
+	rows, err := s.r.Query(`SELECT `+depCols+`
 		FROM task_dependencies WHERE child_task_id=? ORDER BY parent_task_id, semantic_key`, child)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanDependencies(rows)
+}
+
+// DependenciesForParent lists every child one parent has durably delegated.
+// It is the parent-side view the owned-descendant cascade and an operator
+// inspection need (the child-side index alone cannot answer "what did this
+// parent create").
+func (s *Store) DependenciesForParent(parent string) ([]Dependency, error) {
+	rows, err := s.r.Query(`SELECT `+depCols+`
+		FROM task_dependencies WHERE parent_task_id=? ORDER BY child_task_id, semantic_key`, parent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanDependencies(rows)
+}
+
+func scanDependencies(rows *sql.Rows) ([]Dependency, error) {
 	var out []Dependency
 	for rows.Next() {
 		var d Dependency
 		var created int64
-		if err := rows.Scan(&d.ParentID, &d.Semantic, &d.ChildID, &d.Capability, &d.Digest, &d.AttrsJSON, &created); err != nil {
+		if err := rows.Scan(&d.ParentID, &d.Semantic, &d.ChildID, &d.Capability, &d.Digest, &d.AttrsJSON,
+			&d.Ownership, &d.CancelPolicy, &created); err != nil {
 			return nil, err
 		}
 		d.CreatedAt = time.UnixMilli(created)
@@ -295,4 +366,118 @@ func (s *Store) WakeReadyDependencies(now time.Time) ([]string, error) {
 		}
 	}
 	return woken, rows.Err()
+}
+
+// CanceledDependent is one task the owned-descendant cascade moved to
+// cancelled. Owner/Epoch let the caller tell the worker that held the child's
+// lease to let go, exactly as a user Cancel does.
+type CanceledDependent struct {
+	TaskID string
+	Owner  string
+	Epoch  uint64
+	Parent string
+	Reason string
+}
+
+// CascadeCanceledOwners is §5's owned-descendant cancellation pass. It finds
+// every child that
+//
+//   - is bound by a parent task that is already cancelled (state='cancelled')
+//     whose binding says cancel_when_unreferenced, and
+//   - has no other LIVE parent (a parent in pending/eligible/leased/running/
+//     blocked still depends on it; a shared child survives one parent's
+//     cancellation exactly because of this predicate), and
+//   - is not claimed by a cancelled co-parent with a later finalized_at whose
+//     binding leaves it running — the final dependent's own policy decides,
+//
+// and cancels that child. The pass loops to a fixpoint, so a cancelled child
+// that itself owned descendants cascades one level deeper, and it is
+// idempotent: a row already cancelled is never selected, a second run finds
+// nothing, and two concurrent runs fence each other on store.Cancel's state
+// predicate. That makes it safe to call both eagerly (root fabric.Cancel) and
+// periodically (the coordinator cycle), which is what repairs a crash in the
+// middle of a cascade without double-cancelling or stranding a child.
+//
+// Only user cancels and deadline expiry ever land a parent row in state
+// 'cancelled' (store.Cancel, store.ExpireDeadlines). Attempt loss re-queues
+// and approval rejection fails, so neither can cascade here; approval and
+// dependency waits are states, not cancellations, and are not selected.
+func (s *Store) CascadeCanceledOwners(now time.Time) ([]CanceledDependent, error) {
+	// live is the parent-state set whose members still depend on a child.
+	// It appears bare after IN (not wrapped in another paren pair): wrapping it
+	// would build a single row-value and SQLite would refuse it.
+	const live = `('pending','eligible','leased','running','blocked')`
+	var out []CanceledDependent
+	// Each pass selects children whose cancelled owner is the only dependent.
+	// LIMIT keeps one pass bounded; the outer loop repeats until no row moves.
+	for {
+		// A child may have several cancelled parents. Rule (c) of §5: the
+		// FINAL dependent decides — the parent cancelled last (largest
+		// finalized_at; parent id breaks the same-millisecond tie). So a
+		// cancel_when_unreferenced binding fires only when no cancelled
+		// co-parent with a later finalized_at left the child running; the
+		// last-cancelled leave_running binding is honoured exactly as if that
+		// parent had been the child's only dependent.
+		rows, err := s.r.Query(`SELECT DISTINCT d.child_task_id, d.parent_task_id, d.cancel_policy
+			FROM task_dependencies d
+			JOIN tasks p ON p.task_id=d.parent_task_id
+			  AND p.state='cancelled' AND p.cancellation_policy='owned_descendants'
+			JOIN tasks c ON c.task_id=d.child_task_id
+			  AND c.state IN ` + live + `
+			WHERE d.cancel_policy='cancel_when_unreferenced'
+			  AND NOT EXISTS (
+				SELECT 1 FROM task_dependencies x
+				JOIN tasks px ON px.task_id=x.parent_task_id
+				WHERE x.child_task_id=d.child_task_id
+				  AND px.state IN ` + live + `)
+			  AND NOT EXISTS (
+				SELECT 1 FROM task_dependencies y
+				JOIN tasks py ON py.task_id=y.parent_task_id AND py.state='cancelled'
+				WHERE y.child_task_id=d.child_task_id
+				  AND y.cancel_policy='leave_running'
+				  AND (py.finalized_at > p.finalized_at
+				       OR (py.finalized_at = p.finalized_at AND y.parent_task_id > d.parent_task_id)))
+			LIMIT 256`)
+		if err != nil {
+			return out, err
+		}
+		type candidate struct {
+			child, parent string
+		}
+		var cands []candidate
+		for rows.Next() {
+			var c candidate
+			var policy string
+			if err := rows.Scan(&c.child, &c.parent, &policy); err != nil {
+				rows.Close()
+				return out, err
+			}
+			cands = append(cands, c)
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return out, rowsErr
+		}
+		if len(cands) == 0 {
+			return out, nil
+		}
+		// Cancel each unreferenced child. No OTHER live parent exists by the
+		// query, and store.Cancel is the fence: if the row moved between the
+		// read and here (a re-lease, a concurrent cancel) Cancel reports
+		// ErrNotFound and this pass simply skips it — no double cancel.
+		for _, c := range cands {
+			owner, epoch, err := s.Cancel(now, c.child, "cancelled with its only parent "+c.parent)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return out, err
+			}
+			out = append(out, CanceledDependent{
+				TaskID: c.child, Owner: owner, Epoch: epoch, Parent: c.parent,
+				Reason: "cancelled with its only parent " + c.parent,
+			})
+		}
+	}
 }

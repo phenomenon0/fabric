@@ -95,17 +95,20 @@ func TestSentinelCodesAreTheSpecVocabulary(t *testing.T) {
 		"UNAUTHORIZED":               ErrUnauthorized,
 		"STALE_COORDINATOR":          ErrStaleCoordinator,
 		"NOT_FOUND":                  ErrNotFound,
+		"DEPENDENCY_UNSUPPORTED":     ErrDependencyUnsupported,
 	}
 	for code, sentinel := range want {
 		if sentinel.Code != code {
 			t.Errorf("sentinel for %s carries Code %q", code, sentinel.Code)
 		}
 	}
-	// §4.2 lists exactly thirteen codes. A code in the spec with no sentinel is
-	// a compile error above; a *fourteenth sentinel* is caught by reading the
-	// package's own source, because counting this table would only count the
-	// table. A peer that cannot match a code it was never told about is the
-	// failure this guards.
+	// §4.2 lists thirteen codes; DEPENDENCY_UNSUPPORTED is the phase-3
+	// amendment (FNDW3-01) for a runtime dependency-park refusal that must not
+	// be misread as the SCHEMA_MISMATCH capability-contract code. A code in the
+	// spec with no sentinel is a compile error above; an extra sentinel is
+	// caught by reading the package's own source, because counting this table
+	// would only count the table. A peer that cannot match a code it was never
+	// told about is the failure this guards.
 	declared := declaredSentinelCodes(t)
 	for _, code := range declared {
 		if want[code] == nil {
@@ -132,7 +135,7 @@ func TestSentinelCodesAreTheSpecVocabulary(t *testing.T) {
 // errors.go). The guard has to read the definitions, and an alias is not one.
 // Reflection cannot enumerate package variables, and a hand-kept slice would be
 // the same tautology as counting the table above. Scanning the package rather
-// than errors.go alone is load-bearing: verified that a fourteenth sentinel
+// than errors.go alone is load-bearing: verified that an extra sentinel
 // declared in a second file, or written positionally so it carries no `Code:`
 // key, passed the single-file version of this guard clean.
 const sentinelDir = "internal/apierror"
@@ -209,7 +212,7 @@ func sentinelCode(t *testing.T, lit *ast.CompositeLit) (string, bool) {
 }
 
 // A wire Error with no code is the inverse of Invariant VIII: non-nil, so every
-// caller treats it as a failure, but matching none of the thirteen sentinels,
+// caller treats it as a failure, but matching none of the frozen sentinels,
 // defaulting Retryable to false — which makes §5.3's FAIL finalize a task that
 // should have retried — and, with no message either, formatting as the empty
 // string. Both paths §10 names can produce one: Complete{outcome: error{}} has

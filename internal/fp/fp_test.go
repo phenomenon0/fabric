@@ -77,12 +77,19 @@ var frozen = []struct {
 	// transcript. All additive, but the file's bytes moved.
 	// Rotated by scoped child delegation: Assign carries the parent run token,
 	// and task.proto adds the fenced Delegate request/reply messages.
-	{&fabricv0.Assign{}, "227c842c1cb8da9b8bae71005ad9de816e222b0ae5ba42f0fbd0a4c20fc56721"},
+	// Rotated by the phase-3 residual wave: worker.proto (imported by this
+	// file's closure) gained Capability.resumable + cancellation_policy — the
+	// typed continuation marker that replaced the "agent.run" name sets in
+	// worker/sched. Additive; worker.pb.go regenerated via buf.
+	{&fabricv0.Assign{}, "a0baf10e8cccfd73f3a1074f07bb8dbd48de102a32fa5a4e08e7f2eece4c2512"},
 	// Rotated with it: Capability gained request_type / reply_type, the full
 	// names that let a refusal name the two types that disagree. The
 	// fingerprints stay the routing authority; the names are for the error.
 	// Rotated by Capability.delegates, the explicit child-capability allowlist.
-	{&fabricv0.Advert{}, "fa94a71f6834cc09e6d6a97c670b5b52461b746f7eff6c97332629f2d42158b3"},
+	// Rotated by the phase-3 residual wave: Capability.resumable (14) and
+	// cancellation_policy (15) — the typed continuation marker. Additive;
+	// worker.pb.go regenerated via buf.
+	{&fabricv0.Advert{}, "7060fcea26150de1995da32f1222500f5b459815fb8927e8d372ee99658a0038"},
 }
 
 // protobufVersion reports the resolved google.golang.org/protobuf, which is

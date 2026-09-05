@@ -216,6 +216,59 @@ func loadStagedGenesis(src *StagedGenesisSource) ([]journalChange, error) {
 	return readParts(stageDir, CheckpointManifest{Format: m.Format, ContentHash: m.ContentHash, Parts: m.Parts})
 }
 
+// adoptLegacyRevision appends the journaled 0 -> 1 schema-revision adoption
+// for a pre-revision protected projection (FNDW3-02). The record's content is
+// fully determined by (journal origin, head sequence), so a crash between the
+// append and the local replay retries under the same head as a byte-identical
+// duplicate that the journal's command deduplication resolves to the original
+// receipt — adoption happens exactly once per journal. at_ms in the recorded
+// history entry is 0: the record is deterministic so exactly-once adoption
+// cannot be broken by a wall clock on retry.
+func adoptLegacyRevision(ctx context.Context, cfg JournalConfig, j *journalState, storedSchema string, head transitionlog.Head) error {
+	canonical, err := canonicalJournalSchema()
+	if err != nil {
+		return err
+	}
+	if storedSchema == "" || storedSchema != canonical {
+		// A projection whose stored schema is not this build's canonical
+		// fingerprint is not a same-schema legacy projection; leave it
+		// unadopted rather than stamping a revision it cannot attest.
+		return nil
+	}
+	history, err := json.Marshal([]SchemaAdvance{{From: 0, To: CurrentSchemaRevision}})
+	if err != nil {
+		return err
+	}
+	changes := []journalChange{
+		{Table: "schema_meta", Values: []journalValue{{"text", schemaRevisionKey}, {"text", strconv.Itoa(CurrentSchemaRevision)}}},
+		{Table: "schema_meta", Values: []journalValue{{"text", schemaAdvancesKey}, {"text", string(history)}}},
+	}
+	batch, err := json.Marshal(journalBatch{Version: 1, Schema: j.schema, Changes: changes})
+	if err != nil {
+		return err
+	}
+	record := transitionlog.Record{
+		Version:          transitionlog.Version,
+		CommandID:        fmt.Sprintf("schema-adopt:%s:%d", j.origin, head.Sequence),
+		Term:             cfg.Term,
+		ExpectedSequence: head.Sequence,
+		Kind:             transitionlog.KindTransition,
+		Batch:            batch,
+	}
+	receipt, err := cfg.Log.Append(ctx, record)
+	if err != nil {
+		return fmt.Errorf("fabric/store: legacy schema adoption append: %w", err)
+	}
+	_, _, expectedDigest, err := transitionlog.CanonicalRecord(record)
+	if err != nil {
+		return err
+	}
+	if receipt.Digest != expectedDigest || receipt.Sequence != head.Sequence+1 || receipt.Term != cfg.Term {
+		return errors.New("fabric/store: journal returned a mismatched receipt for legacy schema adoption")
+	}
+	return nil
+}
+
 // EnableJournal replays committed state and installs transaction-local capture.
 // It must run before any concurrent access. A poisoned Store must be closed and
 // reopened: continuing after an ambiguous append could fork acknowledged state.
@@ -275,12 +328,15 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	if storedSchema != "" && storedSchema != j.schema {
 		return errors.New("fabric/store: projection schema differs; explicit migration required")
 	}
-	// Schema revision ledger (F16): a projection recorded under a newer schema
-	// revision than this build understands is refused before any replay — a
-	// downgrade open can never advance rows it cannot interpret. A projection
-	// without a recorded revision predates the ledger and is accepted under the
-	// current canonical fingerprint; RecordSchemaAdvance(0, current) records
-	// that adoption explicitly.
+	// Schema revision ledger (F16/FNDW3-02): a projection recorded under a
+	// newer schema revision than this build understands is refused before any
+	// replay — a downgrade open can never advance rows it cannot interpret. A
+	// protected projection without a recorded revision predates the ledger;
+	// EnableJournal adopts it onto the current revision with one journaled
+	// 0 -> 1 transition at this open (legacyUnstamped below), so in-place and
+	// fresh-replay hosts converge on identical schema_meta content. The adopt
+	// is forward only — there is never a silent downgrade.
+	legacyUnstamped := false
 	if protected != 0 {
 		var revisionRaw string
 		revErr := s.w.QueryRow(`SELECT value FROM schema_meta WHERE key_name='schema.revision'`).Scan(&revisionRaw)
@@ -295,6 +351,8 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 			if revision > CurrentSchemaRevision {
 				return fmt.Errorf("%w: projection revision %d vs this build's revision %d", ErrSchemaRevisionAhead, revision, CurrentSchemaRevision)
 			}
+		} else {
+			legacyUnstamped = true
 		}
 	}
 	head, err := cfg.Log.Head(ctx)
@@ -325,6 +383,18 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 		}
 		if len(last) != 1 || last[0].Receipt.Digest != appliedHash {
 			return errors.New("fabric/store: applied record does not match authoritative journal")
+		}
+	}
+	// Legacy adopt-on-open (FNDW3-02): a pre-revision protected projection
+	// (validated above: same stored schema, not ahead of the journal, applied
+	// record matches) is adopted onto revision 1 by one journaled transition.
+	// Recording the adoption in the journal — never only in the local DB —
+	// makes in-place and fresh-replay hosts converge on identical schema_meta
+	// (and therefore identical StateDigest/checkpoint images), and the replay
+	// below applies the record like any other suffix.
+	if legacyUnstamped && j.seq > 0 {
+		if err := adoptLegacyRevision(ctx, cfg, j, storedSchema, head); err != nil {
+			return err
 		}
 	}
 	if j.seq == 0 {

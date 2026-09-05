@@ -119,6 +119,15 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 		Idempotent: true,
 		Attrs:      map[string]string{"runtime": "agentd"},
 		Delegates:  []string{"llm.generate"},
+		// The typed continuation marker: agent.run replays from the run's
+		// ledger (isResumable/resumeRun above), which is exactly the contract
+		// §5 requires of a handler allowed to park on a delegated child. The
+		// marker, not the capability name, is what worker and scheduler gate
+		// dependency parking on. Cancellation stays on the default policy
+		// (detach): cancelling an agent.run task ends the run's wait but leaves
+		// its delegated children running, which is the deployment choice this
+		// adapter documents.
+		Resumable: true,
 	}, func(runCtx context.Context, in *fabricv0.RunRequest) (*fabricv0.RunReply, error) {
 		taskID := fabric.CallID(runCtx)
 		if taskID == "" {

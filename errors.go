@@ -25,6 +25,7 @@ var (
 	ErrUnauthorized             = apierror.ErrUnauthorized
 	ErrStaleCoordinator         = apierror.ErrStaleCoordinator
 	ErrNotFound                 = apierror.ErrNotFound
+	ErrDependencyUnsupported    = apierror.ErrDependencyUnsupported
 )
 
 // ErrorFromProto is apierror's, re-exported for the same reason as the type.

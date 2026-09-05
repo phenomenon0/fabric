@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -524,6 +525,12 @@ func validateCapabilitySet(caps []Capability) error {
 			return &Error{Code: ErrSchemaMismatch.Code,
 				Message: "fabric: capability " + c.Name + " has invalid resources, cost, unit, or timeout"}
 		}
+		// A declared cancellation policy must be one the store understands; an
+		// empty one means the default (detach).
+		if c.CancelPolicy != "" && c.CancelPolicy != CancelDetach && c.CancelPolicy != CancelOwnedDescendants {
+			return &Error{Code: ErrSchemaMismatch.Code,
+				Message: "fabric: capability " + c.Name + " declares unknown cancellation policy " + c.CancelPolicy}
+		}
 	}
 	return nil
 }
@@ -615,6 +622,10 @@ func capProto(cap Capability, zi, zo proto.Message) *fabricv0.Capability {
 		RequestType: string(zi.ProtoReflect().Descriptor().FullName()),
 		ReplyType:   string(zo.ProtoReflect().Descriptor().FullName()),
 		Delegates:   append([]string(nil), cap.Delegates...),
+		Resumable:   cap.Resumable,
+		// The owned-descendant policy is part of the frozen contract: a
+		// changed policy must refuse the fingerprint, exactly like Risk.
+		CancellationPolicy: cap.CancelPolicy,
 		Cost: &fabricv0.Cost{
 			PerCallMicro: cap.Cost.PerCall,
 			PerUnitMicro: cap.Cost.PerUnit,
@@ -897,6 +908,7 @@ func submitRaw(ctx context.Context, f *Fabric, cap, queue string, in, requestFP 
 		ReplyType:           adv.GetReplyType(),
 		ContractFP:          capcontract.Fingerprint(adv),
 		CapabilityTimeoutMS: adv.GetTimeoutMs(),
+		CancellationPolicy:  adv.GetCancellationPolicy(),
 		Request:             payload, RequestRef: ref,
 		Inputs: inputs, IdempotencyKey: spec.IdempotencyKey, Idempotent: adv.GetIdempotent(),
 		Priority: int64(spec.Priority), EstCostMicro: est, MaxAttempts: int64(attempts),
@@ -1108,6 +1120,17 @@ func awaitBytes(ctx context.Context, f *Fabric, id TaskID, wantFP []byte, wantTy
 			}
 			return nil, &Error{Code: ErrWorkerLost.Code, Message: "task " + t.State + " with no error recorded"}
 		case t.State == StateBlocked:
+			// A dependency park is a continuation checkpoint, not a terminal
+			// state: the parent yielded its reservation while a delegated child
+			// runs, and the coordinator wakes it durably when the child reaches
+			// a terminal state — no human is involved and no retry is spent.
+			// Await keeps polling through it, so a caller waiting on a
+			// delegating task sees it complete exactly as if it had never
+			// parked (grand-plan Phase 3: approval wait and dependency wait are
+			// distinguishable; only the human-gated waits are reported).
+			if strings.HasPrefix(t.BlockReason, "dependency:") {
+				break
+			}
 			// The hint is the reason's, not one reason's: §14's approval block
 			// is now the common one, and telling an operator waiting on a
 			// human that their task was interrupted mid-run sends them to the
@@ -1199,14 +1222,39 @@ func Cancel(ctx context.Context, f *Fabric, id TaskID, reason string) error {
 	if err != nil {
 		return f.translate(err)
 	}
+	// §5 owned-descendant cascade: this cancel succeeded, so cancel the
+	// children it owned and lost every other live parent to. The store pass is
+	// idempotent and also self-heals a cascade a previous crash interrupted.
+	// Children with their own lease owners are told to let go below, exactly
+	// like the parent.
+	cascaded, err := f.st.CascadeCanceledOwners(f.cfg.Now())
+	if err != nil {
+		return f.translate(err)
+	}
+	// coord_epoch is not optional on a coordinator-originated message
+	// (Invariant XV): the worker refuses a lower one, so an unstamped cancel
+	// from a fabric whose coordinator has a non-zero epoch would be dropped as
+	// stale and the handler would run on.
+	coordEpoch := f.coord.Epoch()
+	for _, c := range cascaded {
+		if c.Owner == "" {
+			continue
+		}
+		b, err := proto.Marshal(&fabricv0.Cancel{
+			TaskId: c.TaskID, Epoch: c.Epoch, Reason: c.Reason,
+			CoordEpoch: coordEpoch,
+		})
+		if err != nil {
+			return err
+		}
+		if err := f.bus.Publish(ctx, bus.SubjCancel(f.cfg.Cell, c.Owner), b); err != nil {
+			return err
+		}
+	}
 	if owner != "" {
-		// coord_epoch is not optional on a coordinator-originated message
-		// (Invariant XV): the worker refuses a lower one, so an unstamped
-		// cancel from a fabric whose coordinator has a non-zero epoch would be
-		// dropped as stale and the handler would run on.
 		b, err := proto.Marshal(&fabricv0.Cancel{
 			TaskId: string(id), Epoch: epoch, Reason: reason,
-			CoordEpoch: f.coord.Epoch(),
+			CoordEpoch: coordEpoch,
 		})
 		if err != nil {
 			return err

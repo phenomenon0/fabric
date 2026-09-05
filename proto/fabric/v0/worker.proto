@@ -46,6 +46,23 @@ message Capability {
   // Empty means it cannot delegate; this is a policy, not an ambient worker
   // credential grant.
   repeated string delegates = 13;
+  // resumable declares that a handler of this capability replays from a
+  // durable journal/checkpoint after an interruption (contract §5:
+  // "declared continuation-capable handler"). It is the typed continuation
+  // marker: only a resumable handler may park a parent attempt on a delegated
+  // child (RequireDependency). Name-based allow-lists are not a contract.
+  bool resumable = 14;
+  // cancellation_policy is what happens to this task's delegated children when
+  // the task itself is cancelled by an operator (or expires by deadline):
+  //   "" / "detach"           - children outlive the parent (default; a
+  //                              cancelled parent's wait ends, children run on)
+  //   "owned_descendants"     - children created by this task are owned; when
+  //                              the parent is cancelled and no other live
+  //                              parent depends on a child, the child is
+  //                              cancelled too (binding cancel_when_unreferenced)
+  // Attempt loss, approval waits and dependency waits never cascade: they do
+  // not cancel the parent row (contract §5, grand-plan Phase 3).
+  string cancellation_policy = 15;
 }
 
 message Advert {

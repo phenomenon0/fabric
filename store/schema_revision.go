@@ -9,11 +9,13 @@ package store
 // revision a projection was born or advanced under, plus an explicit advance
 // operation whose preconditions fail closed before any effect.
 //
-// Revision 1 is the canonical schema shipped in this tree. A future wave that
-// changes schema.sql (or adds an ALTER) bumps CurrentSchemaRevision and runs
-// RecordSchemaAdvance against existing projections after applying the DDL; new
-// projections are stamped at genesis because migrate() records the revision
-// row and schema_meta rows ride the genesis image into the journal.
+// Revision 1 was the canonical schema before §5 owned-descendant cancellation;
+// revision 2 adds tasks.cancellation_policy and task_dependencies.ownership /
+// cancel_policy. A future wave that changes schema.sql (or adds an ALTER)
+// bumps CurrentSchemaRevision and runs RecordSchemaAdvance against existing
+// projections after applying the DDL; new projections are stamped at genesis
+// because migrate() records the revision row and schema_meta rows ride the
+// genesis image into the journal.
 
 import (
 	"database/sql"
@@ -30,7 +32,7 @@ import (
 // canonical schema so that a migration record can say "advanced from revision
 // N to revision N+1" without re-deriving an old fingerprint that the current
 // code can no longer compute.
-const CurrentSchemaRevision = 1
+const CurrentSchemaRevision = 2
 
 const (
 	schemaRevisionKey = "schema.revision"
@@ -90,30 +92,42 @@ func (s *Store) SchemaAdvanceHistory() ([]SchemaAdvance, error) {
 }
 
 // RecordSchemaAdvance records, in one journaled transaction, that this
-// projection's schema generation advanced from `from` to `to`. Preconditions
-// are checked before anything is written:
+// projection's schema generation advanced from `from` to `to`. The whole
+// decision — reading the currently recorded revision and history, comparing
+// `from`, and writing — happens inside the journal-serialized transaction, so
+// two concurrent advances can never both pass the check and double-record
+// history. Preconditions are checked before anything is written:
 //
 //   - the store must be a journal-backed projection (local databases migrate
 //     by running the current code, not by record);
-//   - `from` must equal the revision currently recorded on the projection;
 //   - `to` must be this build's CurrentSchemaRevision (a target the running
 //     code actually implements — anything else is a noncanonical or future
 //     advance);
+//   - `from` must equal the revision currently recorded on the projection;
 //   - the advance must be strict (a downgrade or a no-op is refused).
 //
 // The revision row and the appended history entry change schema_meta rows, so
 // the whole advance is one journal transition: it replays with the journal and
-// is visible to any projection built from it.
+// is visible to any projection built from it. Note that a legacy projection
+// with no recorded revision is adopted onto revision 1 automatically at its
+// first protected open (see EnableJournal / adoptLegacyRevision), so a manual
+// 0 -> 1 advance is only reachable for projections that could not be
+// auto-adopted; RecordSchemaAdvance is the path for later N -> N+1 advances.
 func (s *Store) RecordSchemaAdvance(from, to int) error {
 	if s.journal == nil {
 		return fmt.Errorf("%w: only journal-backed projections record schema advances", ErrSchemaAdvanceRefused)
 	}
-	if to != CurrentSchemaRevision {
-		return fmt.Errorf("%w: cannot advance to revision %d; this build implements canonical revision %d", ErrSchemaAdvanceRefused, to, CurrentSchemaRevision)
-	}
-	current, err := s.SchemaRevision()
+	tx, err := s.begin()
 	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	current, err := schemaRevisionIn(tx)
+	if err != nil {
+		return err
+	}
+	if to != CurrentSchemaRevision {
+		return fmt.Errorf("%w: cannot advance to revision %d; this build implements canonical revision %d", ErrSchemaAdvanceRefused, to, CurrentSchemaRevision)
 	}
 	if from != current {
 		return fmt.Errorf("%w: declared from %d does not match the recorded revision %d", ErrSchemaAdvanceRefused, from, current)
@@ -121,11 +135,6 @@ func (s *Store) RecordSchemaAdvance(from, to int) error {
 	if to <= from {
 		return fmt.Errorf("%w: an advance must be strict; %d -> %d is a downgrade or no-op", ErrSchemaAdvanceRefused, from, to)
 	}
-	tx, err := s.begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	history, err := schemaAdvanceHistoryIn(tx)
 	if err != nil {
 		return err
@@ -142,6 +151,21 @@ func (s *Store) RecordSchemaAdvance(from, to int) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// schemaRevisionIn reads the recorded revision through a queryer inside the
+// caller's transaction (so the read is serialized with the write it guards).
+// sql.ErrNoRows (no recorded revision) returns 0.
+func schemaRevisionIn(q schemaRowQueryer) (int, error) {
+	var raw string
+	err := q.QueryRow(`SELECT value FROM schema_meta WHERE key_name='schema.revision'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return parseSchemaRevision(raw)
 }
 
 // rowQueryer is the tiny read surface schema-revision helpers need (a *sql.Tx

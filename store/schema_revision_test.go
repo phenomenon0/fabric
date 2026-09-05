@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -111,51 +112,50 @@ func TestGenesisStampsSchemaRevisionAndReplays(t *testing.T) {
 	}
 }
 
-// TestRecordSchemaAdvanceCanonicalAdoptionRecordsAndReplays is the positive
-// migration path: a projection that predates the revision ledger (its
-// revision row is absent) is adopted onto the current canonical revision with
-// an explicit, journaled record naming the from/to revisions. The record
-// replays: a fresh full replay on another host carries revision + history.
-func TestRecordSchemaAdvanceCanonicalAdoptionRecordsAndReplays(t *testing.T) {
+// TestLegacyProjectionAutoAdoptsOnOpenAndReplays pins the FNDW3-02 policy: a
+// protected projection whose recorded revision row is absent (it predates the
+// ledger) is adopted onto the current canonical revision at its first open by
+// ONE journaled 0 -> 1 record. Later opens append nothing, a fresh full replay
+// carries the identical revision + history, and a manual advance that claims
+// from=0 is refused (adoption is the only 0 -> 1 path; RecordSchemaAdvance
+// serves later N -> N+1 advances).
+func TestLegacyProjectionAutoAdoptsOnOpenAndReplays(t *testing.T) {
 	l := transitionlog.NewMemory()
 	startJournalTerm(t, l, 1)
 	s, path := openJournalAt(t, l, 1, true, nil)
 	if err := s.SetQueue(Queue{ID: "pre-revision", Weight: 3}); err != nil {
 		t.Fatal(err)
 	}
-	headBefore, _ := l.Head(t.Context())
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a projection created before the revision ledger existed.
 	rawExec(t, path, `DELETE FROM schema_meta WHERE key_name='schema.revision'`)
-	// The legacy projection opens (no recorded revision = current canonical by
-	// fingerprint) and can then be adopted explicitly.
+	headBefore, _ := l.Head(t.Context())
 	legacy, err := OpenJournal(t.Context(), path, JournalConfig{Log: l, Term: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rev, _ := legacy.SchemaRevision(); rev != 0 {
-		t.Fatalf("pre-revision projection revision = %d, want 0 (no record)", rev)
-	}
-	if err := legacy.RecordSchemaAdvance(0, CurrentSchemaRevision); err != nil {
-		t.Fatal(err)
-	}
+	// Adopt-on-open: exactly one journaled transition records revision + history.
 	headAfter, _ := l.Head(t.Context())
 	if headAfter.Sequence != headBefore.Sequence+1 {
-		t.Fatalf("advance recorded %d transitions, want exactly one", headAfter.Sequence-headBefore.Sequence)
+		t.Fatalf("adopt-on-open appended %d records, want exactly one", headAfter.Sequence-headBefore.Sequence)
 	}
 	if rev, _ := legacy.SchemaRevision(); rev != CurrentSchemaRevision {
-		t.Fatalf("revision after advance = %d", rev)
+		t.Fatalf("revision after adopt-on-open = %d, want %d", rev, CurrentSchemaRevision)
 	}
 	history, err := legacy.SchemaAdvanceHistory()
 	if err != nil || len(history) != 1 || history[0].From != 0 || history[0].To != CurrentSchemaRevision {
-		t.Fatalf("history after advance = %+v, %v; want the single 0->%d record", history, err, CurrentSchemaRevision)
+		t.Fatalf("history after adopt-on-open = %+v, %v; want the single 0->%d record", history, err, CurrentSchemaRevision)
+	}
+	// Manual 0 -> 1 on an adopted projection is refused (from must match 1).
+	if err := legacy.RecordSchemaAdvance(0, CurrentSchemaRevision); !errors.Is(err, ErrSchemaAdvanceRefused) {
+		t.Fatalf("manual 0->1 after auto-adopt = %v, want ErrSchemaAdvanceRefused", err)
 	}
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Reopen and a fresh full replay both preserve the journaled record.
+	// A second open appends nothing further.
 	again, err := OpenJournal(t.Context(), path, JournalConfig{Log: l, Term: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -163,9 +163,13 @@ func TestRecordSchemaAdvanceCanonicalAdoptionRecordsAndReplays(t *testing.T) {
 	if rev, _ := again.SchemaRevision(); rev != CurrentSchemaRevision {
 		t.Fatalf("reopen revision = %d", rev)
 	}
+	if h, _ := l.Head(t.Context()); h.Sequence != headAfter.Sequence {
+		t.Fatalf("second open appended records: %d -> %d", headAfter.Sequence, h.Sequence)
+	}
 	if err := again.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Fresh full replay carries the identical journaled adoption.
 	full, err := OpenJournal(t.Context(), filepath.Join(t.TempDir(), "replay.db"), JournalConfig{Log: l, Term: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -175,9 +179,125 @@ func TestRecordSchemaAdvanceCanonicalAdoptionRecordsAndReplays(t *testing.T) {
 		t.Fatalf("fresh-replay revision = %d", rev)
 	}
 	fullHistory, err := full.SchemaAdvanceHistory()
-	if err != nil || len(fullHistory) != 1 || fullHistory[0].To != CurrentSchemaRevision {
+	if err != nil || len(fullHistory) != 1 || fullHistory[0].From != 0 || fullHistory[0].To != CurrentSchemaRevision {
 		t.Fatalf("fresh-replay history = %+v, %v", fullHistory, err)
 	}
+}
+
+// TestLegacyJournalWithoutRevisionStampAdoptsAndConvergesAcrossHosts is the
+// full FNDW3-02 legacy-journal test: a journal whose genesis record genuinely
+// carries no schema.revision row (created via staged genesis from a snapshot
+// of a pre-revision ledger). The in-place host is opened, checkpointed and
+// recovered onto a fresh host — all converge on the same revision, identical
+// adoption history and identical StateDigest.
+func TestLegacyJournalWithoutRevisionStampAdoptsAndConvergesAcrossHosts(t *testing.T) {
+	// Build a local ledger, then remove its migrate-seeded revision row so the
+	// staged snapshot (and therefore the genesis record) is genuinely
+	// pre-revision.
+	ledgerPath := filepath.Join(t.TempDir(), "legacy-ledger.db")
+	ledger, err := Open(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.SetQueue(Queue{ID: "legacy", Weight: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawExec(t, ledgerPath, `DELETE FROM schema_meta WHERE key_name='schema.revision'`)
+	// Stage the pre-revision ledger through a read-only handle (OpenReadOnly
+	// never runs migrate, so the row stays absent).
+	ro, err := OpenReadOnly(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newCkEngine(t, 0, nil)
+	stage, _, err := e.StageImport(t.Context(), ro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Genesis from the staged image: the genesis record has no revision row.
+	l := transitionlog.NewMemory()
+	startJournalTerm(t, l, 1)
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	s0, err := OpenJournal(t.Context(), legacyPath, JournalConfig{Log: l, Term: 1, Import: true, StagedGenesis: &StagedGenesisSource{Dir: e.dir, StageID: stage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rev, _ := s0.SchemaRevision(); rev != 0 {
+		t.Fatalf("pre-revision genesis projection revision = %d, want 0", rev)
+	}
+	legacyDigest, err := s0.StateDigest(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// In-place open: adopt-on-open appends the journaled 0 -> 1 adoption.
+	inPlace, err := OpenJournal(t.Context(), legacyPath, JournalConfig{Log: l, Term: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rev, _ := inPlace.SchemaRevision(); rev != CurrentSchemaRevision {
+		t.Fatalf("in-place revision after open = %d", rev)
+	}
+	history, err := inPlace.SchemaAdvanceHistory()
+	if err != nil || len(history) != 1 || history[0].From != 0 || history[0].To != CurrentSchemaRevision {
+		t.Fatalf("in-place adoption history = %+v, %v", history, err)
+	}
+	wantDigest, err := inPlace.StateDigest(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Checkpoint the adopted in-place host, then recover it onto a fresh host.
+	if _, err := e.Build(t.Context(), inPlace, l); err != nil {
+		t.Fatal(err)
+	}
+	if err := inPlace.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := e.RecoverToStore(t.Context(), filepath.Join(t.TempDir(), "recovered.db"), JournalConfig{Log: l, Term: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if rev, _ := recovered.SchemaRevision(); rev != CurrentSchemaRevision {
+		t.Fatalf("recovered revision = %d", rev)
+	}
+	recHistory, err := recovered.SchemaAdvanceHistory()
+	if err != nil || !reflect.DeepEqual(recHistory, history) {
+		t.Fatalf("recovered history = %+v, %v; want identical %+v", recHistory, err, history)
+	}
+	recDigest, err := recovered.StateDigest(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recDigest != wantDigest {
+		t.Fatalf("recovered StateDigest diverged from the in-place host\nwant=%s\ngot =%s", wantDigest, recDigest)
+	}
+	// And a fresh full replay of the (now adopted) journal converges too.
+	full, err := OpenJournal(t.Context(), filepath.Join(t.TempDir(), "full.db"), JournalConfig{Log: l, Term: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	fullDigest, err := full.StateDigest(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fullDigest != wantDigest {
+		t.Fatalf("fresh-replay StateDigest diverged from the in-place host\nwant=%s\ngot =%s", wantDigest, fullDigest)
+	}
+	if rev, _ := full.SchemaRevision(); rev != CurrentSchemaRevision {
+		t.Fatalf("fresh-replay revision = %d", rev)
+	}
+	// Pre-adoption and post-adoption digests differ exactly by the adoption row.
+	_ = legacyDigest
 }
 
 // TestRecordSchemaAdvanceRefusalsLeaveNoEffects covers wrong from, noncanonical

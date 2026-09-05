@@ -8,10 +8,14 @@ package sched
 // dependency on the same child, and does not cancel the child itself).
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/phenomenon0/fabric/bus"
 	"github.com/phenomenon0/fabric/bus/inproc"
 	"github.com/phenomenon0/fabric/internal/capcontract"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
@@ -295,5 +299,226 @@ func TestSharedChildCancelPreservesLiveParentDependency(t *testing.T) {
 		t.Fatal(err)
 	} else if got.State != "succeeded" {
 		t.Fatalf("child after completion = %q, want succeeded", got.State)
+	}
+}
+
+// TestDependencyParkEligibilityUsesTheResumableMarker: the coordinator's
+// parking gate (dependencyEligible, the Block-lane check) reads the typed
+// Capability.Resumable marker off the live parent advert, not a capability
+// name allow-list. A non-resumable capability (whatever its name) is refused
+// the park; the same capability declared resumable — as the agentd adapter
+// declares agent.run — is admitted to the dependency wait.
+func TestDependencyParkEligibilityUsesTheResumableMarker(t *testing.T) {
+	now := time.Unix(contNow, 7)
+	for _, resumable := range []bool{false, true} {
+		resumable := resumable
+		t.Run(map[bool]string{false: "non_resumable_refused", true: "resumable_admitted"}[resumable], func(t *testing.T) {
+			st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			parentCap, _ := continuationWorkerCaps()
+			parentCap.Resumable = resumable
+			workerID := "omen.boot"
+			if err := st.UpsertWorker(now, &fabricv0.Advert{
+				WorkerId: workerID, Node: "omen", BootId: "boot",
+				Total: &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 4}},
+				Free:  &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 4}},
+				Caps:  []*fabricv0.Capability{parentCap},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			parentID, _, err := st.Submit(now, store.Submission{
+				Queue: "batch", Capability: parentCap.GetName(), Request: []byte("parent"),
+				Attrs: parentCap.GetAttrs(), Requires: parentCap.GetRequires().GetUnits(),
+				RequestFP: parentCap.GetRequestFp(), RequestType: parentCap.GetRequestType(),
+				ReplyFP: parentCap.GetReplyFp(), ReplyType: parentCap.GetReplyType(),
+				ContractFP: capcontract.Fingerprint(parentCap), Idempotent: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if moved, err := st.Admit(now, parentID); err != nil || !moved {
+				t.Fatalf("admit = %v, %v", moved, err)
+			}
+			if _, err := st.Lease(now, parentID, workerID, now.Add(time.Minute), map[string]int64{"cpu_milli": 1}); err != nil {
+				t.Fatal(err)
+			}
+			child, _, err := st.Submit(now, store.Submission{
+				Queue: "batch", Capability: "llm.generate", Request: []byte("child request"),
+				Requires: map[string]int64{"cpu_milli": 2}, RequestFP: []byte("child-request"),
+				IdempotencyKey: "delegate/" + parentID + "/turn-1", Idempotent: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.BindDependency(now, store.Dependency{ParentID: parentID,
+				Semantic: "turn-1", ChildID: child, Capability: "llm.generate", Digest: "digest"}); err != nil {
+				t.Fatal(err)
+			}
+			c := New(Config{Store: st, Bus: inproc.New(), Cell: "home", Now: func() time.Time { return now }})
+			err = c.dependencyEligible(parentID, child)
+			if resumable && err != nil {
+				t.Fatalf("resumable parent park refused: %v", err)
+			}
+			if !resumable && !errors.Is(err, errDependencyUnsupported) {
+				t.Fatalf("non-resumable parent park = %v, want errDependencyUnsupported", err)
+			}
+		})
+	}
+}
+
+// TestDependencyRefusalTerminalAndWakeShareTheDurableChild pins FNDW3-06 at
+// the deepest owned boundary (the coordinator's Complete handling, driven
+// through onComplete exactly as a worker's fenced write arrives):
+//
+//   - a dependency-park refusal (DEPENDENCY_UNSUPPORTED, non-retryable —
+//     FNDW3-01) terminalizes the parent attempt: the task row is 'failed', not
+//     re-queued, so no retry budget is spent on a refusal that would refuse
+//     again; the already-durable child is NOT cancelled and its binding stays.
+//   - a genuinely parked parent (blocked on the same durable child, the
+//     resumable flow) wakes when the child completes: the coordinator moves it
+//     to eligible without consuming an attempt, and the binding still names the
+//     same child, which is what a resumed attempt re-asks for instead of
+//     creating a duplicate.
+func TestDependencyRefusalTerminalAndWakeShareTheDurableChild(t *testing.T) {
+	now := time.Unix(contNow, 8)
+	st, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	max8 := int64(8)
+	if err := st.SetQueue(store.Queue{ID: "batch", Weight: 1, MaxRunning: &max8}); err != nil {
+		t.Fatal(err)
+	}
+	c := New(Config{Store: st, Bus: inproc.New(), Cell: "home", Now: func() time.Time { return now }})
+	workerID := "w1.boot"
+	submit := func(key string) string {
+		t.Helper()
+		id, _, err := st.Submit(now, store.Submission{
+			Queue: "batch", Capability: "pipeline.run", Request: []byte(key),
+			Requires: map[string]int64{"cpu_milli": 1}, RequestFP: []byte("fp"),
+			Idempotent: true, IdempotencyKey: "fndw3-" + key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if moved, err := st.Admit(now, id); err != nil || !moved {
+			t.Fatalf("admit %s = %v, %v", key, moved, err)
+		}
+		return id
+	}
+	complete := func(id string, epoch uint64, werr *fabricv0.Error, result []byte) {
+		t.Helper()
+		var msg fabricv0.Complete
+		if werr != nil {
+			msg.Outcome = &fabricv0.Complete_Error{Error: werr}
+		} else {
+			msg.Outcome = &fabricv0.Complete_Result{Result: result}
+		}
+		b, merr := proto.Marshal(&fabricv0.Complete{
+			TaskId: id, Epoch: epoch, WorkerId: workerID, Outcome: msg.Outcome,
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		if err := c.onComplete(bus.Msg{Subject: bus.SubjComplete("home", workerID), Data: b}); err != nil {
+			t.Fatalf("onComplete for %s: %v", id, err)
+		}
+	}
+
+	// --- Refusal half: a non-continuation parent whose child is pending. ---
+	refusedParent := submit("refused")
+	orphan := submit("orphan-child")
+	if _, err := st.BindDependency(now, store.Dependency{ParentID: refusedParent,
+		Semantic: "turn-1", ChildID: orphan, Capability: "child.work", Digest: "digest-refused"}); err != nil {
+		t.Fatal(err)
+	}
+	epochP, err := st.Lease(now, refusedParent, workerID, now.Add(time.Minute), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The worker reports the park refusal: DEPENDENCY_UNSUPPORTED, not
+	// retryable. The coordinator must terminalize it — a retry of the same
+	// handler would refuse the same way — and must not touch the child.
+	complete(refusedParent, epochP, &fabricv0.Error{
+		Code:    "DEPENDENCY_UNSUPPORTED",
+		Message: "capability has no continuation contract; cannot park on the pending child",
+	}, nil)
+	if got, err := st.Get(refusedParent); err != nil {
+		t.Fatal(err)
+	} else if got.State != "failed" {
+		t.Fatalf("refused parent = %q, want terminal failed (not re-queued)", got.State)
+	} else if got.Error == nil || got.Error.Code != "DEPENDENCY_UNSUPPORTED" {
+		t.Fatalf("refused parent error = %+v, want the DEPENDENCY_UNSUPPORTED it carried", got.Error)
+	} else if got.Error.Retryable {
+		t.Fatal("the DEPENDENCY_UNSUPPORTED refusal was recorded retryable")
+	}
+	if got, err := st.Get(orphan); err != nil {
+		t.Fatal(err)
+	} else if got.State == "cancelled" || got.State == "failed" {
+		t.Fatalf("orphaned durable child after refusal = %q, want it still live", got.State)
+	}
+	if _, found, err := st.LookupDependency(refusedParent, "turn-1"); err != nil || !found {
+		t.Fatalf("binding after refusal = found %v, err %v; want the durable binding intact", found, err)
+	}
+	// The child completes later: nothing is woken (the refused parent is
+	// terminal — no resurrection) and the child itself succeeds.
+	childEpoch, err := st.Lease(now, orphan, workerID, now.Add(time.Minute), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete(orphan, childEpoch, nil, []byte("orphan-result"))
+	if got, err := st.Get(orphan); err != nil {
+		t.Fatal(err)
+	} else if got.State != "succeeded" {
+		t.Fatalf("orphaned child = %q, want succeeded", got.State)
+	}
+	if got, err := st.Get(refusedParent); err != nil {
+		t.Fatal(err)
+	} else if got.State != "failed" {
+		t.Fatalf("refused parent resurrected after child completion: %q", got.State)
+	}
+
+	// --- Park half: a genuinely parked parent wakes on the same durable child
+	// without spending an attempt, and re-asks the same binding. ---
+	parkedParent := submit("parked")
+	shared := submit("shared-child")
+	if _, err := st.BindDependency(now, store.Dependency{ParentID: parkedParent,
+		Semantic: "turn-1", ChildID: shared, Capability: "child.work", Digest: "digest-parked"}); err != nil {
+		t.Fatal(err)
+	}
+	parkEpoch, err := st.Lease(now, parkedParent, workerID, now.Add(time.Minute), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SuspendDependency(now, parkedParent, parkEpoch, workerID, shared); err != nil {
+		t.Fatalf("park: %v", err)
+	}
+	// The child's terminal event arrives through the coordinator (onComplete's
+	// success branch calls WakeDependencies): the parked parent wakes.
+	sharedEpoch, err := st.Lease(now, shared, workerID, now.Add(time.Minute), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete(shared, sharedEpoch, nil, []byte("shared-result"))
+	if got, err := st.Get(parkedParent); err != nil {
+		t.Fatal(err)
+	} else if got.State != "eligible" {
+		t.Fatalf("parked parent after child completion = %q, want eligible (woken, not failed)", got.State)
+	} else if got.Attempt != 0 {
+		t.Fatalf("dependency wake consumed an attempt: got %d, want 0 before the next lease", got.Attempt)
+	}
+	if d, found, err := st.LookupDependency(parkedParent, "turn-1"); err != nil || !found {
+		t.Fatalf("parked binding = found %v, err %v", found, err)
+	} else if d.ChildID != shared {
+		t.Fatalf("parked binding names %q, want the same durable child %q", d.ChildID, shared)
+	}
+	if got, err := st.Get(shared); err != nil {
+		t.Fatal(err)
+	} else if got.State != "succeeded" {
+		t.Fatalf("shared child = %q, want succeeded", got.State)
 	}
 }

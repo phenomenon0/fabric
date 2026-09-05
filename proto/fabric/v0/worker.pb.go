@@ -154,9 +154,28 @@ type Capability struct {
 	// Explicit child-capability authority for a handler of this capability.
 	// Empty means it cannot delegate; this is a policy, not an ambient worker
 	// credential grant.
-	Delegates     []string `protobuf:"bytes,13,rep,name=delegates" json:"delegates,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Delegates []string `protobuf:"bytes,13,rep,name=delegates" json:"delegates,omitempty"`
+	// resumable declares that a handler of this capability replays from a
+	// durable journal/checkpoint after an interruption (contract §5:
+	// "declared continuation-capable handler"). It is the typed continuation
+	// marker: only a resumable handler may park a parent attempt on a delegated
+	// child (RequireDependency). Name-based allow-lists are not a contract.
+	Resumable bool `protobuf:"varint,14,opt,name=resumable" json:"resumable,omitempty"`
+	// cancellation_policy is what happens to this task's delegated children when
+	// the task itself is cancelled by an operator (or expires by deadline):
+	//
+	//	"" / "detach"           - children outlive the parent (default; a
+	//	                           cancelled parent's wait ends, children run on)
+	//	"owned_descendants"     - children created by this task are owned; when
+	//	                           the parent is cancelled and no other live
+	//	                           parent depends on a child, the child is
+	//	                           cancelled too (binding cancel_when_unreferenced)
+	//
+	// Attempt loss, approval waits and dependency waits never cascade: they do
+	// not cancel the parent row (contract §5, grand-plan Phase 3).
+	CancellationPolicy string `protobuf:"bytes,15,opt,name=cancellation_policy,json=cancellationPolicy" json:"cancellation_policy,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *Capability) Reset() {
@@ -278,6 +297,20 @@ func (x *Capability) GetDelegates() []string {
 		return x.Delegates
 	}
 	return nil
+}
+
+func (x *Capability) GetResumable() bool {
+	if x != nil {
+		return x.Resumable
+	}
+	return false
+}
+
+func (x *Capability) GetCancellationPolicy() string {
+	if x != nil {
+		return x.CancellationPolicy
+	}
+	return ""
 }
 
 type Advert struct {
@@ -417,7 +450,7 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\x04Cost\x12$\n" +
 	"\x0eper_call_micro\x18\x01 \x01(\x03R\fperCallMicro\x12$\n" +
 	"\x0eper_unit_micro\x18\x02 \x01(\x03R\fperUnitMicro\x12\x12\n" +
-	"\x04unit\x18\x03 \x01(\tR\x04unit\"\xf7\x03\n" +
+	"\x04unit\x18\x03 \x01(\tR\x04unit\"\xc6\x04\n" +
 	"\n" +
 	"Capability\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x126\n" +
@@ -439,7 +472,9 @@ const file_fabric_v0_worker_proto_rawDesc = "" +
 	"\frequest_type\x18\v \x01(\tR\vrequestType\x12\x1d\n" +
 	"\n" +
 	"reply_type\x18\f \x01(\tR\treplyType\x12\x1c\n" +
-	"\tdelegates\x18\r \x03(\tR\tdelegates\x1a8\n" +
+	"\tdelegates\x18\r \x03(\tR\tdelegates\x12\x1c\n" +
+	"\tresumable\x18\x0e \x01(\bR\tresumable\x12/\n" +
+	"\x13cancellation_policy\x18\x0f \x01(\tR\x12cancellationPolicy\x1a8\n" +
 	"\n" +
 	"AttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +

@@ -66,6 +66,15 @@ var alters = []string{
 	// The retention sweep's index (PruneEvents). An index, not a column, so
 	// the CREATE is unconditional and IF NOT EXISTS does the idempotence.
 	`CREATE INDEX IF NOT EXISTS tasks_finalized ON tasks(finalized_at) WHERE finalized_at IS NOT NULL`,
+	// §5 owned-descendant cancellation (phase-3 residuals). Three added
+	// columns, all with conservative defaults that preserve pre-upgrade
+	// behaviour exactly: 'detach' never cascades and 'leave_running' never
+	// cancels a child, so an old projection upgraded in place keeps every
+	// existing cancel semantics until a capability opts into ownership.
+	`ALTER TABLE tasks ADD COLUMN cancellation_policy TEXT NOT NULL DEFAULT 'detach'`,
+	`ALTER TABLE task_dependencies ADD COLUMN ownership TEXT NOT NULL DEFAULT 'owned'`,
+	`ALTER TABLE task_dependencies ADD COLUMN cancel_policy TEXT NOT NULL DEFAULT 'leave_running'`,
+	`CREATE INDEX IF NOT EXISTS task_dependencies_cancel ON task_dependencies(cancel_policy, child_task_id)`,
 }
 
 func migrate(db *sql.DB) error {

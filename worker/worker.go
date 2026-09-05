@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/phenomenon0/fabric/bus"
+	"github.com/phenomenon0/fabric/internal/apierror"
 	"github.com/phenomenon0/fabric/internal/capcontract"
 	"github.com/phenomenon0/fabric/internal/journal"
 	"github.com/phenomenon0/fabric/internal/protocol"
@@ -393,7 +394,13 @@ type Worker struct {
 type attempt struct {
 	epoch      uint64
 	capability string
-	cancel     context.CancelFunc
+	// resumable is the typed continuation marker of the capability this
+	// attempt runs (Capability.Resumable): the handler replays from a durable
+	// journal/checkpoint, which is what makes parking this attempt on a
+	// delegated child safe (contract §5). Name-based allow-lists are not a
+	// contract.
+	resumable bool
+	cancel    context.CancelFunc
 	// expires is the lease_until the Assign carried, pushed forward by every
 	// renew the coordinator answers. Zero means the coordinator granted no
 	// deadline, which is what the command lane and the worker's own tests do.
@@ -1121,19 +1128,22 @@ func RequireDependency(ctx context.Context, childID string) error {
 		return &RemoteError{E: &fabricv0.Error{Code: "LEASE_LOST", Retryable: true,
 			Message: "worker.RequireDependency: attempt no longer holds its lease"}}
 	}
-	// Until Capability carries a typed continuation contract, agent.run is the
-	// sole worker capability whose handler is known to replay from a journal.
-	// Other delegating handlers retain synchronous poll/await behavior.
-	if at.capability != "agent.run" {
+	// The typed continuation marker (Capability.Resumable), not a capability
+	// name, decides who may park: only a handler that replays from a durable
+	// journal/checkpoint may yield its reservation to a delegated child.
+	// Delegating handlers without the marker are refused the wait elsewhere
+	// (DelegateBytes), and any future continuation-capable adapter opts in by
+	// declaring the marker on its advert.
+	if !at.resumable {
 		w.mu.Unlock()
-		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
-			Message: "worker.RequireDependency: capability is not checkpoint-capable"}}
+		return &RemoteError{E: &fabricv0.Error{Code: apierror.ErrDependencyUnsupported.Code,
+			Message: "worker.RequireDependency: capability is not resumable (no continuation contract)"}}
 	}
 	at.dependencyMu.Lock()
 	if at.dependencyChild != "" && at.dependencyChild != childID {
 		at.dependencyMu.Unlock()
 		w.mu.Unlock()
-		return &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH",
+		return &RemoteError{E: &fabricv0.Error{Code: apierror.ErrDependencyUnsupported.Code,
 			Message: "worker.RequireDependency: attempt already waits for another child"}}
 	}
 	at.dependencyChild = childID
@@ -1225,6 +1235,12 @@ func DelegateBytesWithAttrs(ctx context.Context, capability string, request []by
 // dependencyParkRefused is the coded error a non-continuation-capable attempt
 // gets when its delegated child is still pending. It names the child so an
 // operator can see which durable child the failed parent left running.
+//
+// The code is DEPENDENCY_UNSUPPORTED, deliberately not SCHEMA_MISMATCH: this
+// is a runtime dependency-state refusal (the handler has no continuation
+// contract to park with), while existing consumers read SCHEMA_MISMATCH as a
+// request-vs-capability contract mismatch and attribute placement evidence
+// from it (FNDW3-01).
 func dependencyParkRefused(ctx context.Context, child string) error {
 	capability := ""
 	if w, _ := ctx.Value(workerKey{}).(*Worker); w != nil {
@@ -1238,7 +1254,7 @@ func dependencyParkRefused(ctx context.Context, child string) error {
 		capability = "unknown"
 	}
 	return &RemoteError{E: &fabricv0.Error{
-		Code: "SCHEMA_MISMATCH",
+		Code: apierror.ErrDependencyUnsupported.Code,
 		Message: fmt.Sprintf("fabric/worker: capability %q has no continuation contract; "+
 			"refusing to hold this attempt while delegated child %s is pending — parking a parent "+
 			"requires a checkpoint-capable handler", capability, child)}}
@@ -1248,7 +1264,7 @@ func (w *Worker) checkpointed(ctx context.Context) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	at := w.held[CallID(ctx)]
-	return at != nil && at.epoch == CallEpoch(ctx) && at.capability == "agent.run"
+	return at != nil && at.epoch == CallEpoch(ctx) && at.resumable
 }
 
 // RunJournalPage is one bounded page of a task's journal. NextSeq is the
@@ -2208,6 +2224,7 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler, cap *fabricv0.Capability) 
 	if cap != nil {
 		at.replyFp = append([]byte(nil), cap.GetReplyFp()...)
 		at.replyType = cap.GetReplyType()
+		at.resumable = cap.GetResumable()
 	}
 	// The grant is a duration, and both edges of the deadline are read from this
 	// worker's clock — never Assign.lease_until, which is an instant on the

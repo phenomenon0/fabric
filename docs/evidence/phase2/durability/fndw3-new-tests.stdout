@@ -1,0 +1,12 @@
+=== RUN   TestRecordSchemaAdvanceConcurrentExactlyOneWins
+--- PASS: TestRecordSchemaAdvanceConcurrentExactlyOneWins (0.02s)
+=== RUN   TestEngineListConcurrentWithBuildAndTrim
+--- PASS: TestEngineListConcurrentWithBuildAndTrim (0.05s)
+=== RUN   TestTrimRequiresJournal
+--- PASS: TestTrimRequiresJournal (0.01s)
+=== RUN   TestLegacyProjectionAutoAdoptsOnOpenAndReplays
+--- PASS: TestLegacyProjectionAutoAdoptsOnOpenAndReplays (0.04s)
+=== RUN   TestLegacyJournalWithoutRevisionStampAdoptsAndConvergesAcrossHosts
+--- PASS: TestLegacyJournalWithoutRevisionStampAdoptsAndConvergesAcrossHosts (0.06s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.194s

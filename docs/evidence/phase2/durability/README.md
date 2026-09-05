@@ -285,9 +285,11 @@ recovery with the journal — no new SQL table was created.
   a newer revision is refused (`ErrSchemaRevisionAhead`) before replay
   (downgrade-open refusal); a genesis image (ledger rows *or* staged parts)
   stamped with a future revision is refused before the genesis record is
-  appended. A projection with no recorded revision predates the ledger and is
-  accepted under the current canonical fingerprint — `RecordSchemaAdvance(0,1)`
-  records that adoption explicitly. The existing batch-`Schema` fingerprint
+  appended. A pre-revision projection (no recorded revision, canonical stored
+  schema) is adopted onto revision 1 automatically at its first protected open
+  by one journaled 0→1 record (`adoptLegacyRevision` — FNDW3-02), so in-place
+  and fresh-replay hosts converge; `RecordSchemaAdvance(from,to)` serves later
+  N→N+1 advances and records nothing on refusal. The existing batch-`Schema` fingerprint
   preflight (rows stamped with a different schema than the projection) is
   unchanged and is now pinned by a test.
 
@@ -457,3 +459,68 @@ Run from `/home/omen/Documents/Project/fabric`; logs below.
 | sanity: `go test -count=1 ./transitionlog/...` and `./bus/nats/...` | 0 (repairs-transitionlog-test.*, repairs-bus-nats-test.*) |
 | race: `go test -race -run 'TestEngineConcurrentBuildTrimRecoverIsSafe\|TestEnableJournalOnTrimmed\|TestTrimKeepsJournalValid\|TestStagedGenesisRefusesNonCanonical' ./store/` | 0 (repairs-race-store.*) |
 | race: `go test -race -run 'TestNATSPrefixTrim\|TestNATSReadRejectsHoles' ./transitionlog/` | 0 (repairs-race-tl.*) |
+
+---
+
+## FNDW3 repairs (store-side findings from the Wave-3 review)
+
+Closed against `docs/evidence/phase3-review/findings-wave3-2026-09-05.md`.
+Store/ only; no git ops. FNDW3-01/FNDW3-06 are worker/coordinator-level
+(SCHEMA_MISMATCH attribution, unowned-child outcome) and remain with the
+integrator; FNDW3-07/08/09/10 are notes already documented.
+
+- **FNDW3-02 (MAJOR) — schema.revision divergence for pre-revision journals →
+  legacy adopt-on-open.** `store/journal.go` `EnableJournal` now adopts a
+  pre-revision protected projection (no recorded revision row, stored schema
+  equal to the current canonical fingerprint) onto revision 1 at its first
+  open with ONE journaled 0→1 record (`adoptLegacyRevision`). The record's
+  content is fully determined by (journal origin, head sequence) and its
+  history entry uses `at_ms: 0`, so a crash-retry under the same head is a
+  byte-identical duplicate the journal's command deduplication resolves to the
+  original receipt — adoption happens exactly once per journal. Recording the
+  adoption in the journal (never only in the local DB) is what makes in-place
+  and fresh-replay hosts converge on identical schema_meta content, so the
+  StateDigest/checkpoint oracles hold for legacy journals too. Fail-closed
+  semantics are unchanged: the revision-ahead guard still refuses a projection
+  recorded under a newer revision (no silent downgrade); a projection whose
+  stored schema is not canonical is left unadopted rather than stamped. The
+  manual `RecordSchemaAdvance(0,1)` path is superseded for reachable legacy
+  stores (open adopts first); `RecordSchemaAdvance` remains the N→N+1 path and
+  now reads the recorded revision and history inside the journaled transaction.
+  Tests: `TestLegacyProjectionAutoAdoptsOnOpenAndReplays`,
+  `TestLegacyJournalWithoutRevisionStampAdoptsAndConvergesAcrossHosts` (a
+  journal whose genesis record genuinely carries no revision stamp — created
+  via staged genesis from a read-only snapshot of a pre-revision ledger — is
+  opened in place, checkpointed, recovered onto a fresh host and full-replayed:
+  identical revision, identical adoption history, identical StateDigest).
+
+- **FNDW3-03 (MINOR) — RecordSchemaAdvance check-then-act.** All state reads
+  (recorded revision, history) now happen inside the journal-serialized
+  transaction `begin()` opens, so the from-check and the write are one atomic
+  decision. Test: `TestRecordSchemaAdvanceConcurrentExactlyOneWins` — 8
+  concurrent advances against a recorded-revision-0 projection: exactly one
+  records (head +1, history has exactly one 0→1 entry), the losers refuse with
+  `ErrSchemaAdvanceRefused`.
+
+- **FNDW3-04 (MINOR) — engine lock covers the read surface.** `List`/`
+  committed` now hold `e.mu`, so no concurrent List can observe a directory
+  mid-Build or mid-Trim. Test: `TestEngineListConcurrentWithBuildAndTrim`
+  (parallel Build/Trim/List churn; every List snapshot consistent, root stays
+  recoverable; race-clean).
+
+- **FNDW3-05 (MINOR) — Trim requires the journal.** `Trim` now returns an error
+  for a nil log (content-only retention would silently reintroduce the
+  FNDW2-03 hazard); every caller passes its journal. Test:
+  `TestTrimRequiresJournal` (nil-log Trim refused, removes nothing).
+
+### FNDW3 commands and exit codes
+
+Run from `/home/omen/Documents/Project/fabric`; logs below.
+
+| Command | Exit |
+|---|---|
+| `GOTOOLCHAIN=auto go test -count=1 ./store/...` | 0 (fndw3-store-full-test.*) |
+| `GOTOOLCHAIN=auto go test -count=1 ./transitionlog/...` | 0 (fndw3-transitionlog-test.*) |
+| `GOTOOLCHAIN=auto go vet ./store/ ./transitionlog/` | 0 (fndw3-vet.*) |
+| `go test -count=1 -v -run 'TestLegacy\|TestRecordSchemaAdvanceConcurrent\|TestEngineListConcurrent\|TestTrimRequiresJournal' ./store/` | 0 (fndw3-new-tests.*) |
+| race: `go test -race -run 'TestLegacy\|TestRecordSchemaAdvanceConcurrent\|TestEngineListConcurrent\|TestEngineConcurrent\|TestTrimRequiresJournal' ./store/` | 0 (fndw3-race-store.*) |

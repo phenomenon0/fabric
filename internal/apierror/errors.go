@@ -86,6 +86,14 @@ var (
 	ErrUnauthorized             = &Error{Code: "UNAUTHORIZED"}                     // §9.4; principal != claimed worker_id
 	ErrStaleCoordinator         = &Error{Code: "STALE_COORDINATOR"}                // §13.1; a higher coord_epoch was seen
 	ErrNotFound                 = &Error{Code: "NOT_FOUND"}                        // task unknown to this coordinator
+	// ErrDependencyUnsupported is a RUNTIME dependency-state refusal, not a
+	// request-vs-capability contract mismatch: a handler that has no
+	// continuation contract (Capability.Resumable is false) tried to park its
+	// attempt on a delegated child that is still pending. SCHEMA_MISMATCH must
+	// not carry this outcome — existing consumers read that code as a
+	// capability-contract mismatch and attribute placement evidence from it.
+	// Non-retryable by default: re-running the same handler parks the same way.
+	ErrDependencyUnsupported = &Error{Code: "DEPENDENCY_UNSUPPORTED"}
 )
 
 // Proto converts to the wire form. RetryAfter is truncated to milliseconds,
@@ -126,11 +134,11 @@ func (e *Error) Proto() *fabricv0.Error {
 //
 // A set-but-codeless wire error is the same failure one step in: Code is the
 // branch key §4.2 is built on, so an *Error with an empty one matches none of
-// the thirteen sentinels, defaults Retryable to false, and makes §5.3's FAIL
+// the frozen sentinels, defaults Retryable to false, and makes §5.3's FAIL
 // finalize a task that should have retried. Both paths §10 names reach here —
 // Complete{outcome: error{}} and a refusing worker's AssignAck.error — so the
 // decode boundary substitutes a code rather than passing one through. It is
-// SCHEMA_MISMATCH, not a new fourteenth code: a peer that cannot name its own
+// SCHEMA_MISMATCH, not a new code: a peer that cannot name its own
 // failure is not speaking this protocol, and that is exactly what placement
 // already does about a peer whose fingerprint disagrees.
 func ErrorFromProto(p *fabricv0.Error) error {

@@ -615,10 +615,14 @@ func (e *CheckpointEngine) inventory() (engineInventory, error) {
 	return inv, nil
 }
 
-// committed returns the parseable committed checkpoints, newest first. Use it
-// for operations and evidence; Recover and Trim use inventory() so that
-// unreadable (bit-rotted) manifests are never confused with an empty root.
+// committed returns the parseable committed checkpoints, newest first. It
+// takes the engine lock so a concurrent List cannot observe a directory mid-
+// Build or mid-Trim; Recover and Trim use inventory() under the lock they
+// already hold, so that unreadable (bit-rotted) manifests are never confused
+// with an empty root.
 func (e *CheckpointEngine) committed() ([]ckCommitted, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	inv, err := e.inventory()
 	if err != nil {
 		return nil, err
@@ -827,22 +831,25 @@ func (e *CheckpointEngine) RecoverToStore(ctx context.Context, targetPath string
 }
 
 // Trim removes unusable or old checkpoint directories, keeping at most `keep`
-// Recover-usable generations (newest first). "Usable" is journal-aware when
-// `log` is non-nil — the same content + journal-validity predicate Recover
-// selects on — so Trim can never delete the checkpoint the journal would
-// actually fall back to while retaining a newer, content-valid but
-// journal-conflicting checkpoint for a different journal generation. Trim
-// never deletes the sole usable checkpoint, and when no usable checkpoint
-// exists it refuses to delete anything if committed (parseable or unreadable)
-// checkpoints remain — a bit-rotted manifest is kept for inspection instead of
-// being GC'd as an interrupted upload. Interrupted (never-committed) upload
-// directories are swept only when a usable checkpoint remains, except that a
-// root holding only interrupted uploads (never built a checkpoint) is cleaned
-// as pure garbage. Pass log == nil for content-only retention (callers without
-// journal context; journal-aware callers should always pass their log).
+// Recover-usable generations (newest first). "Usable" is the same content +
+// journal-validity predicate Recover selects on, so Trim can never delete the
+// checkpoint the journal would actually fall back to while retaining a newer,
+// content-valid but journal-conflicting checkpoint for a different journal
+// generation. `log` is required: retention without journal context would
+// silently reintroduce the FNDW2-03 hazard (deleting the journal-valid
+// fallback). Trim never deletes the sole usable checkpoint, and when no usable
+// checkpoint exists it refuses to delete anything if committed (parseable or
+// unreadable) checkpoints remain — a bit-rotted manifest is kept for
+// inspection instead of being GC'd as an interrupted upload. Interrupted
+// (never-committed) upload directories are swept only when a usable checkpoint
+// remains, except that a root holding only interrupted uploads (never built a
+// checkpoint) is cleaned as pure garbage.
 func (e *CheckpointEngine) Trim(ctx context.Context, log transitionlog.Log, keep int) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if log == nil {
+		return 0, errors.New("fabric/store: Trim requires the authoritative journal for journal-aware retention")
+	}
 	if keep <= 0 {
 		keep = 1
 	}
@@ -861,9 +868,6 @@ func (e *CheckpointEngine) Trim(ctx context.Context, log transitionlog.Log, keep
 	contentAndJournalValid := func(c ckCommitted) bool {
 		if err := verifyDir(c.dir, c.m.Parts, c.m.ContentHash, c.m.Format); err != nil {
 			return false
-		}
-		if log == nil {
-			return true
 		}
 		return e.verifyJournal(ctx, c.m, log) == nil
 	}

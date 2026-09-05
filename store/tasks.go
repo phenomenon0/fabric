@@ -69,6 +69,9 @@ type Task struct {
 	// caused this one to be minted, empty for a locally submitted task. One
 	// hop, not a chain (D4).
 	Parent string
+	// CancellationPolicy is §5's owned-descendant rule for this task (declared
+	// by the capability at Submit): 'detach' (default) or 'owned_descendants'.
+	CancellationPolicy string
 }
 
 // Submission is what Submit inserts. The coordinator fills Requires, Idempotent
@@ -117,6 +120,10 @@ type Submission struct {
 	// caused this one to be minted, set by the relay handler on a cross-cell
 	// delegate and left empty by every local Submit.
 	Parent string
+	// CancellationPolicy is §5's owned-descendant rule for this task: 'detach'
+	// (default) or 'owned_descendants'. Filled by the submitter from the
+	// capability's declaration, exactly like Idempotent and MaxAttempts.
+	CancellationPolicy string
 }
 
 // MaxPendingError is an atomic Submit refusal. The count and INSERT are read
@@ -193,14 +200,14 @@ const taskCols = `task_id, queue_id, capability, scope, attrs_json, requires_jso
 		reply_fp, reply_type, contract_fp, capability_timeout_ms, request,
 		request_ref, inputs_json, idempotency_key, idempotent, priority, est_cost_micro, cost_micro, state,
 	block_reason, attempt, max_attempts, lease_owner, lease_node, lease_epoch, lease_until, reserved_json, not_before,
-	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json, principal, run_token, parent`
+	deadline, created_at, updated_at, finalized_at, result, result_ref, error_json, trace_json, principal, run_token, parent, cancellation_policy`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (*Task, error) {
 	var t Task
 	var attrs, requires, inputs, trace string
-	var reqRef, idem, block, owner, leaseNode, resRef, reserved, errJSON, principal, runToken, parent sql.NullString
+	var reqRef, idem, block, owner, leaseNode, resRef, reserved, errJSON, principal, runToken, parent, cancelPolicy sql.NullString
 	var leaseUntil, notBefore, deadline, finalized sql.NullInt64
 	var created, updated int64
 	var capabilityTimeoutMS int64
@@ -209,7 +216,7 @@ func scanTask(row scanner) (*Task, error) {
 		&t.ReplyFP, &t.ReplyType, &t.ContractFP, &capabilityTimeoutMS, &t.Request,
 		&reqRef, &inputs, &idem, &idempotent, &t.Priority, &t.EstCostMicro, &t.CostMicro, &t.State,
 		&block, &t.Attempt, &t.MaxAttempts, &owner, &leaseNode, &t.LeaseEpoch, &leaseUntil, &reserved, &notBefore,
-		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace, &principal, &runToken, &parent)
+		&deadline, &created, &updated, &finalized, &t.Result, &resRef, &errJSON, &trace, &principal, &runToken, &parent, &cancelPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +254,10 @@ func scanTask(row scanner) (*Task, error) {
 	t.LeaseOwner, t.LeaseNode, t.ResultRef, t.Idempotent = owner.String, leaseNode.String, resRef.String, idempotent == 1
 	t.Principal, t.RunToken = principal.String, runToken.String
 	t.Parent = parent.String
+	t.CancellationPolicy = cancelPolicy.String
+	if t.CancellationPolicy == "" {
+		t.CancellationPolicy = TaskPolicyDetach
+	}
 	t.LeaseUntil, t.NotBefore = tm(leaseUntil), tm(notBefore)
 	t.Deadline, t.FinalizedAt = tm(deadline), tm(finalized)
 	t.CreatedAt, t.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
@@ -303,6 +314,15 @@ func (s *Store) Get(id string) (*Task, error) {
 func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool, err error) {
 	if sub.Queue == "" || sub.Capability == "" || sub.EstCostMicro < 0 || sub.MaxAttempts < 0 {
 		return "", false, errors.New("fabric/store: submission has an invalid queue, capability, cost, or attempts")
+	}
+	// §5: the owned-descendant policy is a frozen part of the task's contract,
+	// declared by the capability. An unknown value fails closed at Submit, not
+	// at Cancel time.
+	if sub.CancellationPolicy == "" {
+		sub.CancellationPolicy = TaskPolicyDetach
+	}
+	if sub.CancellationPolicy != TaskPolicyDetach && sub.CancellationPolicy != TaskPolicyOwnedDescendants {
+		return "", false, fmt.Errorf("fabric/store: submission declares unknown cancellation policy %q", sub.CancellationPolicy)
 	}
 	attrs, err := json.Marshal(orEmptyAttrs(sub.Attrs))
 	if err != nil {
@@ -400,8 +420,9 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 		  (task_id, queue_id, capability, scope, attrs_json, requires_json, request_fp, request_type,
 		   reply_fp, reply_type, contract_fp, capability_timeout_ms, request, request_ref,
 		   inputs_json, idempotency_key, idempotent, priority, est_cost_micro, state, block_reason, attempt,
-		   max_attempts, not_before, deadline, created_at, updated_at, trace_json, principal, run_token, parent)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?)
+		   max_attempts, not_before, deadline, created_at, updated_at, trace_json, principal, run_token, parent,
+		   cancellation_policy)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING task_id`,
 		newID, sub.Queue, sub.Capability, sub.Scope, string(attrs), requires, bytesOrEmpty(sub.RequestFP), sub.RequestType,
@@ -409,7 +430,7 @@ func (s *Store) Submit(now time.Time, sub Submission) (id string, existing bool,
 		strOrNil(sub.RequestRef), string(inputs), strOrNil(sub.IdempotencyKey), idempotent, sub.Priority,
 		sub.EstCostMicro, state, strOrNil(sub.BlockReason), maxAttempts,
 		msOrNil(sub.NotBefore), msOrNil(sub.Deadline), ms(now), ms(now), trace,
-		claim.SubmitterPrincipal, runToken, strOrNil(sub.Parent))
+		claim.SubmitterPrincipal, runToken, strOrNil(sub.Parent), sub.CancellationPolicy)
 	err = row.Scan(&id)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

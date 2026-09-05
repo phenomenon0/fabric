@@ -75,6 +75,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   parent          TEXT,                          -- '<cell>/<task_id>' of the delegating task (§13.2); NULL when local
   principal       TEXT,                          -- §B.3.2 submitter identity; NULL on rows from before Tier 2
   run_token       TEXT,                          -- §B.3.1 ValueHash of the run claim; NULL on rows from before Tier 2
+  -- §5 owned-descendant cancellation: what cancelling this task does to the
+  -- children it delegated. 'detach' (default) = children outlive the parent;
+  -- 'owned_descendants' = when the parent is cancelled (user or deadline) and
+  -- no other live parent depends on a child, that child is cancelled too.
+  -- Attempt loss, approval waits and dependency waits never cancel the parent
+  -- row, so they never cascade.
+  cancellation_policy TEXT NOT NULL DEFAULT 'detach'
+                    CHECK (cancellation_policy IN ('detach','owned_descendants')),
   CHECK ((finalized_at IS NULL) = (state NOT IN ('succeeded','failed','cancelled')))   -- River's invariant
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem  ON tasks(queue_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -107,9 +115,21 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
   request_digest TEXT NOT NULL,
   attrs_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
+  -- §5 binding ownership/cancellation semantics (SemanticChildBinding):
+  --   ownership: 'owned' (this parent created/owns the child) | 'shared'
+  --   cancel_policy: 'leave_running' (default) | 'cancel_when_unreferenced'
+  -- The cascade cancels a child only when its binding says
+  -- 'cancel_when_unreferenced' AND no other LIVE parent (state not terminal)
+  -- binds the child: a shared child survives one parent's cancellation while
+  -- another live parent still depends on it, and the final dependent's
+  -- cancellation is what the policy above decides.
+  ownership   TEXT NOT NULL DEFAULT 'owned' CHECK (ownership IN ('owned','shared')),
+  cancel_policy TEXT NOT NULL DEFAULT 'leave_running'
+              CHECK (cancel_policy IN ('cancel_when_unreferenced','leave_running')),
   PRIMARY KEY (parent_task_id, semantic_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS task_dependencies_child ON task_dependencies(child_task_id);
+CREATE INDEX IF NOT EXISTS task_dependencies_cancel ON task_dependencies(cancel_policy, child_task_id);
 
 -- §C.2.1 in the coordinator store (§C.3): the ledger half of the secrets vault,
 -- the same table shape as agentd's own SQLite vault. Fabric never encrypts —

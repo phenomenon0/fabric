@@ -232,8 +232,33 @@ type Capability struct {
 	// this capability may request through DelegateBytes. Empty means no
 	// delegation; workers never receive ambient authority to submit work.
 	Delegates []string
-	Redact    func(proto.Message) proto.Message // for logs
+	// Resumable is the typed continuation marker (contract §5: "declared
+	// continuation-capable handler"): a handler of a resumable capability
+	// replays from a durable journal/checkpoint after an interruption, which is
+	// what makes parking an attempt on a delegated child (RequireDependency)
+	// safe. It is a contract field: it rides the advert fingerprint exactly
+	// like Risk and Idempotent.
+	Resumable bool
+	// CancelPolicy is what user-cancelling (or deadline-expiring) a task of
+	// this capability does to its delegated children. CancelOwnedDescendants
+	// makes the task own its children: when it is cancelled and no other live
+	// parent depends on a child, the child is cancelled too. CancelDetach (the
+	// default) leaves children running. Attempt loss, approval waits and
+	// dependency waits never cancel the parent row, so they never cascade.
+	CancelPolicy string
+	Redact       func(proto.Message) proto.Message // for logs
 }
+
+// Owned-descendant cancellation policies for Capability.CancelPolicy.
+const (
+	// CancelDetach leaves a task's delegated children running when the task is
+	// cancelled. It is the default and the pre-ownership behaviour.
+	CancelDetach = "detach"
+	// CancelOwnedDescendants makes a task own the children it delegated: when
+	// the task is cancelled and no other live parent depends on a child, that
+	// child is cancelled with it.
+	CancelOwnedDescendants = "owned_descendants"
+)
 
 // The eight task states (BLUEPRINT §5.1) and the thirteen task_event types
 // (§5.2's twelve plus HELD, disclosed in §21). Both vocabularies are protocol, not implementation detail: the

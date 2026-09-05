@@ -489,3 +489,173 @@ func TestEngineConcurrentBuildTrimRecoverIsSafe(t *testing.T) {
 		t.Fatal("winning recovery target state corrupted")
 	}
 }
+
+// --- FNDW3-03: concurrent RecordSchemaAdvance serialization ---
+
+// TestRecordSchemaAdvanceConcurrentExactlyOneWins races two or more advances
+// against a projection whose recorded revision is 0 (pre-adoption). The
+// from-check and the write happen inside the journal-serialized transaction,
+// so exactly one advance records and the losers refuse with
+// ErrSchemaAdvanceRefused — history is never double-recorded.
+func TestRecordSchemaAdvanceConcurrentExactlyOneWins(t *testing.T) {
+	l := transitionlog.NewMemory()
+	startJournalTerm(t, l, 1)
+	s, path := openJournalAt(t, l, 1, true, nil)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A recorded revision of 0 models a projection that adoption has not
+	// reached yet (row present, so EnableJournal's absent-row adopt-on-open
+	// does not fire) — the state RecordSchemaAdvance's from==current guard
+	// protects.
+	rawExec(t, path, `UPDATE schema_meta SET value='0' WHERE key_name='schema.revision'`)
+	legacy, err := OpenJournal(t.Context(), path, JournalConfig{Log: l, Term: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if rev, _ := legacy.SchemaRevision(); rev != 0 {
+		t.Fatalf("setup: revision = %d, want 0", rev)
+	}
+	headBefore, _ := l.Head(t.Context())
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := legacy.RecordSchemaAdvance(0, CurrentSchemaRevision); err != nil && !errors.Is(err, ErrSchemaAdvanceRefused) {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	headAfter, _ := l.Head(t.Context())
+	if headAfter.Sequence != headBefore.Sequence+1 {
+		t.Fatalf("concurrent advances appended %d records, want exactly one", headAfter.Sequence-headBefore.Sequence)
+	}
+	history, err := legacy.SchemaAdvanceHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].From != 0 || history[0].To != CurrentSchemaRevision {
+		t.Fatalf("concurrent advances recorded history = %+v, want exactly one 0->%d record", history, CurrentSchemaRevision)
+	}
+	if rev, _ := legacy.SchemaRevision(); rev != CurrentSchemaRevision {
+		t.Fatalf("revision after concurrent advances = %d, want %d", rev, CurrentSchemaRevision)
+	}
+}
+
+// --- FNDW3-04: List/committed under the engine lock ---
+
+// TestEngineListConcurrentWithBuildAndTrim exercises the read surface while
+// Build and Trim mutate the root: List/committed now hold the engine lock, so
+// every snapshot is consistent — no torn manifests, no error mid-deletion —
+// and the root stays recoverable afterwards.
+func TestEngineListConcurrentWithBuildAndTrim(t *testing.T) {
+	l := transitionlog.NewMemory()
+	startJournalTerm(t, l, 1)
+	cas := newCAS()
+	s, _ := openJournalAt(t, l, 1, true, cas.verify)
+	populateRich(t, s, cas)
+	e := newCkEngine(t, 4096, nil)
+	if _, err := e.Build(t.Context(), s, l); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for w := 0; w < 3; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			switch w % 3 {
+			case 0:
+				for i := 0; i < 8; i++ {
+					if _, err := e.Build(t.Context(), s, l); err != nil {
+						errs <- err
+						return
+					}
+				}
+			case 1:
+				for i := 0; i < 8; i++ {
+					if _, err := e.Trim(t.Context(), l, 2); err != nil {
+						errs <- err
+						return
+					}
+				}
+			case 2:
+				for i := 0; i < 40; i++ {
+					list, err := e.List()
+					if err != nil {
+						errs <- err
+						return
+					}
+					for _, m := range list {
+						if m.AppliedSeq == 0 || m.ContentHash == "" || len(m.Parts) == 0 {
+							errs <- fmt.Errorf("List returned an inconsistent manifest: %+v", m)
+							return
+						}
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	// The root stays recoverable after the churn.
+	list, err := e.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) < 1 {
+		t.Fatal("churn left no committed checkpoint")
+	}
+	if _, err := e.Recover(t.Context(), l, filepath.Join(t.TempDir(), "final.db")); err != nil {
+		t.Fatalf("root unrecoverable after concurrent List/Build/Trim: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// --- FNDW3-05: Trim requires the authoritative journal ---
+
+// TestTrimRequiresJournal pins that retention without journal context is
+// refused: the FNDW2-03 hazard (content-only retention deleting the
+// journal-valid fallback) must not be reachable through a nil log.
+func TestTrimRequiresJournal(t *testing.T) {
+	l := transitionlog.NewMemory()
+	startJournalTerm(t, l, 1)
+	s, _ := openJournalAt(t, l, 1, true, nil)
+	e := newCkEngine(t, 0, nil)
+	if _, err := e.Build(t.Context(), s, l); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := filepath.Join(e.dir, checkpointDirPrefix+"interrupted")
+	if err := os.MkdirAll(interrupted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(interrupted, "part-000001.json"), []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := e.Trim(t.Context(), nil, 1); err == nil || removed != 0 {
+		t.Fatalf("Trim(nil log) = %d, %v; want a refusal that removes nothing", removed, err)
+	}
+	if _, err := os.Stat(interrupted); err != nil {
+		t.Fatal("refused Trim still removed the interrupted directory")
+	}
+	if list, _ := e.List(); len(list) != 1 {
+		t.Fatalf("refused Trim removed committed checkpoints: %d remain", len(list))
+	}
+}
