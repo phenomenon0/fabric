@@ -123,6 +123,41 @@ type Config struct {
 	// empty; nil preserves current compatibility but leaves the advert layer's
 	// withdrawal to the parent integration.
 	Withdraw func(capability string) error
+
+	// ---- Phase-5 send-boundary mediation (grand-plan §5 Phase 5) ----
+	//
+	// Every effectful send (device.command / device.admin) must pass the
+	// checked seam before it reaches the wire: prove a scoped grant from the
+	// coordinator-controlled authority, persist the action identity/digest in
+	// the durable send ledger, and honour surface quarantine (G1–G3/G5).
+	//
+	// Authority is that scoped-grant source. nil fails effects closed: without
+	// a verifiable grant no effect leaves this process. A caller-supplied
+	// `approval` object is never authority.
+	Authority GrantAuthority
+	// EnforcerID names this gateway in each grant's audience_enforcer_ids.
+	// Empty defaults to "enforcer-halgw".
+	EnforcerID string
+	// Ledger is the directory for the durable send ledger (CT08/CT28). Effect
+	// sends are refused when it is empty (fail closed) or when the ledger
+	// cannot be opened (host/state loss quarantines unresolved effects; an
+	// empty new ledger never authorizes blind replay).
+	Ledger string
+	// LedgerIdentity pins the expected ledger installation identity. When set
+	// and the on-disk ledger carries a different identity, effects are refused
+	// until an operator reconciles (a restored ledger from another host must
+	// not authorize sends under this host's authority).
+	LedgerIdentity string
+	// QuarantineWindow is G3's hold window from a stop/revocation receipt. It
+	// is floored at MinQuarantineWindow (5000 ms); zero uses the floor.
+	QuarantineWindow time.Duration
+	// ObservedStopped reports whether an independent observation has certified
+	// stopped/released state for an endpoint surface (G4). nil means a
+	// quarantined surface can never be admitted by observation and stays
+	// refused (fail closed).
+	ObservedStopped func(endpoint string) bool
+	// Now overrides the clock. Tests set it; nothing else should.
+	Now func() time.Time
 }
 
 // Register advertises the three lanes for every endpoint halgw can currently
@@ -174,6 +209,16 @@ type adapter struct {
 	eps []endpoint
 	// fails counts consecutive /list failures. See probeGiveUp.
 	fails int
+
+	// auth is the send-boundary grant authority (Phase 5). enforcer is this
+	// gateway's audience name. guard holds surface quarantine state (G1–G4).
+	// ledger is the durable send ledger, opened lazily on the first effect
+	// send; nil when Config.Ledger is empty (effects refused, fail closed).
+	auth     GrantAuthority
+	enforcer string
+	now      func() time.Time
+	guard    *surfaceGuard
+	ledger   *sendLedger
 }
 
 // probeGiveUp is how many consecutive failed roster reads make this adapter
@@ -227,7 +272,20 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 	if cfg.Refresh <= 0 {
 		cfg.Refresh = refreshEvery
 	}
-	return &adapter{f: f, cfg: cfg, log: cfg.Log}, nil
+	if cfg.EnforcerID == "" {
+		cfg.EnforcerID = "enforcer-halgw"
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	a := &adapter{f: f, cfg: cfg, log: cfg.Log,
+		auth: cfg.Authority, enforcer: cfg.EnforcerID, now: now}
+	a.guard = newSurfaceGuard(cfg.QuarantineWindow, now, cfg.ObservedStopped)
+	if cfg.Ledger != "" {
+		a.ledger = newSendLedger(cfg.Ledger, cfg.LedgerIdentity, now, cfg.Log)
+	}
+	return a, nil
 }
 
 // ---- roster --------------------------------------------------------------
@@ -419,6 +477,14 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 				Hint:    "name one in the request, or place with fabric.Attr(\"node\", …)"}
 		}
 
+		// actionID and kind are needed by the send ledger and the surface
+		// guard on the effect lanes; on the query lane they stay unused.
+		actionID := fields["action_id"].GetStringValue()
+		kind := "hal"
+		if k, ok := a.kindOf(ep); ok {
+			kind = k
+		}
+
 		// A roster this adapter no longer believes in is a refusal, not a
 		// three-minute HTTP timeout. fabric has no retract, so a dead halgw
 		// leaves the last advert on the wire until this process exits; this is
@@ -444,6 +510,24 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 				Message: "fabric/halgw: " + method + " belongs to the " + contract.Door +
 					" door, but " + ep + " is " + kind,
 				Hint: "place against an endpoint with the matching kind attribute"}
+		}
+
+		// ---- the checked seam (Phase 5; G5) -------------------------------
+		// Every non-query actuation funnels through mediate before the wire:
+		// scoped-grant + digest/expiry verification, the durable send ledger,
+		// and the renderer-surface guard. This is the one mediation point; the
+		// code below it is reached only when mediation says ready. A
+		// caller-supplied approval object is never consulted as authority.
+		if lane != CapQuery {
+			ready, dup, err := a.mediate(ctx, lane, ep, method, kind, fields)
+			if err != nil {
+				return nil, err
+			}
+			if !ready {
+				// A duplicate same-ID request: the recorded status is the
+				// answer; nothing is newly sent (CT08).
+				return structpb.NewStruct(dup)
+			}
 		}
 
 		body := map[string]any{"endpoint": ep, "method": method}
@@ -488,9 +572,18 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 			Error    halErr         `json:"error"`
 		}
 		if err := a.post(ctx, "/call", body, &res); err != nil {
+			if lane != CapQuery {
+				// Dispatch may already have happened; record the uncertainty
+				// durably (and quarantine renderer surfaces, G3) before the
+				// at-most-once answer leaves.
+				a.settleOutcome(actionID, StatusUncertain, nil, ep, method, kind)
+			}
 			return nil, callTransportError(lane, ep+" "+method, err)
 		}
 		if !res.OK {
+			if lane != CapQuery {
+				a.settleOutcome(actionID, StatusRejected, res.Error.Receipt, ep, method, kind)
+			}
 			if res.Fence {
 				// A busy answer for a fenced /call is halgw's pre-dispatch boot
 				// fence refusal, not a presentation lease conflict.  Keep both
@@ -500,6 +593,9 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 					Hint:    "re-stage assets and re-acquire the scene; the reply's boot_id is the new fence"}
 			}
 			return nil, res.Error.toFabric(lane, ep+" "+method)
+		}
+		if lane != CapQuery {
+			a.settleOutcome(actionID, StatusSent, res.Receipt, ep, method, kind)
 		}
 		out := map[string]any{"endpoint": ep, "method": method, "ms": res.MS}
 		if res.ActionID != "" {

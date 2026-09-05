@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -134,6 +135,22 @@ func openFabric(t *testing.T) *fabric.Fabric {
 func register(t *testing.T, f *fabric.Fabric, s *fake, cfg Config) *adapter {
 	t.Helper()
 	cfg.URL, cfg.Token, cfg.Log = s.URL, "tok", quiet()
+	if cfg.Authority == nil {
+		// The Phase-5 checked seam refuses effects without a grant authority.
+		// These transport/roster/lane tests are not about authority, so the
+		// test double stands in for a coordinator that already vetted the
+		// task; authority semantics have their own strict fixtures.
+		cfg.Authority = permissiveAuthority{}
+	}
+	if cfg.Ledger == "" {
+		cfg.Ledger = filepath.Join(t.TempDir(), "sendledger")
+	}
+	if cfg.Now == nil {
+		// Deterministic adapter clock: effect mediation (expiry, ledger,
+		// quarantine) must not depend on wall time in tests. The fixture
+		// grant windows (grants.json) sit around this instant.
+		cfg.Now = func() time.Time { return time.UnixMilli(1757000500000) }
+	}
 	a, err := newAdapter(f, cfg)
 	if err != nil {
 		t.Fatalf("newAdapter: %v", err)
@@ -145,6 +162,49 @@ func register(t *testing.T, f *fabric.Fabric, s *fake, cfg Config) *adapter {
 		t.Fatalf("provide: %v", err)
 	}
 	return a
+}
+
+// permissiveAuthority is the test double for a coordinator that has already
+// vetted the task: every grant resolves to a wildcard grant (see
+// ScopedGrant.wildcard — unexported, test-only, JSON-invisible), so effect
+// sends still exercise proof identity, the durable ledger and the surface
+// guard without making transport tests into authority tests.
+type permissiveAuthority struct{}
+
+func (permissiveAuthority) Grant(_ context.Context, id string) (*ScopedGrant, error) {
+	return &ScopedGrant{GrantID: id, wildcard: true}, nil
+}
+func (permissiveAuthority) ObservedGeneration(context.Context, string) (string, bool, error) {
+	return "", true, nil
+}
+func (permissiveAuthority) RevocationEpoch(context.Context, string) (uint64, error) { return 0, nil }
+func (permissiveAuthority) Lease(context.Context, string) (uint64, uint64, bool, error) {
+	return 0, 0, true, nil
+}
+
+// effectProofs is the identity an effectful send needs at the checked seam:
+// durable action identity + canonical digest + expiry + a grant claim. A
+// distinct action id per call keeps the send ledger from treating two calls in
+// one test as one logical action.
+func effectProofs(actionID string) map[string]any {
+	return map[string]any{
+		"action_id":      actionID,
+		"request_digest": "sha256:" + strings.Repeat("a", 64),
+		"expires_at_ms":  time.Now().Add(2 * time.Minute).UnixMilli(),
+		"grant_id":       "grant-" + actionID,
+	}
+}
+
+// mergeMaps overlays extra fields onto a base request map.
+func mergeMaps(base, extra map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
 }
 
 func call(t *testing.T, a *adapter, lane string, req map[string]any) (*structpb.Struct, error) {
@@ -218,15 +278,14 @@ func TestActionProofFieldsReachGateway(t *testing.T) {
 	s := newFake(t, pad("ipad-b", "hal"))
 	a := register(t, f, s, Config{})
 	expiry := time.Now().Add(time.Minute).UnixMilli()
-	_, err := call(t, a, CapCommand, map[string]any{
-		"endpoint":       "hal://fleet/ipad-b/hal",
-		"method":         "display.setBrightness",
-		"action_id":      "brightness-1",
-		"request_digest": "sha256:" + strings.Repeat("a", 64),
-		"expires_at_ms":  expiry,
-		"preconditions":  map[string]any{},
-		"approval":       map[string]any{"grant": "test"},
+	req := mergeMaps(effectProofs("brightness-1"), map[string]any{
+		"endpoint":      "hal://fleet/ipad-b/hal",
+		"method":        "display.setBrightness",
+		"preconditions": map[string]any{},
+		"approval":      map[string]any{"grant": "test"},
+		"expires_at_ms": expiry,
 	})
+	_, err := call(t, a, CapCommand, req)
 	if err != nil {
 		t.Fatalf("proof-bearing call: %v", err)
 	}
@@ -363,8 +422,8 @@ func TestAFencedCallIsRefusedBeforeItReachesTheDevice(t *testing.T) {
 
 	// The pad reboots between the caller reading boot_id and using it.
 	s.bootID = "boot-2"
-	_, err := call(t, a, CapCommand, map[string]any{
-		"endpoint": ep, "method": "scene.present", "boot_id": "boot-1"})
+	_, err := call(t, a, CapCommand, mergeMaps(effectProofs("scene-fence-1"), map[string]any{
+		"endpoint": ep, "method": "scene.present", "boot_id": "boot-1"}))
 	if err == nil {
 		t.Fatal("a call fenced on a stale boot_id succeeded")
 	}
@@ -380,8 +439,8 @@ func TestAFencedCallIsRefusedBeforeItReachesTheDevice(t *testing.T) {
 	}
 
 	// Matching, it runs, and the reply hands back the fence for the next call.
-	out, err := call(t, a, CapCommand, map[string]any{
-		"endpoint": ep, "method": "scene.present", "boot_id": "boot-2"})
+	out, err := call(t, a, CapCommand, mergeMaps(effectProofs("scene-fence-2"), map[string]any{
+		"endpoint": ep, "method": "scene.present", "boot_id": "boot-2"}))
 	if err != nil {
 		t.Fatalf("a call fenced on the current boot_id: %v", err)
 	}
@@ -460,11 +519,12 @@ func TestAPlacedTaskCannotBeRedirectedByTheRequest(t *testing.T) {
 	}
 
 	// Agreeing is not a disagreement, and neither is saying nothing.
-	for _, body := range []map[string]any{
+	for i, body := range []map[string]any{
 		{"endpoint": "hal://fleet/ipad-b/hal", "method": "media.play"},
 		{"method": "media.play"},
 	} {
-		if _, err := await(t, ctx, f, CapCommand, body, fabric.Attr("node", "ipad-b")); err != nil {
+		full := mergeMaps(effectProofs(fmt.Sprintf("placed-agree-%d", i+1)), body)
+		if _, err := await(t, ctx, f, CapCommand, full, fabric.Attr("node", "ipad-b")); err != nil {
 			t.Fatalf("%v: %v", body, err)
 		}
 	}
@@ -534,13 +594,13 @@ func TestGatewayTransportLossAfterCallIsNotRetryableForWrites(t *testing.T) {
 		return nil, errors.New("connection reset after request write")
 	})}
 
-	for _, lane := range []string{CapCommand, CapAdmin} {
+	for i, lane := range []string{CapCommand, CapAdmin} {
 		method := "media.play"
 		if lane == CapAdmin {
 			method = "system.reboot"
 		}
-		_, err := call(t, a, lane, map[string]any{
-			"endpoint": "hal://fleet/ipad-b/hal", "method": method})
+		_, err := call(t, a, lane, mergeMaps(effectProofs(fmt.Sprintf("transport-%d", i+1)), map[string]any{
+			"endpoint": "hal://fleet/ipad-b/hal", "method": method}))
 		var fe *fabric.Error
 		if !asFabric(err, &fe) || fe.Code != fabric.ErrInterruptedNonIdempotent.Code {
 			t.Fatalf("%s: err = %v, want INTERRUPTED_NON_IDEMPOTENT", lane, err)
@@ -613,8 +673,8 @@ func TestADeviceRefusalReachesTheCaller(t *testing.T) {
 	s.reply = map[string]any{"ok": false, "error": map[string]any{
 		"category": "unsupported", "message": "no method media.play", "retryable": false}}
 
-	_, err := call(t, a, CapCommand, map[string]any{
-		"endpoint": "hal://fleet/ipad-b/hal", "method": "media.play"})
+	_, err := call(t, a, CapCommand, mergeMaps(effectProofs("device-refusal-1"), map[string]any{
+		"endpoint": "hal://fleet/ipad-b/hal", "method": "media.play"}))
 	var fe *fabric.Error
 	if !asFabric(err, &fe) || fe.Code != fabric.ErrNotFound.Code {
 		t.Fatalf("err = %v, want NOT_FOUND", err)
