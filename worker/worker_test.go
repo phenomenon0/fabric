@@ -65,6 +65,111 @@ func TestDelegateBytesWithAttrsCarriesTargetConstraints(t *testing.T) {
 	}
 }
 
+// TestDelegateWaitWithoutContinuationContractIsRefused: a delegated child that
+// is still pending when the parent handler has no continuation contract must
+// fail the wait with a coded error instead of polling while holding the slot
+// the child needs (grand-plan Phase 3: same-capacity blocking without
+// continuation is rejected; generic handlers must not be able to deadlock).
+// The child row itself stays durable: this attempt fails, and a resumed
+// attempt under the same semantic key re-asks for that same child.
+func TestDelegateWaitWithoutContinuationContractIsRefused(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	var delegated atomic.Int32
+	if _, err := h.b.Subscribe(bus.SubjDelegate("home", h.w.ID()), "coordinator", func(m bus.Msg) {
+		delegated.Add(1)
+		rep, err := proto.Marshal(&fabricv0.DelegateReply{ChildTaskId: "child-7"})
+		if err != nil {
+			t.Errorf("marshal delegate reply: %v", err)
+			return
+		}
+		m.Reply(rep)
+	}); err != nil {
+		t.Fatalf("subscribe delegate: %v", err)
+	}
+	outcome := make(chan error, 1)
+	if err := h.w.Register(&fabricv0.Capability{Name: "pipeline.run", Requires: &fabricv0.Resources{Units: oneCPU}}, func(ctx context.Context, req []byte) ([]byte, error) {
+		_, err := DelegateBytes(ctx, "llm.generate", req, "turn-1")
+		outcome <- err
+		if err != nil {
+			return nil, err
+		}
+		return []byte("unreachable"), nil
+	}); err != nil {
+		t.Fatalf("register pipeline.run: %v", err)
+	}
+	b, err := proto.Marshal(&fabricv0.Assign{
+		TaskId: "P", Epoch: 1, CoordEpoch: 0,
+		LeaseMs:  uint64(time.Hour / time.Millisecond),
+		RunToken: "tok-1",
+		Task:     &fabricv0.Envelope{Id: "P", Capability: "pipeline.run", Payload: []byte("req")},
+		Reserve:  &fabricv0.Resources{Units: oneCPU},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := h.b.Request(context.Background(), bus.SubjAssign("home", h.w.ID()), b, time.Second)
+	if err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	var ack fabricv0.AssignAck
+	if err := proto.Unmarshal(rb, &ack); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	if !ack.GetAccepted() {
+		t.Fatalf("assign refused: %v", ack.GetError())
+	}
+	h.waitDone()
+	if err := <-outcome; err == nil || Code(err) != "SCHEMA_MISMATCH" {
+		t.Fatalf("delegate wait error = %v, want a SCHEMA_MISMATCH continuation refusal", err)
+	}
+	if n := delegated.Load(); n != 1 {
+		t.Fatalf("delegate round trips = %d, want exactly 1: the refused wait must not poll", n)
+	}
+	select {
+	case c := <-h.completes:
+		if got := c.GetError().GetCode(); got != "SCHEMA_MISMATCH" {
+			t.Fatalf("complete error = %q, want SCHEMA_MISMATCH", got)
+		}
+		if msg := c.GetError().GetMessage(); !strings.Contains(msg, "continuation contract") || !strings.Contains(msg, "child-7") {
+			t.Fatalf("complete message = %q, want it to name the continuation gap and the child", msg)
+		}
+	default:
+		t.Fatal("no Complete was reported for the refused attempt")
+	}
+}
+
+// TestDependencyParkFailureReportsAttemptLossNotAComplete: the parent parks in
+// run()'s final defer, after the handler and every local cleanup have unwound.
+// If that deferred Block cannot land (this harness has no coordinator for it),
+// the attempt must end as a failed park — an OnDone error and NO Complete —
+// never as a fabricated success or a false "parked" commit. The coordinator
+// reaps the still-leased row and a resumed attempt re-parks for the same
+// durable child; what must never happen is a Complete that commits an outcome
+// for an attempt that did not run to completion.
+func TestDependencyParkFailureReportsAttemptLossNotAComplete(t *testing.T) {
+	h := newHarness(t, oneCPU)
+	if err := h.w.Register(&fabricv0.Capability{Name: "agent.run", Requires: &fabricv0.Resources{Units: oneCPU}}, func(ctx context.Context, _ []byte) ([]byte, error) {
+		// The handler unwinds through ErrDependencyWaiting; the deferred park
+		// after it will fail because nothing answers the Block subject.
+		return nil, RequireDependency(ctx, "child-1")
+	}); err != nil {
+		t.Fatalf("register agent.run: %v", err)
+	}
+	if ack := h.assignCap("P", "agent.run", "park", 1, 0); !ack.GetAccepted() {
+		t.Fatalf("assign refused: %v", ack.GetError())
+	}
+	h.waitDone()
+	// The park failed, so the attempt reported no outcome: run()'s
+	// ErrDependencyWaiting branch skips Complete, and the failed defer only
+	// sets the done error. A Complete arriving here would have committed a
+	// result for a parent that is still durably parked.
+	select {
+	case c := <-h.completes:
+		t.Fatalf("a failed dependency park still sent a Complete: %s", c.String())
+	default:
+	}
+}
+
 func TestAssignFencesTheCompleteCapabilityContract(t *testing.T) {
 	cap := &fabricv0.Capability{
 		Name: "test.echo", RequestFp: []byte("request"), ReplyFp: []byte("reply"),

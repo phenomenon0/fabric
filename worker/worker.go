@@ -1208,13 +1208,40 @@ func DelegateBytesWithAttrs(ctx context.Context, capability string, request []by
 				return nil, err
 			}
 		} else {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(20 * time.Millisecond):
-			}
+			// No continuation contract: this attempt cannot checkpoint and
+			// yield its reservation, so waiting here holds the very capacity
+			// the child needs — the same queue slot, and at MaxRunning=1 or
+			// MaxConcurrency=1 the same worker slot. Polling until the lease
+			// is reaped is a deadlock wearing a timeout, so refuse the wait
+			// deterministically (contract §5: same-capacity blocking without
+			// continuation is rejected). The child row is already durable; a
+			// resumed attempt under the same semantic key re-asks for that
+			// same child instead of creating another.
+			return nil, dependencyParkRefused(ctx, reply.GetChildTaskId())
 		}
 	}
+}
+
+// dependencyParkRefused is the coded error a non-continuation-capable attempt
+// gets when its delegated child is still pending. It names the child so an
+// operator can see which durable child the failed parent left running.
+func dependencyParkRefused(ctx context.Context, child string) error {
+	capability := ""
+	if w, _ := ctx.Value(workerKey{}).(*Worker); w != nil {
+		w.mu.Lock()
+		if at := w.held[CallID(ctx)]; at != nil {
+			capability = at.capability
+		}
+		w.mu.Unlock()
+	}
+	if capability == "" {
+		capability = "unknown"
+	}
+	return &RemoteError{E: &fabricv0.Error{
+		Code: "SCHEMA_MISMATCH",
+		Message: fmt.Sprintf("fabric/worker: capability %q has no continuation contract; "+
+			"refusing to hold this attempt while delegated child %s is pending — parking a parent "+
+			"requires a checkpoint-capable handler", capability, child)}}
 }
 
 func (w *Worker) checkpointed(ctx context.Context) bool {

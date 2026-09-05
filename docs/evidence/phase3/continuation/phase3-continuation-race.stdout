@@ -1,0 +1,3 @@
+ok  	github.com/phenomenon0/fabric/worker	1.035s
+ok  	github.com/phenomenon0/fabric/sched	1.251s
+ok  	github.com/phenomenon0/fabric/adapters/agentd	1.880s

@@ -23,6 +23,15 @@ func taskWorkspaceRoot(_, _ string) (string, error) {
 	return "", errors.New("agentd durable workspace gate requires linux fd-relative operations")
 }
 
+// workspaceGateAvailable is the registration-time platform check: agent.run is
+// advertised only where the fd-relative durable workspace gate exists, so an
+// unsupported platform refuses registration instead of advertising a
+// capability whose every attempt fails at run time (grand-plan Phase 3:
+// agent.run stays unadvertised without verified workspace safety).
+func workspaceGateAvailable() error {
+	return errors.New("agentd durable workspace gate requires linux fd-relative operations; agent.run is not advertised on this platform")
+}
+
 func openSecureWorkspace(string) (*secureWorkspace, error) {
 	return nil, errors.New("agentd durable workspace gate requires linux fd-relative operations")
 }

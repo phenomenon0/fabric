@@ -102,6 +102,18 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	if log == nil {
 		log = slog.Default()
 	}
+	// Fail closed before the advert exists. agent.run must not be advertised on
+	// a platform whose durable workspace gate is unverified (grand-plan Phase
+	// 3): an unsupported node would otherwise take Assigns whose every attempt
+	// fails at run time. The root is the other half of the same statement — a
+	// worker that cannot name where a run's file tools may act must not
+	// advertise that it can run them.
+	if cfg.WorkspaceRoot == "" {
+		return fmt.Errorf("agentd: WorkspaceRoot is required (the root a run's file tools are jailed to)")
+	}
+	if err := workspaceGateAvailable(); err != nil {
+		return err
+	}
 	return fabric.Provide[*fabricv0.RunRequest, *fabricv0.RunReply](f, fabric.Capability{
 		Name:       Cap,
 		Idempotent: true,

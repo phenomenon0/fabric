@@ -75,6 +75,13 @@ func sha256Bytes(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// workspaceGateAvailable is the registration-time platform check: agent.run is
+// advertised only where the fd-relative durable workspace gate exists, so an
+// unsupported platform refuses registration instead of advertising a
+// capability whose every attempt fails at run time (grand-plan Phase 3:
+// agent.run stays unadvertised without verified workspace safety).
+func workspaceGateAvailable() error { return nil }
+
 func openSecureWorkspace(root string) (*secureWorkspace, error) {
 	// root is base/.fabric-agentd/<hash>, created by taskWorkspaceRoot.
 	base := filepath.Dir(filepath.Dir(root))
