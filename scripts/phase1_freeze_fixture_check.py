@@ -39,6 +39,11 @@ Scope and constraints
   route/generation binding belong to the wire-schema gate F01 and the
   enforcement/registry integration gate F10 (matrix §J J12/J17), so they are
   not invented here.
+- Wave-2 (FND-03) stop-bound discipline: CT22 expiry-during-partition
+  transcripts record `stop_elapsed_ms` metadata that must respect the operator
+  D8 starting bound `max_stop_ms <= 5000` (deployment-limits.md); the automaton
+  only allows stop->cleanup->released ordering and refuses any resume without a
+  fresh grant (resume-after-partition-without-grant).
 - The checker intentionally does NOT import semantics or field vocabulary from
   other repository files (phase1-fleet.json, contracts prose, etc.).  The draft
   vocabulary below is the single source of truth and is duplicated verbatim as
@@ -257,44 +262,59 @@ receipt:
 
 compound-lease (transcript, scenario_type from the list below):
   schema_version compound_lease_id session_id membership_policy
-  destinations[] bindings[] steps[] expected_terminal?
+  destinations[] bindings[] initial_peer_holds[]? steps[] expected_terminal?
   destination {destination_id required}
   binding {binding_id kind source|compute|relay|sink required
            destination_id?}
+  initial_peer_holds {binding_id holder_session_id mode: exclusive}? peer
+           whole-surface-exclusive allocations active at t0 (operator decision
+           D5); a hold of a peer-held binding is second-owner-during-active-lease
   step {n event binding_id? destination_id? state_after}
   state_after / expected_terminal {compound_state held_binding_ids[]
-                                   active_destinations[]}
+                                   active_destinations[]} plus optional
+                                   metadata keys; stop_elapsed_ms when present
+                                   must satisfy the D8 bound (<= 5000)
   compound states: acquiring prepared active stopping released failed
                    quarantined (initial: none)
   events: begin-acquire hold-binding acquire-conflict unwind activate renew-ok
-          renew-fail expire revoke-source revoke-sink grant-destination
-          rejoin-destination complete-session cleanup-ok cleanup-uncertain
+          renew-fail renew-partial expire partition-expire crash peer-release
+          revoke-source revoke-sink grant-destination rejoin-destination
+          resume complete-session cleanup-ok cleanup-uncertain
   scenario_type: acquire-activate-release partial-acquisition-unwind
                  sink-failure-all-required sink-revocation-continue
                  source-revocation expiry-mid-session renewal-failure
+                 expiry-during-partition resume-after-partition-without-grant
+                 conflicting-sink-sequential second-owner-during-active-lease
+                 activation-crash-reconcile renewal-partial-no-extension
                  activation-before-full-acquisition
                  activation-after-acquisition-failure
                  continuation-after-revocation
   rules: transitions follow the draft lifecycle (see automaton below):
          activation only from prepared with the full required set held
          (activation-before-full-acquisition / activation-after-acquisition-
-         failure); a destination revoked by source or sink revocation may not
-         resume without a grant-destination event
-         (continuation-after-revocation); every step's declared state_after
+         failure); a destination revoked by source/sink/expiry/partition/
+         renewal-failure stop may not resume without a grant-destination first
+         (continuation-after-revocation, resume-after-partition-without-grant);
+         partition-expire/crash/renew-partial fence every destination and stop
+         locally at the old bound (CT22/CT11); every step's declared state_after
          must equal the simulated state (state-assertion-mismatch); valid
          transcripts must end at their expected_terminal (terminal-mismatch).
 
 node-profile (freeze fixture; profile_kind: compute-only | io-only |
               mixed-io-compute):
-  schema_version node_profile_id entity_id profile_kind vendor_label measured
-  relationships[]? capabilities[] absent_capability_types[]? gateway_entity_id?
-  fleet_case_refs[]?
+  schema_version node_profile_id entity_id profile_kind vendor_label
+  vendor_id model measured relationships[]? capabilities[]
+  absent_capability_types[]? gateway_entity_id? fleet_case_refs[]?
   capability {capability_id capability_type available}
+  relationship {relation object_entity_id object_vendor_id?} - relationships may
+                cross vendor labels (CT03 two-vendor story; no vendor-equality
+                rule); the node-profile family must carry both vendor labels
   rule: measured must be false (measured-claim); capability types must match
         the profile kind - compute-only advertises edge-compute-on-node and no
         I/O types, io-only advertises I/O types and no edge-compute-on-node,
         mixed-io-compute advertises edge-compute-on-node plus at least one I/O
-        type (profile-kind-capability-mismatch).
+        type (profile-kind-capability-mismatch); vendor_id must be a declared
+        vendor label and model a nonempty string (invalid-field).
 
 transport-route (freeze fixture):
   schema_version route_id measured capture_consent? source hops[]? sinks[]
@@ -404,7 +424,8 @@ COMPOUND_STATES = ("acquiring", "prepared", "active", "stopping", "released",
                    "failed", "quarantined")
 COMPOUND_EVENTS = ("begin-acquire", "hold-binding", "acquire-conflict",
                    "unwind", "activate", "renew-ok", "renew-fail", "expire",
-                   "revoke-source", "revoke-sink", "grant-destination",
+                   "partition-expire", "crash", "renew-partial", "peer-release",
+                   "resume", "revoke-source", "revoke-sink", "grant-destination",
                    "rejoin-destination", "complete-session", "cleanup-ok",
                    "cleanup-uncertain")
 BINDING_KINDS = ("source", "compute", "relay", "sink")
@@ -413,8 +434,18 @@ COMPOUND_SCENARIOS = ("acquire-activate-release", "partial-acquisition-unwind",
                       "source-revocation", "expiry-mid-session",
                       "renewal-failure", "activation-before-full-acquisition",
                       "activation-after-acquisition-failure",
-                      "continuation-after-revocation")
+                      "continuation-after-revocation",
+                      "expiry-during-partition",
+                      "resume-after-partition-without-grant",
+                      "conflicting-sink-sequential",
+                      "second-owner-during-active-lease",
+                      "activation-crash-reconcile",
+                      "renewal-partial-no-extension")
 PROFILE_KINDS = ("compute-only", "io-only", "mixed-io-compute")
+VENDOR_LABELS = ("mock-vendor-A", "mock-vendor-B")
+# Operator decision D8 starting bound (deployment-limits.md max_stop_ms <= 5000);
+# used by CT22 expiry-during-partition transcripts and state_after metadata.
+STOP_BOUND_MS = 5000
 
 REASON_CODES = (
     # general
@@ -454,6 +485,7 @@ REASON_CODES = (
     # compound-lease
     "illegal-transition", "activation-before-full-acquisition",
     "activation-after-acquisition-failure", "continuation-after-revocation",
+    "resume-after-partition-without-grant", "second-owner-during-active-lease",
     "state-assertion-mismatch", "terminal-mismatch", "invalid-event",
     # node-profile / transport-route
     "profile-kind-capability-mismatch", "measured-claim", "protocol-mismatch",
@@ -533,10 +565,11 @@ DOC_FIELDS = {
         "stopped_at_ms", "residual_effect", "authority_term", "resource_epoch"),
     "compound-lease": COMMON_DOC + (
         "compound_lease_id", "session_id", "membership_policy", "destinations",
-        "bindings", "steps", "expected_terminal"),
+        "bindings", "initial_peer_holds", "steps", "expected_terminal"),
     "node-profile": COMMON_DOC + (
         "node_profile_id", "entity_id", "profile_kind", "vendor_label",
-        "measured", "relationships", "capabilities", "absent_capability_types",
+        "vendor_id", "model", "measured", "relationships", "capabilities",
+        "absent_capability_types",
         "gateway_entity_id", "fleet_case_refs"),
     "transport-route": COMMON_DOC + (
         "route_id", "measured", "capture_consent", "source", "hops", "sinks",
@@ -1451,11 +1484,43 @@ def _compound_setup(doc):
     guard("invalid-field", len(sources) == 1, "exactly one source binding")
     guard("missing-field", isinstance(doc.get("steps"), list) and doc["steps"],
           "steps")
-    return destinations, bindings, required_binding_ids, dest_by_binding
+    # initial_peer_holds: whole-surface-exclusive allocations owned by another
+    # active session at t0 (operator decision D5). The peer binding id refers to
+    # the same physical surface as one of this session's bindings.
+    peers = {}
+    for entry in doc.get("initial_peer_holds") or []:
+        guard("invalid-field", isinstance(entry, dict)
+              and is_id(entry.get("binding_id")) and is_id(entry.get("holder_session_id"))
+              and entry.get("mode") == "exclusive", "peer hold entry")
+        guard("invalid-field", entry["binding_id"] in bindings,
+              "peer hold must name a declared binding")
+        guard("invalid-field", entry["holder_session_id"] != doc.get("session_id"),
+              "peer holder cannot be this session")
+        guard("invalid-field", entry["binding_id"] not in peers,
+              "duplicate peer hold")
+        peers[entry["binding_id"]] = entry["holder_session_id"]
+    return destinations, bindings, required_binding_ids, dest_by_binding, peers
 
 
-def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding):
-    """Simulate the transcript.  Returns (compound_state, holds, active)."""
+def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding,
+                  peers):
+    """Simulate the transcript.  Returns (compound_state, holds, active).
+
+    Wave-2 events (CT11/CT19/CT22):
+      peer-release       remove an initial peer (exclusive) hold on a binding
+      partition-expire   expiry elapses while the coordinator is partitioned;
+                         local enforcers fence every destination (CT22)
+      crash              coordinator/runtime loss mid-acquisition or active
+                         (CT11): prepared/partial holds are fenced, never
+                         leaked or duplicated
+      renew-partial      partial renewal crash: no extension of the old set
+                         (CT11); stops at the old bound
+      resume             post-release resume; illegal without a fresh grant for
+                         every destination (resume-after-partition-without-grant)
+    state_after may carry optional metadata keys beyond the three compared
+    fields; "stop_elapsed_ms" (when present) must respect the operator D8 bound
+    STOP_BOUND_MS.
+    """
     state = "none"
     holds = set()
     failures = set()          # required bindings that failed acquisition
@@ -1476,10 +1541,21 @@ def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding):
             guard("illegal-transition", state in ("acquiring", "prepared"),
                   "hold from " + state)
             guard("invalid-field", binding_id in bindings, "binding")
+            guard("second-owner-during-active-lease",
+                  binding_id not in peers,
+                  "whole-surface-exclusive (D5): peer lease still active")
             guard("illegal-transition", binding_id not in holds, "double hold")
             holds.add(binding_id)
             if required_ids <= holds and not failures:
                 state = "prepared"
+        elif event == "peer-release":
+            guard("illegal-transition", state in ("acquiring", "prepared",
+                                                  "active", "stopping",
+                                                  "released"),
+                  "peer-release from " + state)
+            guard("invalid-field", binding_id in peers and binding_id in bindings,
+                  "peer release")
+            peers.pop(binding_id, None)
         elif event == "acquire-conflict":
             guard("illegal-transition", state in ("acquiring", "prepared"),
                   "conflict from " + state)
@@ -1517,15 +1593,25 @@ def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding):
                 raise Violation("activation-before-full-acquisition"
                                 if state in ("none", "acquiring")
                                 else "illegal-transition", "activate from " + state)
-        elif event in ("renew-ok", "renew-fail"):
+        elif event in ("renew-ok", "renew-fail", "renew-partial"):
             guard("illegal-transition", state == "active", event + " from " + state)
-            if event == "renew-fail":
+            if event != "renew-ok":
                 state = "stopping"
                 active = set()
-        elif event == "expire":
-            guard("illegal-transition", state == "active", "expire from " + state)
+                for destination_id in destinations:
+                    revoked[destination_id] = True
+        elif event in ("expire", "partition-expire", "crash"):
+            if event == "expire":
+                guard("illegal-transition", state == "active",
+                      "expire from " + state)
+            else:
+                guard("illegal-transition", state in ("acquiring", "prepared",
+                                                      "active"),
+                      event + " from " + state)
             state = "stopping"
             active = set()
+            for destination_id in destinations:
+                revoked[destination_id] = True
         elif event == "complete-session":
             guard("illegal-transition", state == "active",
                   "complete from " + state)
@@ -1548,7 +1634,8 @@ def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding):
                 state = "stopping"
                 active = set()
         elif event == "grant-destination":
-            guard("illegal-transition", state == "active",
+            guard("illegal-transition", state in ("active", "stopping",
+                                                  "released"),
                   "grant from " + state)
             guard("invalid-field", destination_id in destinations,
                   "destination")
@@ -1561,6 +1648,16 @@ def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding):
                   revoked.get(destination_id) is not True,
                   "destination revoked without new grant")
             active.add(destination_id)
+        elif event == "resume":
+            guard("illegal-transition", state == "released",
+                  "resume from " + state)
+            for destination_id in destinations:
+                guard("resume-after-partition-without-grant",
+                      revoked.get(destination_id) is not True,
+                      "output must not resume without a new grant")
+            state = "acquiring"
+            holds = set()
+            active = set()
         elif event in ("cleanup-ok", "cleanup-uncertain"):
             guard("illegal-transition", state == "stopping",
                   "cleanup from " + state)
@@ -1569,6 +1666,11 @@ def _compound_run(doc, bindings, destinations, required_ids, dest_by_binding):
         else:  # pragma: no cover - guarded above
             raise Violation("invalid-event", event)
         after = step.get("state_after") or {}
+        if "stop_elapsed_ms" in after:
+            elapsed = after["stop_elapsed_ms"]
+            guard("invalid-field", isinstance(elapsed, int)
+                  and not isinstance(elapsed, bool) and 0 <= elapsed <= STOP_BOUND_MS,
+                  "stop_elapsed_ms exceeds the D8 bound " + str(STOP_BOUND_MS))
         guard("state-assertion-mismatch",
               after.get("compound_state") == state
               and set(after.get("held_binding_ids") or []) == holds
@@ -1584,14 +1686,18 @@ def validate_compound_lease(doc, scenario):
         guard("missing-field", field in doc, field)
     for field in ("compound_lease_id", "session_id"):
         guard("invalid-field", is_id(doc.get(field)), field)
-    destinations, bindings, required_ids, dest_by_binding = _compound_setup(doc)
-    if scenario in ("activation-before-full-acquisition",
-                    "activation-after-acquisition-failure",
-                    "continuation-after-revocation"):
+    destinations, bindings, required_ids, dest_by_binding, peers = \
+        _compound_setup(doc)
+    invalid_scenarios = ("activation-before-full-acquisition",
+                         "activation-after-acquisition-failure",
+                         "continuation-after-revocation",
+                         "resume-after-partition-without-grant",
+                         "second-owner-during-active-lease")
+    if scenario in invalid_scenarios:
         # invalid transcripts: the automaton must raise exactly the named code
         try:
             _compound_run(doc, bindings, destinations, required_ids,
-                          dest_by_binding)
+                          dest_by_binding, peers)
         except Violation as error:
             guard("invalid-field", error.code == scenario,
                   "expected violation " + scenario + " got " + error.code)
@@ -1599,7 +1705,7 @@ def validate_compound_lease(doc, scenario):
                             "confirmed invalid transcript (" + error.code + ")")
         raise Violation("invalid-field", "no violation detected in invalid transcript")
     state, holds, active = _compound_run(doc, bindings, destinations,
-                                         required_ids, dest_by_binding)
+                                         required_ids, dest_by_binding, peers)
     terminal = doc.get("expected_terminal")
     guard("missing-field", isinstance(terminal, dict), "expected_terminal")
     guard("terminal-mismatch",
@@ -1658,6 +1764,16 @@ def validate_node_profile(doc, profile_kind):
         guard("invalid-field", isinstance(rel, dict)
               and rel.get("relation") in RELATIONS
               and is_id(rel.get("object_entity_id")), "relationship")
+        if rel.get("object_vendor_id") is not None:
+            guard("invalid-field", rel["object_vendor_id"] in VENDOR_LABELS,
+                  "relationship object_vendor_id")
+    # Two-vendor story (CT03): vendor metadata is well-formed and any vendor may
+    # reference any other vendor's entities; no vendor-equality rule exists.
+    if doc.get("vendor_id") is not None:
+        guard("invalid-field", doc["vendor_id"] in VENDOR_LABELS, "vendor_id")
+    if doc.get("model") is not None:
+        guard("invalid-field", isinstance(doc["model"], str) and doc["model"],
+              "model")
     for ref in doc.get("fleet_case_refs") or []:
         guard("invalid-field", isinstance(ref, str)
               and re.match(r"^EX\d{2}$", ref) is not None, "fleet_case_refs")
@@ -1961,6 +2077,19 @@ def main(argv):
             if kind not in kinds:
                 malformed.append("%s: fixture %r kind %r not allowed in family %s"
                                  % (name, fid, kind, family))
+        if family == "freeze-node-profiles":
+            # CT03 two-vendor story: the node-profile family must carry both
+            # vendor labels so optional-capability/relationship validation is
+            # exercised across two simulated vendors (matrix A/E, EX09/10/11).
+            vendors = set()
+            for fixture in fixtures:
+                doc = fixture.get("doc")
+                if isinstance(doc, dict) and doc.get("vendor_id"):
+                    vendors.add(doc["vendor_id"])
+            if vendors != set(VENDOR_LABELS):
+                malformed.append(
+                    "%s: node profiles must cover both vendor labels "
+                    "(got %s)" % (name, sorted(vendors)))
         loaded.append((name, family, fixtures))
     if malformed:
         for message in malformed:

@@ -1,13 +1,11 @@
-Phase-1 freeze fixture pack: executable acceptance check - run evidence (2026-09-05 extension wave)
+Phase-1 freeze fixture pack: executable acceptance check - run evidence (wave-2/FND-03 scenario wave)
 Command: python3 scripts/phase1_freeze_fixture_check.py
 
 Scope notes for this run:
- - Every fixture is mock:true; node profiles and transport routes carry measured:false; QoS objects carry measured:false (measured-claim invalid fixture proves rejection).
- - QoS uses the structured object form {profile_id, measured:false, max_start_ms?, max_latency_ms?, max_stop_ms?} on capability and route transports; a bare-string QoS value is an invalid fixture (cap-invalid-bare-string-qos, reason invalid-field).
- - protocol_versions[] is required on transport-route transports; bridge-free same-protocol segments must negotiate a common version (rt-invalid-airplay-version-mismatch, reason protocol-version-mismatch; valid counterpart rt-valid-airplay-version-pair). Version negotiation across advertised bridge hops is the bridge contract (OPEN F02/F03/F09).
- - display-output roles relay and compositor are valid (cap-valid-display-output-relay-role, cap-valid-display-output-compositor-role); a compositor descriptor embedding layout_authority_id claims authority without a grant and is rejected (cap-invalid-compositor-claims-layout-authority, reason layout-authority-without-grant); vnc-server transport with direction receive is role/direction-inconsistent (cap-invalid-role-direction-vnc-server-as-receiver).
- - Relationship/registry evidence linkage (evidence_ref on relationships, byte-level observation evidence refs) is intentionally OUT OF SCOPE of this pack's vocabulary: generation evidence semantics are modeled as tokens (observed_generation, recheck_generation, known_generations, resource_generations) and compared mechanically by the checker; concrete evidence_ref schemas and registry-to-gateway route/generation binding belong to F01 and F10 (freeze-compliance-matrix.md §J J12/J17).
- - Reason-code to CT/F-gate mapping for every code used by the pack: docs/fixtures/phase1-freeze/ct-mapping.md.
+ - mock:true / measured:false discipline enforced across all 93 fixtures; node profiles and transport routes carry measured:false; QoS objects carry measured:false.
+ - Wave-2 CT additions now encoded: CT22 expiry-during-partition (valid cl-valid-ct22-expiry-during-partition + invalid cl-invalid-ct22-resume-without-regrant) with declared stop bound max_stop_ms <= 5000 (operator D8, deployment-limits.md) enforced on state_after stop_elapsed_ms and buffered_media accounted metadata; CT19 whole-surface-exclusive (D5) via peer holds (valid cl-valid-ct19-sequential-owner + invalid cl-invalid-ct19-second-owner-during-lease); CT11 crash/renewal reconciliation (cl-valid-ct11-activation-crash-reconcile, cl-valid-ct11-renewal-crash-partial); CT14 locality-vs-remote-capacity negative (job-invalid-ct14-remote-capacity-locality: remote host advertises runtime+capacity, hard source_host locality forbids); CT03 two-vendor profiles (vendor_id/model on every profile, family-level check requires both vendor labels, cross-vendor relationships fixture fp-valid-cross-vendor-relations).
+ - New reason codes raised by fixtures: resume-after-partition-without-grant, second-owner-during-active-lease (both mapped in ct-mapping.md; 44 codes mapped total).
+ - Reason-code to CT/F-gate mapping incl. wave-2 rows and appendix honesty notes: docs/fixtures/phase1-freeze/ct-mapping.md.
 
 Checker output:
 PASS actions.json             act-valid-mic-b-capture              kind=action           expect=valid reason='Digest covers the whole body; endpoint/method authorized; expiry still open at admission'
@@ -43,6 +41,12 @@ PASS compound-leases.json     cl-valid-expiry-mid-session          kind=compound
 PASS compound-leases.json     cl-valid-renewal-failure             kind=compound-lease   expect=valid reason='A lost or partial renewal never extends the old set; enforcers stop at the old bound and release after cleanup (CT11)'
 PASS compound-leases.json     cl-invalid-activation-before-acquisition kind=compound-lease   expect=invalid reason='Activating after only one of two required bindings is held must fail: partial acquisition activates nothing (CT10)'
 PASS compound-leases.json     cl-invalid-continuation-after-revocation kind=compound-lease   expect=invalid reason='A revoked destination must not resume without a new grant; rejoin without grant is continuation after revocation (CT21)'
+PASS compound-leases.json     cl-valid-ct22-expiry-during-partition kind=compound-lease   expect=valid reason='Expiry elapses while the coordinator is partitioned: local enforcers stop within the D8 bound (max_stop_ms 5000), buffered media is accounted, and nothing resumes (CT22)'
+PASS compound-leases.json     cl-invalid-ct22-resume-without-regrant kind=compound-lease   expect=invalid reason='After partition-expiry local stop, output must not resume on reconnect without a new grant (CT22)'
+PASS compound-leases.json     cl-valid-ct19-sequential-owner       kind=compound-lease   expect=valid reason="Whole-surface-exclusive (D5): the second owner acquires only after the first owner's peer lease is released; sequential ownership is valid (CT19)"
+PASS compound-leases.json     cl-invalid-ct19-second-owner-during-lease kind=compound-lease   expect=invalid reason="A second owner granted the same whole surface while the first owner's exclusive lease is active must be refused (CT19, D5)"
+PASS compound-leases.json     cl-valid-ct11-activation-crash-reconcile kind=compound-lease   expect=valid reason='Coordinator crash before activation completes: no activation happened, the prepared set is fenced and reconciled to released with no duplicate activation or leaked holds (CT11/CT10)'
+PASS compound-leases.json     cl-valid-ct11-renewal-crash-partial  kind=compound-lease   expect=valid reason='Renewal crashes after a partial renewal set: effective expiry never extends beyond the old bound; enforcers stop locally and cleanup releases every hold (CT11)'
 PASS display-sessions.json    ds-valid-mac-window-to-ipad          kind=display-session  expect=valid reason='Window capture with fresh window/entity generations and a declared sink binding graph'
 PASS display-sessions.json    ds-invalid-stale-source-generation   kind=display-session  expect=invalid reason='Full-display capture references an entity generation the registry has replaced; stale sources fail before start (CT02/CT18)'
 PASS display-sessions.json    ds-invalid-reused-window-generation  kind=display-session  expect=invalid reason='Window-ID reuse with an old window generation must not be accepted as the same window (CT18)'
@@ -54,6 +58,7 @@ PASS freeze-node-profiles.json fp-valid-mixed-node-x                kind=node-pr
 PASS freeze-node-profiles.json fp-invalid-compute-only-with-display kind=node-profile     expect=invalid reason='A compute-only profile must not advertise a display output; unsupported bindings fail without vendor rules (EX09 negatives)'
 PASS freeze-node-profiles.json fp-invalid-io-only-with-compute      kind=node-profile     expect=invalid reason='A gateway-served I/O resource must not claim an on-node compute runtime; compute placement and authority stay separate (EX10)'
 PASS freeze-node-profiles.json fp-invalid-measured-claim            kind=node-profile     expect=invalid reason='No fixture in this pack may claim measured hardware support; measured=true is rejected (draft-mock-only evidence)'
+PASS freeze-node-profiles.json fp-valid-cross-vendor-relations      kind=node-profile     expect=valid reason='Two-vendor relationship graph: a vendor-A mixed node hosted by a vendor-B host and attached to a vendor-B camera passes relationship validation (CT03)'
 PASS freeze-transport-routes.json rt-valid-ex01-wayland-region-to-tv   kind=transport-route  expect=valid reason='Fedora Wayland region export bridges to the TV cast receiver through an advertised mock bridge (EX01)'
 PASS freeze-transport-routes.json rt-valid-ex02-mac-full-to-tv         kind=transport-route  expect=valid reason='Mac full-display AirPlay sender to the TV AirPlay receiver; labels imply no protocol support (EX02)'
 PASS freeze-transport-routes.json rt-valid-ex03-mac-window-to-ipad     kind=transport-route  expect=valid reason='Mac window AirPlay sender to the iPad receiver; an incompatible receiver rejects instead of choosing another source (EX03)'
@@ -86,6 +91,7 @@ PASS node-job-manifests.json  job-invalid-insufficient-grant       kind=node-job
 PASS node-job-manifests.json  job-invalid-missing-execution-artifact kind=node-job-manifest expect=invalid reason='Manifest names no execution artifact; a job without a launchable artifact must be rejected before launch (CT15)'
 PASS node-job-manifests.json  job-invalid-changed-artifact-digest  kind=node-job-manifest expect=invalid reason='Artifact content no longer matches the declared digest; a changed digest must fail before effects (CT08)'
 PASS node-job-manifests.json  job-invalid-binding-unknown-generation kind=node-job-manifest expect=invalid reason='Binding references a resource generation the registry no longer reports; unknown/stale generations are rejected'
+PASS node-job-manifests.json  job-invalid-ct14-remote-capacity-locality kind=node-job-manifest expect=invalid reason="A remote host advertises sufficient compute capacity and runtime, yet the job's source_host locality forbids placement: capacity exists, locality forbids (CT14)"
 PASS receipts.json            rc-valid-delivery-transport-ack      kind=receipt          expect=valid reason='Delivery ACK proves transport acceptance only; it carries no observation claim'
 PASS receipts.json            rc-valid-execution-completed         kind=receipt          expect=valid reason='Execution receipt reports runtime completion with output artifacts; renderer completion is execution evidence, not observation'
 PASS receipts.json            rc-valid-observation-observed        kind=receipt          expect=valid reason='Named observer with provenance proves displayed content; observation is separate from the delivery ACK'
@@ -95,6 +101,6 @@ PASS receipts.json            rc-invalid-transport-ack-as-observation kind=recei
 PASS receipts.json            rc-invalid-observation-without-provenance kind=receipt          expect=invalid reason='An observed claim requires a named observation provenance; otherwise the outcome stays unknown (F07/CT26)'
 PASS stream-sessions.json     ss-valid-mic-b-fanout                kind=stream-session   expect=valid reason='Exclusive mic-B capture fanned out to two independently authorized non-persist consumers with bounded buffers'
 PASS stream-sessions.json     ss-invalid-persist-without-storage-binding kind=stream-session   expect=invalid reason='A persistence consumer has no storage binding; recording/archival is a separate grant with its own storage contract (CT25)'
-summary: 85 fixtures checked; 85 PASS, 0 FAIL (valid=39 invalid=46); files=10
+summary: 93 fixtures checked; 93 PASS, 0 FAIL (valid=44 invalid=49); files=10
 Exit code: 0
-Timestamp (UTC): 2026-09-05T03:31:55Z
+Timestamp (UTC): 2026-09-05T04:40:29Z

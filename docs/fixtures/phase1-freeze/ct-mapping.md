@@ -1,11 +1,13 @@
 # Phase-1 freeze pack — reason_code → CT/F-gate mapping
 
-Date: 2026-09-05. Scope: executable acceptance fixture pack under
+Date: 2026-09-05 (wave-2/FND-03 additions: CT11/CT19/CT22 scenarios, CT14
+locality-vs-remote-capacity negative, CT03 two-vendor profiles). Scope:
+executable acceptance fixture pack under
 `docs/fixtures/phase1-freeze/` and its checker
 `scripts/phase1_freeze_fixture_check.py`. This file maps **every `reason_code`
-used by an `expect: invalid` fixture in the pack** to the freeze-test
-obligations (CT01–CT30, contracts-v0.1.md §10) and open gates (F01–F10,
-contracts-v0.1.md §10; matrix [freeze-compliance-matrix.md]
+used by an `expect: invalid` fixture in the pack** (44 codes as of wave-2) to
+the freeze-test obligations (CT01–CT30, contracts-v0.1.md §10) and open gates
+(F01–F10, contracts-v0.1.md §10; matrix [freeze-compliance-matrix.md]
 (../../phase1-freeze/freeze-compliance-matrix.md) §I) it exercises.
 
 Reference: CT obligation summaries are taken from contracts-v0.1.md §10 and
@@ -84,6 +86,24 @@ Reading rules:
 | `protocol-version-mismatch` (rt-invalid-airplay-version-mismatch) | CT17 | direct: bridge-free segments must negotiate a common protocol version (FND-08 protocol_versions audit); supports F02/F09 (version negotiation semantics OPEN) |
 | `protocol-conversion-without-bridge` (rt-invalid-conversion-without-bridge) | CT17 | direct: conversion requires an advertised, authorized bridge; supports F03 |
 | `absent-capture-consent` (rt-invalid-ex01-absent-capture-consent) | CT17 | direct: missing OS capture consent denies start with no fallback; supports F02 (consent APIs OPEN) |
+| `wrong-node-execution` — locality-vs-remote-capacity variant (job-invalid-ct14-remote-capacity-locality) | CT14 | direct: the remote candidate ADVERTISES runtime + capacity (accelerator_bytes/concurrent_jobs), so the rejection is purely the hard source_host locality, not missing capacity (FND-03 previously unencodable case) |
+
+## Wave-2 additions (FND-03 scenario wave, 2026-09-05)
+
+| reason_code (fixtures exercising it) | CT obligation | Linkage |
+|---|---|---|
+| `resume-after-partition-without-grant` (cl-invalid-ct22-resume-without-regrant) | CT22 | direct: after expiry-during-partition local stop, no output resumes on reconnect without a new grant; supports F05 (stop bound `max_stop_ms <= 5000`, operator decision D8 / deployment-limits.md) and CT20/CT21 fencing |
+| `second-owner-during-active-lease` (cl-invalid-ct19-second-owner-during-lease) | CT19 | direct: whole-surface-exclusive default (operator decision D5) refuses a second owner while the first owner's lease is active; supports F04 (compositor arbitration outside scope of this default) |
+
+Wave-2 valid scenario fixtures (no reason code) add positive coverage:
+
+| Valid fixture | CT obligations exercised |
+|---|---|
+| cl-valid-ct22-expiry-during-partition | CT22: expiry during partition stops locally within the declared D8 bound (state_after metadata `stop_elapsed_ms: 4800 <= 5000`, `buffered_media: accounted-cleared`); agent-absent local enforcement |
+| cl-valid-ct19-sequential-owner | CT19: second owner acquired only after the peer owner's exclusive lease is released (D5 sequential path) |
+| cl-valid-ct11-activation-crash-reconcile, cl-valid-ct11-renewal-crash-partial | CT11: crash before activation completes fences prepared holds and reconciles to released (no duplicate activation, no leak); partial renewal stops at the old bound, never extends effective expiry |
+| fp-valid-cross-vendor-relations | CT03: relationship graph passes across vendor labels (vendor-A entity hosted/attached to vendor-B objects); family-level check requires both `mock-vendor-A` and `mock-vendor-B` labels |
+| job-invalid-ct14-remote-capacity-locality (invalid) | CT14 negative as mapped above |
 
 ## Valid-fixture coverage (no reason code; scenario classes exercised)
 
@@ -92,11 +112,12 @@ not demonstrate:
 
 | Valid fixture family | CT obligations exercised |
 |---|---|
-| cl-valid-* compound transcripts (acquire→activate→release, partial-acquisition-unwind, sink-failure-all-required, sink-revocation-continue, source-revocation, expiry-mid-session, renewal-failure) | CT10/CT11/CT20/CT21/CT22/CT23 (with required/optional membership, all-required positive case — matrix §J J2) |
+| cl-valid-* compound transcripts (acquire→activate→release, partial-acquisition-unwind, sink-failure-all-required, sink-revocation-continue, source-revocation, expiry-mid-session, renewal-failure, ct22-expiry-during-partition, ct19-sequential-owner, ct11-activation-crash-reconcile, ct11-renewal-crash-partial) | CT10/CT11/CT19/CT20/CT21/CT22/CT23 (with required/optional membership, all-required positive case — matrix §J J2, whole-surface-exclusive D5 path, partition local-stop and crash-reconcile paths) |
 | rt-valid-* EX01–EX06/EX12 routes incl. multi-sink broadcast with one revoked destination and version-pair negotiation | CT17/CT20/CT21/CT23/CT26 |
 | cap-valid-* relay and compositor role descriptors | CT19 input (compositor role expressible; layout grant still separate — matrix §J J3) |
 | rc-valid-* delivery/execution/observation(observed+unknown)/cleanup receipts | CT26/CT24 (unknown outcomes preserved; cleanup receipts) |
 | job-valid-* manifests (headless compute; source-local inference) | CT14/CT15/CT09 (digest-bound artifact) |
+| fp-valid-* node profiles (compute-only A, io-only B, mixed A, cross-vendor relations) | CT03 (optional-capability + relationship validation across two simulated vendors) |
 
 ## Notes and deliberate scope statements
 
@@ -131,3 +152,19 @@ These keep the validator total even when no pack fixture needs them; each maps
 to the same CT rows as its sibling above (e.g., `manifest-graph-cycle` →
 CT15, `persist-without-limits` → CT25, `invalid-overflow-token`/`invalid-status-token`
 → CT24/CT26).
+
+Honesty notes after the wave-2 additions:
+- The two codes added for this wave (`resume-after-partition-without-grant`,
+  `second-owner-during-active-lease`) are raised by fixtures and appear in the
+  mapping table above; they are not part of this appendix.
+- `activation-after-acquisition-failure` remains appendix-listed but is
+  **unreachable by construction** in the compound automaton: a required
+  `acquire-conflict` keeps the compound in `acquiring`, so no
+  prepared-with-failure state exists for `activate` to observe. The code and
+  its scenario token are kept as defensive guards for future transcript
+  variants (e.g., a multi-enforcer partial-activation model).
+- `cl-invalid-activation-before-acquisition` (CT10) and
+  `cl-invalid-continuation-after-revocation` (CT21) remain the exercised
+  invalid-transcript paths; `illegal-transition`/`terminal-mismatch`/
+  `state-assertion-mismatch` stay available for authoring errors and future
+  negative transcripts.

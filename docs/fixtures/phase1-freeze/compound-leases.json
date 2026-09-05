@@ -13,8 +13,9 @@
         "membership_policy": "all_required | continue_authorized",
         "destinations": "destination memberships: {destination_id, required}",
         "bindings": "binding set: {binding_id, kind (source|compute|relay|sink), required, destination_id?}",
-        "steps": "ordered transcript steps {n, event, binding_id?, destination_id?, state_after}",
-        "expected_terminal": "required for valid transcripts: {compound_state, held_binding_ids, active_destinations}"
+        "steps": "ordered transcript steps {n, event, binding_id?, destination_id?, state_after}; state_after may carry metadata keys (stop_reason, buffered_media, stop_elapsed_ms<=5000)",
+        "expected_terminal": "required for valid transcripts: {compound_state, held_binding_ids, active_destinations} plus optional metadata keys",
+        "initial_peer_holds": "optional peer whole-surface-exclusive allocations active at t0: {binding_id, holder_session_id, mode:'exclusive'} (operator decision D5); the peer lease fences this session until peer-release"
       }
     }
   },
@@ -31,20 +32,101 @@
         "compound_lease_id": "cl-basic-1",
         "session_id": "session-basic-1",
         "membership_policy": "all_required",
-        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": ["tv-branch"]}},
-          {"n": 5, "event": "complete-session", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 6, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "event": "complete-session",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 6,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -60,22 +142,97 @@
         "session_id": "session-partial-1",
         "membership_policy": "all_required",
         "destinations": [
-          {"destination_id": "tv-branch", "required": true},
-          {"destination_id": "ipad-branch", "required": true}
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          },
+          {
+            "destination_id": "ipad-branch",
+            "required": true
+          }
         ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
-          {"binding_id": "sink-ipad", "kind": "sink", "required": true, "destination_id": "ipad-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          },
+          {
+            "binding_id": "sink-ipad",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "ipad-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "acquire-conflict", "binding_id": "sink-ipad", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 5, "event": "unwind", "state_after": {"compound_state": "failed", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "acquire-conflict",
+            "binding_id": "sink-ipad",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 5,
+            "event": "unwind",
+            "state_after": {
+              "compound_state": "failed",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "failed", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "failed",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -91,24 +248,128 @@
         "session_id": "session-all-required-1",
         "membership_policy": "all_required",
         "destinations": [
-          {"destination_id": "tv-branch", "required": true},
-          {"destination_id": "ipad-branch", "required": true}
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          },
+          {
+            "destination_id": "ipad-branch",
+            "required": true
+          }
         ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
-          {"binding_id": "sink-ipad", "kind": "sink", "required": true, "destination_id": "ipad-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          },
+          {
+            "binding_id": "sink-ipad",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "ipad-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
-          {"n": 6, "event": "revoke-sink", "destination_id": "ipad-branch", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 7, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "hold-binding",
+            "binding_id": "sink-ipad",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 5,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "ipad-branch",
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 6,
+            "event": "revoke-sink",
+            "destination_id": "ipad-branch",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 7,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -124,27 +385,176 @@
         "session_id": "session-continue-1",
         "membership_policy": "continue_authorized",
         "destinations": [
-          {"destination_id": "tv-branch", "required": true},
-          {"destination_id": "ipad-branch", "required": false}
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          },
+          {
+            "destination_id": "ipad-branch",
+            "required": false
+          }
         ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
-          {"binding_id": "sink-ipad", "kind": "sink", "required": false, "destination_id": "ipad-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          },
+          {
+            "binding_id": "sink-ipad",
+            "kind": "sink",
+            "required": false,
+            "destination_id": "ipad-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
-          {"n": 6, "event": "revoke-sink", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["tv-branch"]}},
-          {"n": 7, "event": "grant-destination", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["tv-branch"]}},
-          {"n": 8, "event": "rejoin-destination", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
-          {"n": 9, "event": "complete-session", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 10, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "hold-binding",
+            "binding_id": "sink-ipad",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 5,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "ipad-branch",
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 6,
+            "event": "revoke-sink",
+            "destination_id": "ipad-branch",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 7,
+            "event": "grant-destination",
+            "destination_id": "ipad-branch",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 8,
+            "event": "rejoin-destination",
+            "destination_id": "ipad-branch",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "ipad-branch",
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 9,
+            "event": "complete-session",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 10,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -160,24 +570,127 @@
         "session_id": "session-source-rev-1",
         "membership_policy": "continue_authorized",
         "destinations": [
-          {"destination_id": "tv-branch", "required": true},
-          {"destination_id": "ipad-branch", "required": false}
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          },
+          {
+            "destination_id": "ipad-branch",
+            "required": false
+          }
         ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
-          {"binding_id": "sink-ipad", "kind": "sink", "required": false, "destination_id": "ipad-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          },
+          {
+            "binding_id": "sink-ipad",
+            "kind": "sink",
+            "required": false,
+            "destination_id": "ipad-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
-          {"n": 6, "event": "revoke-source", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 7, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "hold-binding",
+            "binding_id": "sink-ipad",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 5,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "ipad-branch",
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 6,
+            "event": "revoke-source",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 7,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -192,20 +705,101 @@
         "compound_lease_id": "cl-expiry-1",
         "session_id": "session-expiry-1",
         "membership_policy": "all_required",
-        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": ["tv-branch"]}},
-          {"n": 5, "event": "expire", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 6, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "event": "expire",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 6,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -220,20 +814,101 @@
         "compound_lease_id": "cl-renewal-1",
         "session_id": "session-renewal-1",
         "membership_policy": "all_required",
-        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": ["tv-branch"]}},
-          {"n": 5, "event": "renew-fail", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 6, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "event": "renew-fail",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 6,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
         ],
-        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     },
     {
@@ -249,15 +924,51 @@
         "compound_lease_id": "cl-bad-activate-1",
         "session_id": "session-bad-activate-1",
         "membership_policy": "all_required",
-        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "activate"}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "activate"
+          }
         ]
       }
     },
@@ -275,23 +986,737 @@
         "session_id": "session-bad-rejoin-1",
         "membership_policy": "continue_authorized",
         "destinations": [
-          {"destination_id": "tv-branch", "required": true},
-          {"destination_id": "ipad-branch", "required": false}
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          },
+          {
+            "destination_id": "ipad-branch",
+            "required": false
+          }
         ],
         "bindings": [
-          {"binding_id": "capture", "kind": "source", "required": true},
-          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
-          {"binding_id": "sink-ipad", "kind": "sink", "required": false, "destination_id": "ipad-branch"}
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          },
+          {
+            "binding_id": "sink-ipad",
+            "kind": "sink",
+            "required": false,
+            "destination_id": "ipad-branch"
+          }
         ],
         "steps": [
-          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
-          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
-          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
-          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
-          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
-          {"n": 6, "event": "revoke-sink", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["tv-branch"]}},
-          {"n": 7, "event": "rejoin-destination", "destination_id": "ipad-branch"}
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "hold-binding",
+            "binding_id": "sink-ipad",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 5,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "ipad-branch",
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 6,
+            "event": "revoke-sink",
+            "destination_id": "ipad-branch",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv",
+                "sink-ipad"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 7,
+            "event": "rejoin-destination",
+            "destination_id": "ipad-branch"
+          }
         ]
+      }
+    },
+    {
+      "fixture_id": "cl-valid-ct22-expiry-during-partition",
+      "kind": "compound-lease",
+      "scenario_type": "expiry-during-partition",
+      "expect": "valid",
+      "reason": "Expiry elapses while the coordinator is partitioned: local enforcers stop within the D8 bound (max_stop_ms 5000), buffered media is accounted, and nothing resumes (CT22)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-ct22-partition-1",
+        "session_id": "session-ct22-partition-1",
+        "membership_policy": "all_required",
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
+        "bindings": [
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
+        ],
+        "steps": [
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "event": "partition-expire",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [],
+              "stop_reason": "partition-expiry",
+              "within_stop_bound": true
+            }
+          },
+          {
+            "n": 6,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": [],
+              "buffered_media": "accounted-cleared",
+              "stop_elapsed_ms": 4800
+            }
+          }
+        ],
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": [],
+          "stop_reason": "partition-expiry",
+          "buffered_media": "accounted-cleared",
+          "stop_elapsed_ms": 4800
+        }
+      }
+    },
+    {
+      "fixture_id": "cl-invalid-ct22-resume-without-regrant",
+      "kind": "compound-lease",
+      "scenario_type": "resume-after-partition-without-grant",
+      "expect": "invalid",
+      "reason": "After partition-expiry local stop, output must not resume on reconnect without a new grant (CT22)",
+      "reason_code": "resume-after-partition-without-grant",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-ct22-bad-resume-1",
+        "session_id": "session-ct22-partition-1",
+        "membership_policy": "all_required",
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
+        "bindings": [
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
+        ],
+        "steps": [
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "event": "partition-expire",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 6,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 7,
+            "event": "resume"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "cl-valid-ct19-sequential-owner",
+      "kind": "compound-lease",
+      "scenario_type": "conflicting-sink-sequential",
+      "expect": "valid",
+      "reason": "Whole-surface-exclusive (D5): the second owner acquires only after the first owner's peer lease is released; sequential ownership is valid (CT19)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-ct19-sequential-1",
+        "session_id": "session-ct19-b",
+        "membership_policy": "all_required",
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
+        "bindings": [
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
+        ],
+        "initial_peer_holds": [
+          {
+            "binding_id": "sink-tv",
+            "holder_session_id": "session-ct19-a",
+            "mode": "exclusive"
+          }
+        ],
+        "steps": [
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "peer-release",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 5,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 6,
+            "event": "complete-session",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 7,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
+        ],
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
+      }
+    },
+    {
+      "fixture_id": "cl-invalid-ct19-second-owner-during-lease",
+      "kind": "compound-lease",
+      "scenario_type": "second-owner-during-active-lease",
+      "expect": "invalid",
+      "reason": "A second owner granted the same whole surface while the first owner's exclusive lease is active must be refused (CT19, D5)",
+      "reason_code": "second-owner-during-active-lease",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-ct19-concurrent-1",
+        "session_id": "session-ct19-c",
+        "membership_policy": "all_required",
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
+        "bindings": [
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
+        ],
+        "initial_peer_holds": [
+          {
+            "binding_id": "sink-tv",
+            "holder_session_id": "session-ct19-a",
+            "mode": "exclusive"
+          }
+        ],
+        "steps": [
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "sink-tv"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "cl-valid-ct11-activation-crash-reconcile",
+      "kind": "compound-lease",
+      "scenario_type": "activation-crash-reconcile",
+      "expect": "valid",
+      "reason": "Coordinator crash before activation completes: no activation happened, the prepared set is fenced and reconciled to released with no duplicate activation or leaked holds (CT11/CT10)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-ct11-crash-activate-1",
+        "session_id": "session-ct11-crash-activate-1",
+        "membership_policy": "all_required",
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
+        "bindings": [
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
+        ],
+        "steps": [
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "crash",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [],
+              "stop_reason": "activation-crash"
+            }
+          },
+          {
+            "n": 5,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": [],
+              "reconciled": "partial-holds-released"
+            }
+          }
+        ],
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": [],
+          "reconciled": "partial-holds-released"
+        }
+      }
+    },
+    {
+      "fixture_id": "cl-valid-ct11-renewal-crash-partial",
+      "kind": "compound-lease",
+      "scenario_type": "renewal-partial-no-extension",
+      "expect": "valid",
+      "reason": "Renewal crashes after a partial renewal set: effective expiry never extends beyond the old bound; enforcers stop locally and cleanup releases every hold (CT11)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-ct11-renew-partial-1",
+        "session_id": "session-ct11-renew-partial-1",
+        "membership_policy": "all_required",
+        "destinations": [
+          {
+            "destination_id": "tv-branch",
+            "required": true
+          }
+        ],
+        "bindings": [
+          {
+            "binding_id": "capture",
+            "kind": "source",
+            "required": true
+          },
+          {
+            "binding_id": "sink-tv",
+            "kind": "sink",
+            "required": true,
+            "destination_id": "tv-branch"
+          }
+        ],
+        "steps": [
+          {
+            "n": 1,
+            "event": "begin-acquire",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 2,
+            "event": "hold-binding",
+            "binding_id": "capture",
+            "state_after": {
+              "compound_state": "acquiring",
+              "held_binding_ids": [
+                "capture"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 3,
+            "event": "hold-binding",
+            "binding_id": "sink-tv",
+            "state_after": {
+              "compound_state": "prepared",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": []
+            }
+          },
+          {
+            "n": 4,
+            "event": "activate",
+            "state_after": {
+              "compound_state": "active",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [
+                "tv-branch"
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "event": "renew-partial",
+            "state_after": {
+              "compound_state": "stopping",
+              "held_binding_ids": [
+                "capture",
+                "sink-tv"
+              ],
+              "active_destinations": [],
+              "stop_reason": "partial-renewal-no-extension"
+            }
+          },
+          {
+            "n": 6,
+            "event": "cleanup-ok",
+            "state_after": {
+              "compound_state": "released",
+              "held_binding_ids": [],
+              "active_destinations": []
+            }
+          }
+        ],
+        "expected_terminal": {
+          "compound_state": "released",
+          "held_binding_ids": [],
+          "active_destinations": []
+        }
       }
     }
   ]

@@ -52,26 +52,52 @@
         "compound_lease_id": "lease-headless-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://headless-1",
-                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
-                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "artifact://headless-1",
+          "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+          "content": {
+            "kind": "job-script",
+            "version": "mock-runtime-v1"
+          }
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-headless-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-headless-1"
+          }
         ],
         "required_operations": [
-          {"entity_id": "headless-host", "operation": "execute", "capability_type": "edge-compute-on-node"}
+          {
+            "entity_id": "headless-host",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          }
         ],
         "granted_operations": [
-          {"entity_id": "headless-host", "operation": "execute", "capability_type": "edge-compute-on-node"}
+          {
+            "entity_id": "headless-host",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          }
         ],
-        "advertised_runtimes": ["mock-runtime-v1"],
-        "resource_generations": {"headless.compute": "mock-g1"},
+        "advertised_runtimes": [
+          "mock-runtime-v1"
+        ],
+        "resource_generations": {
+          "headless.compute": "mock-g1"
+        },
         "sandbox_io_binding_ids": [],
         "max_runtime_ms": 600000,
         "valid_until_ms": 1757003600000,
@@ -95,42 +121,116 @@
         "runtime_id": "mock-infer-v1",
         "runtime_version": "0.1.0",
         "model_digest": "sha256:e1a22a5f6979ed59e751521bd8b68b6401e36ed2186d0c1bc970f3310486099f",
-        "artifact": {"ref": "artifact://7a-infer",
-                     "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
-                     "content": {"kind": "infer-manifest", "io": ["camera"]}},
-        "locality": {"kind": "source_host", "source_binding_id": "bind-camera",
-                     "relationship_generation": "mock-g1"},
+        "artifact": {
+          "ref": "artifact://7a-infer",
+          "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
+          "content": {
+            "kind": "infer-manifest",
+            "io": [
+              "camera"
+            ]
+          }
+        },
+        "locality": {
+          "kind": "source_host",
+          "source_binding_id": "bind-camera",
+          "relationship_generation": "mock-g1"
+        },
         "selected_execution_host_id": "node-x",
         "compute_binding_id": "bind-infer",
         "bindings": [
-          {"binding_id": "bind-camera", "entity_id": "node-x.cam", "role": "source",
-           "required": true, "capability_id": "node-x.camera", "capability_type": "cam-stream",
-           "entity_host_id": "node-x", "generation": "mock-g1", "lease_id": "lease-cam-7a"},
-          {"binding_id": "bind-infer", "entity_id": "node-x", "role": "compute",
-           "required": true, "capability_id": "node-x.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "node-x",
-           "generation": "mock-g1", "lease_id": "lease-infer-7a",
-           "upstream_binding_ids": ["bind-camera"]}
+          {
+            "binding_id": "bind-camera",
+            "entity_id": "node-x.cam",
+            "role": "source",
+            "required": true,
+            "capability_id": "node-x.camera",
+            "capability_type": "cam-stream",
+            "entity_host_id": "node-x",
+            "generation": "mock-g1",
+            "lease_id": "lease-cam-7a"
+          },
+          {
+            "binding_id": "bind-infer",
+            "entity_id": "node-x",
+            "role": "compute",
+            "required": true,
+            "capability_id": "node-x.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "node-x",
+            "generation": "mock-g1",
+            "lease_id": "lease-infer-7a",
+            "upstream_binding_ids": [
+              "bind-camera"
+            ]
+          }
         ],
         "required_operations": [
-          {"entity_id": "node-x.cam", "operation": "capture", "capability_type": "cam-stream"},
-          {"entity_id": "node-x.cam", "operation": "consume", "capability_type": "cam-stream"},
-          {"entity_id": "node-x", "operation": "execute", "capability_type": "edge-compute-on-node"},
-          {"entity_id": "node-x", "operation": "derived_export", "capability_type": "edge-compute-on-node"}
+          {
+            "entity_id": "node-x.cam",
+            "operation": "capture",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "node-x.cam",
+            "operation": "consume",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "node-x",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          },
+          {
+            "entity_id": "node-x",
+            "operation": "derived_export",
+            "capability_type": "edge-compute-on-node"
+          }
         ],
         "granted_operations": [
-          {"entity_id": "node-x.cam", "operation": "capture", "capability_type": "cam-stream"},
-          {"entity_id": "node-x.cam", "operation": "consume", "capability_type": "cam-stream"},
-          {"entity_id": "node-x", "operation": "execute", "capability_type": "edge-compute-on-node"},
-          {"entity_id": "node-x", "operation": "derived_export", "capability_type": "edge-compute-on-node"}
+          {
+            "entity_id": "node-x.cam",
+            "operation": "capture",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "node-x.cam",
+            "operation": "consume",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "node-x",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          },
+          {
+            "entity_id": "node-x",
+            "operation": "derived_export",
+            "capability_type": "edge-compute-on-node"
+          }
         ],
-        "advertised_runtimes": ["mock-infer-v1"],
-        "resource_generations": {"node-x.camera": "mock-g1", "node-x.compute": "mock-g1"},
+        "advertised_runtimes": [
+          "mock-infer-v1"
+        ],
+        "resource_generations": {
+          "node-x.camera": "mock-g1",
+          "node-x.compute": "mock-g1"
+        },
         "lease_tokens": [
-          {"lease_id": "lease-cam-7a", "binding_id": "bind-camera", "authority_term": 1, "resource_epoch": 1}
+          {
+            "lease_id": "lease-cam-7a",
+            "binding_id": "bind-camera",
+            "authority_term": 1,
+            "resource_epoch": 1
+          }
         ],
-        "known_authority": {"authority_term": 1, "resource_epoch": 1},
-        "sandbox_io_binding_ids": ["bind-camera"],
+        "known_authority": {
+          "authority_term": 1,
+          "resource_epoch": 1
+        },
+        "sandbox_io_binding_ids": [
+          "bind-camera"
+        ],
         "max_runtime_ms": 1800000,
         "valid_until_ms": 1757003600000,
         "state": "prepared"
@@ -153,20 +253,38 @@
         "compound_lease_id": "lease-undeclared-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://undeclared-1",
-                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
-                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "artifact://undeclared-1",
+          "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+          "content": {
+            "kind": "job-script",
+            "version": "mock-runtime-v1"
+          }
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-undeclared-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-undeclared-1"
+          }
         ],
-        "advertised_runtimes": ["mock-runtime-v1"],
-        "sandbox_io_binding_ids": ["bind-mic-undeclared"],
+        "advertised_runtimes": [
+          "mock-runtime-v1"
+        ],
+        "sandbox_io_binding_ids": [
+          "bind-mic-undeclared"
+        ],
         "max_runtime_ms": 600000,
         "state": "prepared"
       }
@@ -188,24 +306,53 @@
         "compound_lease_id": "lease-wrong-node-1",
         "runtime_id": "mock-infer-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://wrong-node",
-                     "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
-                     "content": {"kind": "infer-manifest", "io": ["camera"]}},
-        "locality": {"kind": "source_host", "source_binding_id": "bind-camera",
-                     "relationship_generation": "mock-g1"},
+        "artifact": {
+          "ref": "artifact://wrong-node",
+          "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
+          "content": {
+            "kind": "infer-manifest",
+            "io": [
+              "camera"
+            ]
+          }
+        },
+        "locality": {
+          "kind": "source_host",
+          "source_binding_id": "bind-camera",
+          "relationship_generation": "mock-g1"
+        },
         "selected_execution_host_id": "omen",
         "compute_binding_id": "bind-infer",
         "bindings": [
-          {"binding_id": "bind-camera", "entity_id": "node-x.cam", "role": "source",
-           "required": true, "capability_id": "node-x.camera", "capability_type": "cam-stream",
-           "entity_host_id": "node-x", "generation": "mock-g1", "lease_id": "lease-cam-wn"},
-          {"binding_id": "bind-infer", "entity_id": "node-x", "role": "compute",
-           "required": true, "capability_id": "node-x.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "node-x",
-           "generation": "mock-g1", "lease_id": "lease-infer-wn",
-           "upstream_binding_ids": ["bind-camera"]}
+          {
+            "binding_id": "bind-camera",
+            "entity_id": "node-x.cam",
+            "role": "source",
+            "required": true,
+            "capability_id": "node-x.camera",
+            "capability_type": "cam-stream",
+            "entity_host_id": "node-x",
+            "generation": "mock-g1",
+            "lease_id": "lease-cam-wn"
+          },
+          {
+            "binding_id": "bind-infer",
+            "entity_id": "node-x",
+            "role": "compute",
+            "required": true,
+            "capability_id": "node-x.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "node-x",
+            "generation": "mock-g1",
+            "lease_id": "lease-infer-wn",
+            "upstream_binding_ids": [
+              "bind-camera"
+            ]
+          }
         ],
-        "sandbox_io_binding_ids": ["bind-camera"],
+        "sandbox_io_binding_ids": [
+          "bind-camera"
+        ],
         "max_runtime_ms": 1800000,
         "state": "prepared"
       }
@@ -227,23 +374,44 @@
         "compound_lease_id": "lease-stale-token-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://stale-token",
-                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
-                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "artifact://stale-token",
+          "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+          "content": {
+            "kind": "job-script",
+            "version": "mock-runtime-v1"
+          }
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-stale-token-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-stale-token-1"
+          }
         ],
         "lease_tokens": [
-          {"lease_id": "lease-stale-token-1", "binding_id": "bind-compute",
-           "authority_term": 2, "resource_epoch": 1}
+          {
+            "lease_id": "lease-stale-token-1",
+            "binding_id": "bind-compute",
+            "authority_term": 2,
+            "resource_epoch": 1
+          }
         ],
-        "known_authority": {"authority_term": 3, "resource_epoch": 1},
+        "known_authority": {
+          "authority_term": 3,
+          "resource_epoch": 1
+        },
         "sandbox_io_binding_ids": [],
         "max_runtime_ms": 600000,
         "state": "prepared"
@@ -266,23 +434,45 @@
         "compound_lease_id": "lease-insufficient-grant-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://insufficient-grant",
-                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
-                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "artifact://insufficient-grant",
+          "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+          "content": {
+            "kind": "job-script",
+            "version": "mock-runtime-v1"
+          }
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-ig-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-ig-1"
+          }
         ],
         "required_operations": [
-          {"entity_id": "living-room-tv.panel", "operation": "render", "capability_type": "display-output"}
+          {
+            "entity_id": "living-room-tv.panel",
+            "operation": "render",
+            "capability_type": "display-output"
+          }
         ],
         "granted_operations": [
-          {"entity_id": "headless-host", "operation": "execute", "capability_type": "edge-compute-on-node"}
+          {
+            "entity_id": "headless-host",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          }
         ],
         "sandbox_io_binding_ids": [],
         "max_runtime_ms": 600000,
@@ -306,15 +496,27 @@
         "compound_lease_id": "lease-missing-artifact-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "", "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27"},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "",
+          "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27"
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-ma-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-ma-1"
+          }
         ],
         "sandbox_io_binding_ids": [],
         "max_runtime_ms": 600000,
@@ -338,17 +540,31 @@
         "compound_lease_id": "lease-changed-digest-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://changed-digest",
-                     "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "artifact://changed-digest",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "content": {
+            "kind": "job-script",
+            "version": "mock-runtime-v1"
+          }
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-cd-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-cd-1"
+          }
         ],
         "sandbox_io_binding_ids": [],
         "max_runtime_ms": 600000,
@@ -372,21 +588,170 @@
         "compound_lease_id": "lease-unknown-gen-1",
         "runtime_id": "mock-runtime-v1",
         "runtime_version": "0.1.0",
-        "artifact": {"ref": "artifact://unknown-gen",
-                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
-                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
-        "locality": {"kind": "any_compatible"},
+        "artifact": {
+          "ref": "artifact://unknown-gen",
+          "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+          "content": {
+            "kind": "job-script",
+            "version": "mock-runtime-v1"
+          }
+        },
+        "locality": {
+          "kind": "any_compatible"
+        },
         "selected_execution_host_id": "headless-host",
         "compute_binding_id": "bind-compute",
         "bindings": [
-          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
-           "required": true, "capability_id": "headless.compute",
-           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
-           "generation": "mock-g1", "lease_id": "lease-ug-1"}
+          {
+            "binding_id": "bind-compute",
+            "entity_id": "headless-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "headless-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-ug-1"
+          }
         ],
-        "resource_generations": {"headless.compute": "mock-g2"},
+        "resource_generations": {
+          "headless.compute": "mock-g2"
+        },
         "sandbox_io_binding_ids": [],
         "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-ct14-remote-capacity-locality",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "A remote host advertises sufficient compute capacity and runtime, yet the job's source_host locality forbids placement: capacity exists, locality forbids (CT14)",
+      "reason_code": "wrong-node-execution",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-ct14-remote-capacity-1",
+        "session_id": "session-ct14-remote-capacity-1",
+        "task_id": "task-ct14-remote-capacity-1",
+        "attempt_id": "attempt-ct14-remote-capacity-1",
+        "principal_id": "principal-7a-1",
+        "compound_lease_id": "lease-ct14-remote-capacity-1",
+        "runtime_id": "mock-infer-v1",
+        "runtime_version": "0.1.0",
+        "model_digest": "sha256:e1a22a5f6979ed59e751521bd8b68b6401e36ed2186d0c1bc970f3310486099f",
+        "artifact": {
+          "ref": "artifact://ct14-remote-capacity",
+          "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
+          "content": {
+            "kind": "infer-manifest",
+            "io": [
+              "camera"
+            ]
+          }
+        },
+        "locality": {
+          "kind": "source_host",
+          "source_binding_id": "bind-camera",
+          "relationship_generation": "mock-g1"
+        },
+        "selected_execution_host_id": "remote-capable-host",
+        "compute_binding_id": "bind-infer",
+        "bindings": [
+          {
+            "binding_id": "bind-camera",
+            "entity_id": "node-x.cam",
+            "role": "source",
+            "required": true,
+            "capability_id": "node-x.camera",
+            "capability_type": "cam-stream",
+            "entity_host_id": "node-x",
+            "generation": "mock-g1",
+            "lease_id": "lease-cam-ct14"
+          },
+          {
+            "binding_id": "bind-infer",
+            "entity_id": "remote-capable-host",
+            "role": "compute",
+            "required": true,
+            "capability_id": "remote.compute",
+            "capability_type": "edge-compute-on-node",
+            "entity_host_id": "remote-capable-host",
+            "generation": "mock-g1",
+            "lease_id": "lease-infer-ct14",
+            "upstream_binding_ids": [
+              "bind-camera"
+            ],
+            "advertised_capacity": [
+              {
+                "unit": "accelerator_bytes",
+                "amount": 8589934592
+              },
+              {
+                "unit": "concurrent_jobs",
+                "amount": 4
+              }
+            ]
+          }
+        ],
+        "required_operations": [
+          {
+            "entity_id": "node-x.cam",
+            "operation": "capture",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "node-x.cam",
+            "operation": "consume",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "remote-capable-host",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          }
+        ],
+        "granted_operations": [
+          {
+            "entity_id": "node-x.cam",
+            "operation": "capture",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "node-x.cam",
+            "operation": "consume",
+            "capability_type": "cam-stream"
+          },
+          {
+            "entity_id": "remote-capable-host",
+            "operation": "execute",
+            "capability_type": "edge-compute-on-node"
+          }
+        ],
+        "advertised_runtimes": [
+          "mock-infer-v1"
+        ],
+        "resource_generations": {
+          "node-x.camera": "mock-g1",
+          "remote.compute": "mock-g1"
+        },
+        "lease_tokens": [
+          {
+            "lease_id": "lease-infer-ct14",
+            "binding_id": "bind-infer",
+            "authority_term": 1,
+            "resource_epoch": 1
+          }
+        ],
+        "known_authority": {
+          "authority_term": 1,
+          "resource_epoch": 1
+        },
+        "sandbox_io_binding_ids": [
+          "bind-camera"
+        ],
+        "max_runtime_ms": 1800000,
+        "valid_until_ms": 1757003600000,
         "state": "prepared"
       }
     }
