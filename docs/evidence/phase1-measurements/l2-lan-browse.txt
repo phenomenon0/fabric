@@ -1,0 +1,62 @@
+=== L2 passive mdns browse 2026-09-05T04:14:58Z ===
++ wlp6s0 IPv6 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
++ wlp6s0 IPv4 CEA789C55B61@HUD910349                        _raop._tcp           local
++ wlp6s0 IPv4 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
++ wlp6s0 IPv6 Depth___s Mac Studio                          _airplay._tcp        local
++ wlp6s0 IPv4 HUD910349                                     _airplay._tcp        local
+   hostname = [iPhone-43.local]
+   hostname = [iPhone-43.local]
+   hostname = [iPhone-43.local]
+   hostname = [HUD910349.local]
+= wlp6s0 IPv6 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
+   hostname = [Depths-Mac-Studio.local]
+= wlp6s0 IPv4 CEA789C55B61@HUD910349                        _raop._tcp           local
+   hostname = [HUD910349.local]
+= wlp6s0 IPv4 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
+   hostname = [Depths-Mac-Studio.local]
+= wlp6s0 IPv6 Depth___s Mac Studio                          _airplay._tcp        local
+   hostname = [Depths-Mac-Studio.local]
+= wlp6s0 IPv4 HUD910349                                     _airplay._tcp        local
+   hostname = [HUD910349.local]
+   hostname = [Depths-Mac-Studio.local]
+   hostname = [HUD910349.local]
+   hostname = [Depths-Mac-Studio.local]
+   hostname = [HUD910349.local]
+   hostname = [fedora-\0402\041.local]
+   hostname = [fedora-2.local]
+   hostname = [fedora-\0402\041.local]
+   hostname = [fedora-2.local]
+   hostname = [fedora-2.local]
+   hostname = [fedora.local]
+   hostname = [fedora.local]
+   hostname = [fedora.local]
+   hostname = [fedora.local]
+   hostname = [fedora.local]
+   hostname = [Depths-Mac-Studio.local]
++ wlp6s0 IPv6 Depth___s Mac Studio                          _rfb._tcp            local
++ wlp6s0 IPv4 Depth___s Mac Studio                          _rfb._tcp            local
+= wlp6s0 IPv6 Depth___s Mac Studio                          _rfb._tcp            local
+   hostname = [Depths-Mac-Studio.local]
+= wlp6s0 IPv4 Depth___s Mac Studio                          _rfb._tcp            local
+   hostname = [Depths-Mac-Studio.local]
+   hostname = [linux.local]
+   hostname = [linux.local]
+   hostname = [linux.local]
+   hostname = [linux.local]
+   hostname = [fedora-3.local]
+   hostname = [openclaw.local]
+   hostname = [iPhone-43.local]
+   hostname = [iPhone-43.local]
++ wlp6s0 IPv4 Depth___s Mac Studio                          _airplay._tcp        local
+   hostname = [Depths-Mac-Studio.local]
+= wlp6s0 IPv4 Depth___s Mac Studio                          _airplay._tcp        local
+   hostname = [Depths-Mac-Studio.local]
++ wlp6s0 IPv6 Depth___s Mac Studio                          _companion-link._tcp local
++ wlp6s0 IPv4 Depth___s Mac Studio                          _companion-link._tcp local
+   hostname = [Depths-Mac-Studio.local]
+   hostname = [Depths-Mac-Studio.local]
+= wlp6s0 IPv6 Depth___s Mac Studio                          _companion-link._tcp local
+   hostname = [Depths-Mac-Studio.local]
+   hostname = [Depths-Mac-Studio.local]
+   hostname = [Depths-Mac-Studio.local]
+L2_BROWSE_DONE

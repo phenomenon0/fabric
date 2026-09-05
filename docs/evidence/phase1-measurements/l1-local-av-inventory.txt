@@ -1,0 +1,56 @@
+=== L1 local AV/capture stack inventory 2026-09-05T04:14:43Z ===
+--- OS/session ---
+Linux fedora 6.17.12-300.fc43.x86_64 #1 SMP PREEMPT_DYNAMIC Sat Dec 13 05:06:24 UTC 2025 x86_64 GNU/Linux
+NAME="Fedora Linux"
+VERSION="43 (Workstation Edition)"
+XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-0
+/usr/bin/gnome-shell
+/usr/bin/hyprland
+--- portals (screen cast/screenshot consent APIs) ---
+gnome-keyring.portal
+gnome.portal
+gtk.portal
+hyprland.portal
+kwallet.portal
+--- audio (pipewire/pulse tools) ---
+pw-cli: present
+pw-dump: present
+wpctl: present
+pactl: present
+--- cameras ---
+/dev/video0
+/dev/video1
+/dev/video10
+/dev/video2
+OBS Virtual Camera" (platform:v4l2loopback-000):
+	/dev/video0
+
+"Vizvim Camera (platform:v4l2loopback-010):
+	/dev/video10
+
+ConferenceCam CC3000e Camera (usb-0000:0d:00.0-1.1.2):
+	/dev/video1
+--- displays ---
+wayland-info absent
+--- protocol tooling ---
+ffmpeg: /usr/bin/ffmpeg
+gst-launch-1.0: /usr/bin/gst-launch-1.0
+gnome-network-displays: /usr/bin/gnome-network-displays
+gnome-remote-desktop: absent
+xdg-desktop-portal: absent
+--- ffmpeg encoders/devices (subset) ---
+ V....D libaom-av1           libaom AV1 (codec av1)
+ V....D librav1e             librav1e AV1 (codec av1)
+ V..... libsvtav1            SVT-AV1(Scalable Video Technology for AV1) encoder (codec av1)
+ V....D av1_nvenc            NVIDIA NVENC av1 encoder (codec av1)
+ V..... av1_qsv              AV1 (Intel Quick Sync Video acceleration) (codec av1)
+ V....D av1_amf              AMD AMF AV1 encoder (codec av1)
+ V....D av1_vaapi            AV1 (VAAPI) (codec av1)
+ V..... h263_v4l2m2m         V4L2 mem2mem H.263 encoder wrapper (codec h263)
+ V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
+ V....D libx264rgb           libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 RGB (codec h264)
+ DE alsa            ALSA audio output
+ DE pulse           Pulse audio output
+ DE video4linux2,v4l2 Video4Linux2 output device
+ D  x11grab         X11 screen capture, using XCB
+L1_EXIT=0

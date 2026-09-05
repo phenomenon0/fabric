@@ -1,0 +1,5 @@
+=== L5 encode probe 2026-09-05T04:15:55Z ===
+frame=   60 fps=0.0 q=23.0 Lsize=N/A time=00:00:02.00 bitrate=N/A speed=7.78x    
+frame=    1 fps=0.0 q=14.0 size=N/A time=00:00:00.00 bitrate=N/A speed=   0x    [out#0/null @ 0x55abe75ed480] video:1461KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+frame=   60 fps=0.0 q=35.0 Lsize=N/A time=00:00:01.96 bitrate=N/A speed=2.61x    
+L5_DONE
