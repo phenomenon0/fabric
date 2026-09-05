@@ -1,0 +1,80 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "stream-sessions",
+  "purpose": "StreamSession documents: dedicated data-plane session with bounded buffers; persistence is a separate right requiring its own storage binding.",
+  "vocabulary": {
+    "stream-session": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "session_id": "ID of the stream session",
+        "source_binding_id": "binding id of the capture source",
+        "source_entity_id": "entity id of the sensor source",
+        "source_generation": "observed generation of the source",
+        "capture_lease_id": "capture lease covering the source",
+        "format": "{media, encoding, channels?, sample_rate_hz?}",
+        "transport": "dedicated data-plane transport {profile_id, endpoint_ref, credential_ref}",
+        "consumers": "authorized consumers {consumer_id, binding_id, principal_id, purpose, grant_ids[], lease_id?, storage_binding_id?, persist_limits?}",
+        "buffering": "{max_frames, max_bytes, max_age_ms, overflow}",
+        "expires_at_ms": "session expiry",
+        "state": "prepared | opening | active | closing | closed | disconnected | uncertain"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "ss-valid-mic-b-fanout",
+      "kind": "stream-session",
+      "expect": "valid",
+      "reason": "Exclusive mic-B capture fanned out to two independently authorized non-persist consumers with bounded buffers",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-mic-b-1",
+        "source_binding_id": "bind-mic-b-source",
+        "source_entity_id": "mic-B",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-mic-b",
+        "format": {"media": "audio", "encoding": "opus-mock", "channels": 2, "sample_rate_hz": 48000},
+        "transport": {"profile_id": "mock-fanout-transport-v1", "endpoint_ref": "ep://mic-B/stream",
+                      "credential_ref": "cred://session-1"},
+        "consumers": [
+          {"consumer_id": "job-transcribe", "binding_id": "bind-transcribe", "principal_id": "principal-job-1",
+           "purpose": "infer", "grant_ids": ["grant-transcribe"], "lease_id": "lease-transcribe"},
+          {"consumer_id": "job-meter", "binding_id": "bind-meter", "principal_id": "principal-job-2",
+           "purpose": "view", "grant_ids": ["grant-meter"], "lease_id": "lease-meter"}
+        ],
+        "buffering": {"max_frames": 64, "max_bytes": 1048576, "max_age_ms": 1000, "overflow": "drop_oldest"},
+        "expires_at_ms": 1757003600000,
+        "state": "active"
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-persist-without-storage-binding",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason": "A persistence consumer has no storage binding; recording/archival is a separate grant with its own storage contract (CT25)",
+      "reason_code": "persist-without-storage-binding",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-persist-1",
+        "source_binding_id": "bind-mic-b-source",
+        "source_entity_id": "mic-B",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-mic-b",
+        "format": {"media": "audio", "encoding": "opus-mock", "channels": 2, "sample_rate_hz": 48000},
+        "transport": {"profile_id": "mock-fanout-transport-v1", "endpoint_ref": "ep://mic-B/stream",
+                      "credential_ref": "cred://session-2"},
+        "consumers": [
+          {"consumer_id": "job-record", "binding_id": "bind-record", "principal_id": "principal-record-1",
+           "purpose": "persist", "grant_ids": ["grant-view-only"], "lease_id": "lease-record"}
+        ],
+        "buffering": {"max_frames": 64, "max_bytes": 1048576, "max_age_ms": 1000, "overflow": "reject_consumer"},
+        "expires_at_ms": 1757003600000,
+        "state": "opening"
+      }
+    }
+  ]
+}

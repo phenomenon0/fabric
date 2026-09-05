@@ -15,3 +15,5 @@ BLUEPRINT.html
 # The result is the commits and the gate, not the scratchpad.
 /tasks/
 /.phase5-recon/
+*.pyc
+/scripts/__pycache__/

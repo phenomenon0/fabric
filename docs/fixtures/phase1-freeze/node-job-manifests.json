@@ -1,0 +1,394 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "node-job-manifests",
+  "purpose": "Versioned node-job manifests: valid compute-only and source-local inference jobs plus invalids for undeclared I/O, wrong-node locality, stale epoch lease tokens, insufficient grants, missing/changed artifacts and unknown resource generations.",
+  "vocabulary": {
+    "node-job-manifest": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "job_id": "ID of the job",
+        "session_id": "ID of the I/O session",
+        "task_id": "durable task identity",
+        "attempt_id": "attempt provenance identity",
+        "principal_id": "requesting principal",
+        "compound_lease_id": "ID of the compound lease covering this job",
+        "artifact": "{ref, digest, content?} execution artifact with fabric-json-v1 digest",
+        "locality": "{kind: any_compatible | exact_host | source_host, ...} placement constraint",
+        "selected_execution_host_id": "host chosen to execute the job",
+        "compute_binding_id": "binding id of the compute binding in bindings[]",
+        "bindings": "declared I/O graph: {binding_id, entity_id, role, required, capability_id?, capability_type?, entity_host_id?, generation?, lease_id?, upstream_binding_ids[]?, media_format?}",
+        "required_operations": "operations the job needs: {entity_id, operation, capability_type}",
+        "granted_operations": "operations covered by grants: {entity_id, operation, capability_type}",
+        "lease_tokens": "presented lease tokens: {lease_id, binding_id, authority_term, resource_epoch}",
+        "known_authority": "authority fence {authority_term, resource_epoch} at dispatch",
+        "resource_generations": "registry generations keyed by capability_id",
+        "advertised_runtimes": "runtime ids the selected host advertises",
+        "sandbox_io_binding_ids": "binding ids the artifact actually touches (must all be declared)",
+        "runtime_id": "selected runtime id",
+        "runtime_version": "selected runtime version",
+        "model_digest": "optional model artifact digest",
+        "valid_until_ms": "manifest validity deadline",
+        "max_runtime_ms": "bounded job runtime",
+        "state": "prepared | starting | running | stopping | completed | failed | cancelled | uncertain"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "job-valid-headless-compute",
+      "kind": "node-job-manifest",
+      "expect": "valid",
+      "reason": "Compute-only job on a headless host with a matching artifact digest, granted execute and fenced tokens",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-headless-1",
+        "session_id": "session-headless-1",
+        "task_id": "task-headless-1",
+        "attempt_id": "attempt-headless-1",
+        "principal_id": "principal-ops-1",
+        "compound_lease_id": "lease-headless-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://headless-1",
+                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-headless-1"}
+        ],
+        "required_operations": [
+          {"entity_id": "headless-host", "operation": "execute", "capability_type": "edge-compute-on-node"}
+        ],
+        "granted_operations": [
+          {"entity_id": "headless-host", "operation": "execute", "capability_type": "edge-compute-on-node"}
+        ],
+        "advertised_runtimes": ["mock-runtime-v1"],
+        "resource_generations": {"headless.compute": "mock-g1"},
+        "sandbox_io_binding_ids": [],
+        "max_runtime_ms": 600000,
+        "valid_until_ms": 1757003600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-valid-source-local-inference",
+      "kind": "node-job-manifest",
+      "expect": "valid",
+      "reason": "Journey-7A style job: inference bound to its camera's node with matching generations, digest, tokens and grants",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-7a-infer-1",
+        "session_id": "session-7a-1",
+        "task_id": "task-7a-1",
+        "attempt_id": "attempt-7a-1",
+        "principal_id": "principal-7a-1",
+        "compound_lease_id": "lease-7a-1",
+        "runtime_id": "mock-infer-v1",
+        "runtime_version": "0.1.0",
+        "model_digest": "sha256:e1a22a5f6979ed59e751521bd8b68b6401e36ed2186d0c1bc970f3310486099f",
+        "artifact": {"ref": "artifact://7a-infer",
+                     "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
+                     "content": {"kind": "infer-manifest", "io": ["camera"]}},
+        "locality": {"kind": "source_host", "source_binding_id": "bind-camera",
+                     "relationship_generation": "mock-g1"},
+        "selected_execution_host_id": "node-x",
+        "compute_binding_id": "bind-infer",
+        "bindings": [
+          {"binding_id": "bind-camera", "entity_id": "node-x.cam", "role": "source",
+           "required": true, "capability_id": "node-x.camera", "capability_type": "cam-stream",
+           "entity_host_id": "node-x", "generation": "mock-g1", "lease_id": "lease-cam-7a"},
+          {"binding_id": "bind-infer", "entity_id": "node-x", "role": "compute",
+           "required": true, "capability_id": "node-x.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "node-x",
+           "generation": "mock-g1", "lease_id": "lease-infer-7a",
+           "upstream_binding_ids": ["bind-camera"]}
+        ],
+        "required_operations": [
+          {"entity_id": "node-x.cam", "operation": "capture", "capability_type": "cam-stream"},
+          {"entity_id": "node-x.cam", "operation": "consume", "capability_type": "cam-stream"},
+          {"entity_id": "node-x", "operation": "execute", "capability_type": "edge-compute-on-node"},
+          {"entity_id": "node-x", "operation": "derived_export", "capability_type": "edge-compute-on-node"}
+        ],
+        "granted_operations": [
+          {"entity_id": "node-x.cam", "operation": "capture", "capability_type": "cam-stream"},
+          {"entity_id": "node-x.cam", "operation": "consume", "capability_type": "cam-stream"},
+          {"entity_id": "node-x", "operation": "execute", "capability_type": "edge-compute-on-node"},
+          {"entity_id": "node-x", "operation": "derived_export", "capability_type": "edge-compute-on-node"}
+        ],
+        "advertised_runtimes": ["mock-infer-v1"],
+        "resource_generations": {"node-x.camera": "mock-g1", "node-x.compute": "mock-g1"},
+        "lease_tokens": [
+          {"lease_id": "lease-cam-7a", "binding_id": "bind-camera", "authority_term": 1, "resource_epoch": 1}
+        ],
+        "known_authority": {"authority_term": 1, "resource_epoch": 1},
+        "sandbox_io_binding_ids": ["bind-camera"],
+        "max_runtime_ms": 1800000,
+        "valid_until_ms": 1757003600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-undeclared-io",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Artifact sandbox claims a mic binding that the manifest never declares; undeclared I/O must be rejected before launch (CT15)",
+      "reason_code": "undeclared-io-binding",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-undeclared-1",
+        "session_id": "session-undeclared-1",
+        "task_id": "task-undeclared-1",
+        "attempt_id": "attempt-undeclared-1",
+        "principal_id": "principal-ops-1",
+        "compound_lease_id": "lease-undeclared-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://undeclared-1",
+                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-undeclared-1"}
+        ],
+        "advertised_runtimes": ["mock-runtime-v1"],
+        "sandbox_io_binding_ids": ["bind-mic-undeclared"],
+        "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-wrong-node-execution",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Source-host locality requires execution on the camera's node; the manifest selects a remote host (CT14)",
+      "reason_code": "wrong-node-execution",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-wrong-node-1",
+        "session_id": "session-wrong-node-1",
+        "task_id": "task-wrong-node-1",
+        "attempt_id": "attempt-wrong-node-1",
+        "principal_id": "principal-7a-1",
+        "compound_lease_id": "lease-wrong-node-1",
+        "runtime_id": "mock-infer-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://wrong-node",
+                     "digest": "sha256:4e2410303f1ab8f5c97af45ae1f6addb6e128690863ae9fd41874aafbe36dcc5",
+                     "content": {"kind": "infer-manifest", "io": ["camera"]}},
+        "locality": {"kind": "source_host", "source_binding_id": "bind-camera",
+                     "relationship_generation": "mock-g1"},
+        "selected_execution_host_id": "omen",
+        "compute_binding_id": "bind-infer",
+        "bindings": [
+          {"binding_id": "bind-camera", "entity_id": "node-x.cam", "role": "source",
+           "required": true, "capability_id": "node-x.camera", "capability_type": "cam-stream",
+           "entity_host_id": "node-x", "generation": "mock-g1", "lease_id": "lease-cam-wn"},
+          {"binding_id": "bind-infer", "entity_id": "node-x", "role": "compute",
+           "required": true, "capability_id": "node-x.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "node-x",
+           "generation": "mock-g1", "lease_id": "lease-infer-wn",
+           "upstream_binding_ids": ["bind-camera"]}
+        ],
+        "sandbox_io_binding_ids": ["bind-camera"],
+        "max_runtime_ms": 1800000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-stale-epoch-lease-token",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Presented authority term is older than the authority fence; stale epochs cannot access I/O (CT12)",
+      "reason_code": "stale-epoch-lease-token",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-stale-token-1",
+        "session_id": "session-stale-token-1",
+        "task_id": "task-stale-token-1",
+        "attempt_id": "attempt-stale-token-1",
+        "principal_id": "principal-ops-1",
+        "compound_lease_id": "lease-stale-token-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://stale-token",
+                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-stale-token-1"}
+        ],
+        "lease_tokens": [
+          {"lease_id": "lease-stale-token-1", "binding_id": "bind-compute",
+           "authority_term": 2, "resource_epoch": 1}
+        ],
+        "known_authority": {"authority_term": 3, "resource_epoch": 1},
+        "sandbox_io_binding_ids": [],
+        "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-insufficient-grant",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Required render operation on the TV is not covered by any grant; insufficient grants fail before launch (CT04/CT05)",
+      "reason_code": "insufficient-grant",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-insufficient-grant-1",
+        "session_id": "session-insufficient-grant-1",
+        "task_id": "task-insufficient-grant-1",
+        "attempt_id": "attempt-insufficient-grant-1",
+        "principal_id": "principal-7b-1",
+        "compound_lease_id": "lease-insufficient-grant-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://insufficient-grant",
+                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-ig-1"}
+        ],
+        "required_operations": [
+          {"entity_id": "living-room-tv.panel", "operation": "render", "capability_type": "display-output"}
+        ],
+        "granted_operations": [
+          {"entity_id": "headless-host", "operation": "execute", "capability_type": "edge-compute-on-node"}
+        ],
+        "sandbox_io_binding_ids": [],
+        "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-missing-execution-artifact",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Manifest names no execution artifact; a job without a launchable artifact must be rejected before launch (CT15)",
+      "reason_code": "missing-execution-artifact",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-missing-artifact-1",
+        "session_id": "session-missing-artifact-1",
+        "task_id": "task-missing-artifact-1",
+        "attempt_id": "attempt-missing-artifact-1",
+        "principal_id": "principal-ops-1",
+        "compound_lease_id": "lease-missing-artifact-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "", "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27"},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-ma-1"}
+        ],
+        "sandbox_io_binding_ids": [],
+        "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-changed-artifact-digest",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Artifact content no longer matches the declared digest; a changed digest must fail before effects (CT08)",
+      "reason_code": "changed-digest",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-changed-digest-1",
+        "session_id": "session-changed-digest-1",
+        "task_id": "task-changed-digest-1",
+        "attempt_id": "attempt-changed-digest-1",
+        "principal_id": "principal-ops-1",
+        "compound_lease_id": "lease-changed-digest-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://changed-digest",
+                     "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-cd-1"}
+        ],
+        "sandbox_io_binding_ids": [],
+        "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "job-invalid-binding-unknown-generation",
+      "kind": "node-job-manifest",
+      "expect": "invalid",
+      "reason": "Binding references a resource generation the registry no longer reports; unknown/stale generations are rejected",
+      "reason_code": "unknown-resource-generation",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "job_id": "job-unknown-gen-1",
+        "session_id": "session-unknown-gen-1",
+        "task_id": "task-unknown-gen-1",
+        "attempt_id": "attempt-unknown-gen-1",
+        "principal_id": "principal-ops-1",
+        "compound_lease_id": "lease-unknown-gen-1",
+        "runtime_id": "mock-runtime-v1",
+        "runtime_version": "0.1.0",
+        "artifact": {"ref": "artifact://unknown-gen",
+                     "digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+                     "content": {"kind": "job-script", "version": "mock-runtime-v1"}},
+        "locality": {"kind": "any_compatible"},
+        "selected_execution_host_id": "headless-host",
+        "compute_binding_id": "bind-compute",
+        "bindings": [
+          {"binding_id": "bind-compute", "entity_id": "headless-host", "role": "compute",
+           "required": true, "capability_id": "headless.compute",
+           "capability_type": "edge-compute-on-node", "entity_host_id": "headless-host",
+           "generation": "mock-g1", "lease_id": "lease-ug-1"}
+        ],
+        "resource_generations": {"headless.compute": "mock-g2"},
+        "sandbox_io_binding_ids": [],
+        "max_runtime_ms": 600000,
+        "state": "prepared"
+      }
+    }
+  ]
+}

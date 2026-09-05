@@ -1,0 +1,123 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "actions",
+  "purpose": "Action envelopes: stable semantic identity over a canonical digest of the full body; wrong endpoint/method and same-id changed digests are rejected before dispatch (CT08).",
+  "vocabulary": {
+    "action": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "action_id": "stable semantic action identity",
+        "task_id": "durable task identity",
+        "attempt_id": "attempt provenance (does not change the logical action)",
+        "principal_id": "requesting principal",
+        "semantic_operation_key": "stable key of the tool-call semantic operation",
+        "digest_profile": "must equal fabric-json-v1",
+        "request_digest": "fabric-json-v1 digest over the whole body",
+        "prior_request_digest": "digest previously recorded for this action_id, if any",
+        "body": "{contract_version, entity_id, capability_id, observed_generation, endpoint, method, args, expires_at_ms, grant_ids[], lease_bindings[]?, preconditions?, timeout_ms}",
+        "authorized_targets": "declared {endpoint, method} pairs the principal may dispatch",
+        "now_ms": "admission clock used for expiry checks"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "act-valid-mic-b-capture",
+      "kind": "action",
+      "expect": "valid",
+      "reason": "Digest covers the whole body; endpoint/method authorized; expiry still open at admission",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "action_id": "act-1",
+        "task_id": "task-1",
+        "attempt_id": "attempt-1",
+        "principal_id": "principal-ops-1",
+        "semantic_operation_key": "mic-b.capture.start",
+        "digest_profile": "fabric-json-v1",
+        "request_digest": "sha256:b6c76cf97968e80e1d50572d9b237b3e36f1f64229d7a05a913ca343834f5066",
+        "body": {
+          "contract_version": "fabric.contracts/v0.1",
+          "entity_id": "mic-B",
+          "capability_id": "mic-B.stream",
+          "observed_generation": "mock-g1",
+          "endpoint": "ep://mic-B/capture",
+          "method": "capture",
+          "args": {"consumer": "job-transcribe"},
+          "expires_at_ms": 1757003600000,
+          "grant_ids": ["grant-transcribe"],
+          "timeout_ms": 30000
+        },
+        "authorized_targets": [{"endpoint": "ep://mic-B/capture", "method": "capture"}],
+        "now_ms": 1757000000000
+      }
+    },
+    {
+      "fixture_id": "act-invalid-changed-digest-conflict",
+      "kind": "action",
+      "expect": "invalid",
+      "reason": "Same action identity with different request content must conflict, never silently re-dispatch (CT08)",
+      "reason_code": "changed-digest",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "action_id": "act-2",
+        "task_id": "task-2",
+        "attempt_id": "attempt-2",
+        "principal_id": "principal-ops-1",
+        "semantic_operation_key": "mic-b.capture.start",
+        "digest_profile": "fabric-json-v1",
+        "request_digest": "sha256:b6c76cf97968e80e1d50572d9b237b3e36f1f64229d7a05a913ca343834f5066",
+        "prior_request_digest": "sha256:529a47ee1ab1a03a8407102f0163ad23f43d9405927b3e5b489b81baa25d3d9d",
+        "body": {
+          "contract_version": "fabric.contracts/v0.1",
+          "entity_id": "mic-B",
+          "capability_id": "mic-B.stream",
+          "observed_generation": "mock-g1",
+          "endpoint": "ep://mic-B/capture",
+          "method": "capture",
+          "args": {"consumer": "job-transcribe"},
+          "expires_at_ms": 1757003600000,
+          "grant_ids": ["grant-transcribe"],
+          "timeout_ms": 30000
+        },
+        "authorized_targets": [{"endpoint": "ep://mic-B/capture", "method": "capture"}],
+        "now_ms": 1757000000000
+      }
+    },
+    {
+      "fixture_id": "act-invalid-wrong-endpoint-method",
+      "kind": "action",
+      "expect": "invalid",
+      "reason": "Digest is valid but the body targets an endpoint/method outside the principal's authorized set (CT04/CT08)",
+      "reason_code": "wrong-endpoint-method",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "action_id": "act-3",
+        "task_id": "task-3",
+        "attempt_id": "attempt-3",
+        "principal_id": "principal-7b-1",
+        "semantic_operation_key": "tv.render.beam",
+        "digest_profile": "fabric-json-v1",
+        "request_digest": "sha256:b98f2771bcd5bbe9b6d0f241a0796e57921fc9e9a658d7f30951a02b1a5bc242",
+        "body": {
+          "contract_version": "fabric.contracts/v0.1",
+          "entity_id": "living-room-tv.panel",
+          "capability_id": "tv.receive",
+          "observed_generation": "mock-g1",
+          "endpoint": "ep://tv/render",
+          "method": "render",
+          "args": {"beam": "mac-beacon"},
+          "expires_at_ms": 1757003600000,
+          "grant_ids": ["grant-render-tv"],
+          "timeout_ms": 30000
+        },
+        "authorized_targets": [{"endpoint": "ep://mic-B/capture", "method": "capture"}],
+        "now_ms": 1757000000000
+      }
+    }
+  ]
+}

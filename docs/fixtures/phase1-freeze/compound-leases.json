@@ -1,0 +1,298 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "compound-leases",
+  "purpose": "CompoundLease state-machine transcripts: acquire the full required set before activation, unwind partial holds on failure, fence conflicts, and stop every branch on source revocation (CT10/CT20/CT21/CT22/CT23).",
+  "vocabulary": {
+    "compound-lease": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "compound_lease_id": "ID of the compound lease",
+        "session_id": "ID of the session the lease covers",
+        "membership_policy": "all_required | continue_authorized",
+        "destinations": "destination memberships: {destination_id, required}",
+        "bindings": "binding set: {binding_id, kind (source|compute|relay|sink), required, destination_id?}",
+        "steps": "ordered transcript steps {n, event, binding_id?, destination_id?, state_after}",
+        "expected_terminal": "required for valid transcripts: {compound_state, held_binding_ids, active_destinations}"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "cl-valid-acquire-activate-release",
+      "kind": "compound-lease",
+      "scenario_type": "acquire-activate-release",
+      "expect": "valid",
+      "reason": "Full required set acquired before activation; orderly completion stops then releases every hold",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-basic-1",
+        "session_id": "session-basic-1",
+        "membership_policy": "all_required",
+        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": ["tv-branch"]}},
+          {"n": 5, "event": "complete-session", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 6, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-valid-partial-acquisition-unwind",
+      "kind": "compound-lease",
+      "scenario_type": "partial-acquisition-unwind",
+      "expect": "valid",
+      "reason": "One required binding fails behind a fence: nothing activates and the two partial holds are released by unwind",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-partial-1",
+        "session_id": "session-partial-1",
+        "membership_policy": "all_required",
+        "destinations": [
+          {"destination_id": "tv-branch", "required": true},
+          {"destination_id": "ipad-branch", "required": true}
+        ],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
+          {"binding_id": "sink-ipad", "kind": "sink", "required": true, "destination_id": "ipad-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "acquire-conflict", "binding_id": "sink-ipad", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 5, "event": "unwind", "state_after": {"compound_state": "failed", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "failed", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-valid-sink-failure-all-required",
+      "kind": "compound-lease",
+      "scenario_type": "sink-failure-all-required",
+      "expect": "valid",
+      "reason": "All-required membership: failure of a required sink stops the remaining branches too (CT23)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-all-required-1",
+        "session_id": "session-all-required-1",
+        "membership_policy": "all_required",
+        "destinations": [
+          {"destination_id": "tv-branch", "required": true},
+          {"destination_id": "ipad-branch", "required": true}
+        ],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
+          {"binding_id": "sink-ipad", "kind": "sink", "required": true, "destination_id": "ipad-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
+          {"n": 6, "event": "revoke-sink", "destination_id": "ipad-branch", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 7, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-valid-sink-revocation-continue",
+      "kind": "compound-lease",
+      "scenario_type": "sink-revocation-continue",
+      "expect": "valid",
+      "reason": "Continue-authorized broadcast: revoking the iPad stops only that destination; a fresh grant is required before it rejoins (CT21)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-continue-1",
+        "session_id": "session-continue-1",
+        "membership_policy": "continue_authorized",
+        "destinations": [
+          {"destination_id": "tv-branch", "required": true},
+          {"destination_id": "ipad-branch", "required": false}
+        ],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
+          {"binding_id": "sink-ipad", "kind": "sink", "required": false, "destination_id": "ipad-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
+          {"n": 6, "event": "revoke-sink", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["tv-branch"]}},
+          {"n": 7, "event": "grant-destination", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["tv-branch"]}},
+          {"n": 8, "event": "rejoin-destination", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
+          {"n": 9, "event": "complete-session", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 10, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-valid-source-revocation",
+      "kind": "compound-lease",
+      "scenario_type": "source-revocation",
+      "expect": "valid",
+      "reason": "Source revocation stops every dependent branch even when the coordinating agent is absent (CT20)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-source-rev-1",
+        "session_id": "session-source-rev-1",
+        "membership_policy": "continue_authorized",
+        "destinations": [
+          {"destination_id": "tv-branch", "required": true},
+          {"destination_id": "ipad-branch", "required": false}
+        ],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
+          {"binding_id": "sink-ipad", "kind": "sink", "required": false, "destination_id": "ipad-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
+          {"n": 6, "event": "revoke-source", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 7, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-valid-expiry-mid-session",
+      "kind": "compound-lease",
+      "scenario_type": "expiry-mid-session",
+      "expect": "valid",
+      "reason": "Mid-session expiry stops access locally at the old bound; release follows confirmed cleanup (CT22)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-expiry-1",
+        "session_id": "session-expiry-1",
+        "membership_policy": "all_required",
+        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": ["tv-branch"]}},
+          {"n": 5, "event": "expire", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 6, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-valid-renewal-failure",
+      "kind": "compound-lease",
+      "scenario_type": "renewal-failure",
+      "expect": "valid",
+      "reason": "A lost or partial renewal never extends the old set; enforcers stop at the old bound and release after cleanup (CT11)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-renewal-1",
+        "session_id": "session-renewal-1",
+        "membership_policy": "all_required",
+        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": ["tv-branch"]}},
+          {"n": 5, "event": "renew-fail", "state_after": {"compound_state": "stopping", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 6, "event": "cleanup-ok", "state_after": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}}
+        ],
+        "expected_terminal": {"compound_state": "released", "held_binding_ids": [], "active_destinations": []}
+      }
+    },
+    {
+      "fixture_id": "cl-invalid-activation-before-acquisition",
+      "kind": "compound-lease",
+      "scenario_type": "activation-before-full-acquisition",
+      "expect": "invalid",
+      "reason": "Activating after only one of two required bindings is held must fail: partial acquisition activates nothing (CT10)",
+      "reason_code": "activation-before-full-acquisition",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-bad-activate-1",
+        "session_id": "session-bad-activate-1",
+        "membership_policy": "all_required",
+        "destinations": [{"destination_id": "tv-branch", "required": true}],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "activate"}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cl-invalid-continuation-after-revocation",
+      "kind": "compound-lease",
+      "scenario_type": "continuation-after-revocation",
+      "expect": "invalid",
+      "reason": "A revoked destination must not resume without a new grant; rejoin without grant is continuation after revocation (CT21)",
+      "reason_code": "continuation-after-revocation",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "compound_lease_id": "cl-bad-rejoin-1",
+        "session_id": "session-bad-rejoin-1",
+        "membership_policy": "continue_authorized",
+        "destinations": [
+          {"destination_id": "tv-branch", "required": true},
+          {"destination_id": "ipad-branch", "required": false}
+        ],
+        "bindings": [
+          {"binding_id": "capture", "kind": "source", "required": true},
+          {"binding_id": "sink-tv", "kind": "sink", "required": true, "destination_id": "tv-branch"},
+          {"binding_id": "sink-ipad", "kind": "sink", "required": false, "destination_id": "ipad-branch"}
+        ],
+        "steps": [
+          {"n": 1, "event": "begin-acquire", "state_after": {"compound_state": "acquiring", "held_binding_ids": [], "active_destinations": []}},
+          {"n": 2, "event": "hold-binding", "binding_id": "capture", "state_after": {"compound_state": "acquiring", "held_binding_ids": ["capture"], "active_destinations": []}},
+          {"n": 3, "event": "hold-binding", "binding_id": "sink-tv", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv"], "active_destinations": []}},
+          {"n": 4, "event": "hold-binding", "binding_id": "sink-ipad", "state_after": {"compound_state": "prepared", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": []}},
+          {"n": 5, "event": "activate", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["ipad-branch", "tv-branch"]}},
+          {"n": 6, "event": "revoke-sink", "destination_id": "ipad-branch", "state_after": {"compound_state": "active", "held_binding_ids": ["capture", "sink-tv", "sink-ipad"], "active_destinations": ["tv-branch"]}},
+          {"n": 7, "event": "rejoin-destination", "destination_id": "ipad-branch"}
+        ]
+      }
+    }
+  ]
+}
