@@ -1,0 +1,32 @@
+test_codepoint_order (__main__.ProfileTests.test_codepoint_order) ... ok
+test_composed (__main__.ProfileTests.test_composed) ... ok
+test_controls (__main__.ProfileTests.test_controls) ... ok
+test_decomposed (__main__.ProfileTests.test_decomposed) ... ok
+test_duplicate (__main__.ProfileTests.test_duplicate) ... ok
+test_escaped_duplicate (__main__.ProfileTests.test_escaped_duplicate) ... ok
+test_escaped_unicode (__main__.ProfileTests.test_escaped_unicode) ... ok
+test_exponent (__main__.ProfileTests.test_exponent) ... ok
+test_false (__main__.ProfileTests.test_false) ... ok
+test_fraction (__main__.ProfileTests.test_fraction) ... ok
+test_infinity (__main__.ProfileTests.test_infinity) ... ok
+test_integer_boundary (__main__.ProfileTests.test_integer_boundary) ... ok
+test_integral_float (__main__.ProfileTests.test_integral_float) ... ok
+test_leading_zero (__main__.ProfileTests.test_leading_zero) ... ok
+test_limits (__main__.ProfileTests.test_limits) ... ok
+test_nan (__main__.ProfileTests.test_nan) ... ok
+test_negative_zero (__main__.ProfileTests.test_negative_zero) ... ok
+test_nested (__main__.ProfileTests.test_nested) ... ok
+test_null (__main__.ProfileTests.test_null) ... ok
+test_omitted (__main__.ProfileTests.test_omitted) ... ok
+test_sorted (__main__.ProfileTests.test_sorted) ... ok
+test_trailing (__main__.ProfileTests.test_trailing) ... ok
+test_unicode (__main__.ProfileTests.test_unicode) ... ok
+test_unpaired_high (__main__.ProfileTests.test_unpaired_high) ... ok
+test_unpaired_low (__main__.ProfileTests.test_unpaired_low) ... ok
+test_unsafe_integer (__main__.ProfileTests.test_unsafe_integer) ... ok
+test_zero (__main__.ProfileTests.test_zero) ... ok
+
+----------------------------------------------------------------------
+Ran 27 tests in 0.002s
+
+OK

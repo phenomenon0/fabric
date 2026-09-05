@@ -1,0 +1,13 @@
+{
+  "command": [
+    "python3",
+    "scripts/check-phase1-fixtures.py"
+  ],
+  "cwd": "/home/omen/Documents/Project/fabric",
+  "started_at": "2026-09-05T01:19:15.321707+00:00",
+  "duration_seconds": 0.036,
+  "exit_code": 0,
+  "counts": {},
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr_sha256": "d88966afe7080cd21c70caf878a5837a02c16d5a68fa7c9b5fdb2716464f3419"
+}

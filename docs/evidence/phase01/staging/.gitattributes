@@ -1,0 +1,2 @@
+# Preserve git-format-patch context prefixes and signature whitespace verbatim.
+*.patch -whitespace

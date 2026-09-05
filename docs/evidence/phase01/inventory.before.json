@@ -1,0 +1,451 @@
+{
+  "captured_at": "2026-09-05T01:12:18.905914+00:00",
+  "repositories": [
+    {
+      "path": "/home/omen/Documents/Project/fabric",
+      "head": "a0a046a1aac1e8ab6bd1175a95dc0222e4d42a75",
+      "branch": "main",
+      "worktrees": "worktree /home/omen/Documents/Project/fabric\nHEAD a0a046a1aac1e8ab6bd1175a95dc0222e4d42a75\nbranch refs/heads/main\n\nworktree /home/omen/Documents/Project/fabric-fleet\nHEAD d785609de9d244a338d70752a8170591e062b964\nbranch refs/heads/realnode-fleet\n\nworktree /home/omen/Documents/Project/fabric-lab1\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab2\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab3\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab4\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab5\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab6\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\n",
+      "changes": [
+        {
+          "status": " M",
+          "path": "adapters/agentd/agentd.go",
+          "sha256": "5549681175f0682d20b2d1a9ebbed6008e252cd14dbc3815885d0fcb24cae029",
+          "size": 19730
+        },
+        {
+          "status": " M",
+          "path": "adapters/agentd/completer.go",
+          "sha256": "bda8dde9f9b9cc8fe89dc4795715a2b90e7ce8c46e5cea3f6f3bacb86f8eb15c",
+          "size": 4431
+        },
+        {
+          "status": " M",
+          "path": "adapters/agentd/completer_test.go",
+          "sha256": "7cb0d21a40ae088d23a773316277465470ea42ca8b3799955b5f4fc3870e45c7",
+          "size": 4095
+        },
+        {
+          "status": " M",
+          "path": "adapters/halgw/halgw.go",
+          "sha256": "53fcb0d728f710d0cc61707315e536b3dfa809f61a8a9e8a6ad4b5b7c16d02d3",
+          "size": 26770
+        },
+        {
+          "status": " M",
+          "path": "adapters/halgw/halgw_test.go",
+          "sha256": "dc82777a7d90b3eae119ccf01dd694767f55f8ddf66ab2e41461f03564c3e94a",
+          "size": 30376
+        },
+        {
+          "status": " M",
+          "path": "adapters/halgw/lanes.go",
+          "sha256": "c967e572bc05245245e17734b8c4d3ab84a6e41f88f73425be30371f3788e518",
+          "size": 9605
+        },
+        {
+          "status": " M",
+          "path": "adapters/llamaswap/llamaswap.go",
+          "sha256": "3ed2cb4d745020c86a7750361c23dce092063288991964507dba199b7cf6094a",
+          "size": 22428
+        },
+        {
+          "status": " M",
+          "path": "adapters/llamaswap/llamaswap_test.go",
+          "sha256": "a2c1527d101e8feef469b2ea9e3f0df9e8b6388ec70774ef328469927603e5f0",
+          "size": 37224
+        },
+        {
+          "status": " M",
+          "path": "bus/nats/nats.go",
+          "sha256": "705b17b9b31471b57da6e104ab39e13bd0c8d833aa77a080cd7981604868b12c",
+          "size": 42029
+        },
+        {
+          "status": " M",
+          "path": "cmd/fabricd/main.go",
+          "sha256": "4e55457fa5102531e9e56b2e664a0a5c16ea6177756052d1f476ddbfa351ca2b",
+          "size": 28824
+        },
+        {
+          "status": " M",
+          "path": "cmd/fabricd/tape.go",
+          "sha256": "029ce47cb6401d959118205b60335d180da39538871cd4797f3a90364c88d90f",
+          "size": 13617
+        },
+        {
+          "status": " M",
+          "path": "control.go",
+          "sha256": "f07a1ce71d8c9687957c542f81bfa630f5aec959b633d39e8663858f9d0bf38f",
+          "size": 16342
+        },
+        {
+          "status": " M",
+          "path": "resourcebroker/broker.go",
+          "sha256": "cbfcbdb8b26a3d5a80cd1bbae7f851ce65fbf5344a74e766a6a600abf5cd8721",
+          "size": 22364
+        },
+        {
+          "status": " M",
+          "path": "resourcebroker/broker_test.go",
+          "sha256": "ed5e691aaa6222584686eb4ade62462c69774878a03fed07348a90a3474fad2f",
+          "size": 12180
+        },
+        {
+          "status": " M",
+          "path": "sched/coordinator.go",
+          "sha256": "22e2b722d403f5dbb811cd7b4fbf538e87b3dddaeebcb1b09ab14fec995bff3c",
+          "size": 54613
+        },
+        {
+          "status": " M",
+          "path": "sched/delegate_test.go",
+          "sha256": "1a2b0a800d754217140cf1d5eab01c0322d200d8b09d3c2745442f7baafe396a",
+          "size": 5099
+        },
+        {
+          "status": " M",
+          "path": "store/events.go",
+          "sha256": "d2e3d1eac75e0391090b591411143f84c15898488df1e915ab39a153db4baf63",
+          "size": 9500
+        },
+        {
+          "status": " M",
+          "path": "store/migrate.go",
+          "sha256": "c77863c28a4fc61a118bd7586ce1c2fe044b956525713a742f9fea44ee7e5503",
+          "size": 7440
+        },
+        {
+          "status": " M",
+          "path": "store/schema.sql",
+          "sha256": "5b487ca50e54e1534a086f5c2efa41c79a415730f7669a972f9279a994eacfe3",
+          "size": 7115
+        },
+        {
+          "status": " M",
+          "path": "store/secrets.go",
+          "sha256": "c5db2c24f1fc8cf63dfcd99069fea4ab61154ab2e95d08d2a2f1d0f41c84ff61",
+          "size": 3556
+        },
+        {
+          "status": " M",
+          "path": "store/store.go",
+          "sha256": "0a4fc7ea53156d0879a203f7f033c9ecec3533c1b2669c335e56033463d074ea",
+          "size": 19198
+        },
+        {
+          "status": " M",
+          "path": "store/tasks.go",
+          "sha256": "55832bcf3841158790c805ea6bb7cfce1d9116aa912028a49e28bd4ead77eddb",
+          "size": 70628
+        },
+        {
+          "status": " M",
+          "path": "worker/worker.go",
+          "sha256": "ec61539c5e16a69aee514587ab54239ca749a72321a580a12ecc017d8173fc1b",
+          "size": 96551
+        },
+        {
+          "status": "??",
+          "path": "adapters/agentd/dependency_test.go",
+          "sha256": "e1232eb741ae9a0b7365e18e56a5206409f271c8da1f3667be546673569547a0",
+          "size": 2908
+        },
+        {
+          "status": "??",
+          "path": "bus/nats/journal.go",
+          "sha256": "67cdac916cbff7a683fc4c34e0a7bdaf539c1c4d3d6715514d9f4ae522873cb9",
+          "size": 3190
+        },
+        {
+          "status": "??",
+          "path": "bus/nats/journal_integration_test.go",
+          "sha256": "366ef0d84cd4ec56a1ab1f95ed82106734914c8012c49bec61709e0612b19761",
+          "size": 5506
+        },
+        {
+          "status": "??",
+          "path": "cmd/fabricd/journal_config_test.go",
+          "sha256": "a8833a67e9cf0631975f5fa91fee82afc3d678dea6a9eff07b0715f36df36b71",
+          "size": 547
+        },
+        {
+          "status": "??",
+          "path": "cmd/fabricd/journal_lifecycle_test.go",
+          "sha256": "ddaa51d487514fcf76d425e7a7630cad23c89dd83ec20ba85b961ad18d0a8184",
+          "size": 8070
+        },
+        {
+          "status": "??",
+          "path": "docs/gateway-camera-contract.md",
+          "sha256": "0c10afa9e29cfaf7f63aba96727fab17cc225b1633e9ceb502dc4d91a1b59729",
+          "size": 5130
+        },
+        {
+          "status": "??",
+          "path": "docs/grand-plan.md",
+          "sha256": "414a5c4fea56627da57014da53bb665644c446e6c1e994ff7382450f50910f25",
+          "size": 45381
+        },
+        {
+          "status": "??",
+          "path": "docs/node-fleet-decision.md",
+          "sha256": "6b750eeb4e1383ee8e8d095a0078eb4db4177303a46be88da8c9fc5237c8194d",
+          "size": 6127
+        },
+        {
+          "status": "??",
+          "path": "docs/operational-journal.md",
+          "sha256": "23df42a95f841ef29dee6919b67006b281edc0a5b8826638fc4ab9d22e9109d6",
+          "size": 4707
+        },
+        {
+          "status": "??",
+          "path": "docs/six-journey-stage-report.md",
+          "sha256": "5a5a677a2f43d96c3fdf5cfee46caba9922693df578340e0069cc6bd5837f72d",
+          "size": 12324
+        },
+        {
+          "status": "??",
+          "path": "scripts/phase01_inventory.py",
+          "sha256": "856903f04e97e72dc2ccf6bff5b544b631bbecaff08f096525a0bb635854a25f",
+          "size": 2064
+        },
+        {
+          "status": "??",
+          "path": "store/dependencies.go",
+          "sha256": "ff531a151b1a88e8f7e6b38c1a116256bb5ea22d15d021bb63e168118d8037d6",
+          "size": 10996
+        },
+        {
+          "status": "??",
+          "path": "store/dependencies_test.go",
+          "sha256": "82b84c249f6f0cf61ae2d4ccff8ff57fe8aea4766849f3fdcdfa29d49f1b4f26",
+          "size": 5764
+        },
+        {
+          "status": "??",
+          "path": "store/durability.go",
+          "sha256": "ae457b2dc3cdae3d47fa4b6ec1b6388b4c6e6888581730744c8d1b6275eebe5a",
+          "size": 1346
+        },
+        {
+          "status": "??",
+          "path": "store/export_checkpoint.go",
+          "sha256": "d6fd9500b54fdcf51ca304356993e821e53da8c0ac8f8d8c6506eef3a57fdcce",
+          "size": 1754
+        },
+        {
+          "status": "??",
+          "path": "store/export_checkpoint_test.go",
+          "sha256": "a567551fb0ad5d475349f8e36c97cfed5e5b8aa933767831d129cbba0ae0fe2e",
+          "size": 2402
+        },
+        {
+          "status": "??",
+          "path": "store/journal.go",
+          "sha256": "03e3d45a04f3f25d7d02cf5f5e8990bd6e6203ab048b8775f0dfddfdc1f9aa0a",
+          "size": 20789
+        },
+        {
+          "status": "??",
+          "path": "store/journal_safeguards_test.go",
+          "sha256": "0b16ad3e2ef7491e7085103c641726a4871251696007094089074d6060cfb267",
+          "size": 7288
+        },
+        {
+          "status": "??",
+          "path": "store/journal_schema.go",
+          "sha256": "376aa1a7b3d72944a46dd96ddf543855e37523efde545693077e055376ba015f",
+          "size": 2831
+        },
+        {
+          "status": "??",
+          "path": "store/journal_schema_test.go",
+          "sha256": "c2461e52826b9ae922770e18709b092d7b9c49082a2a74cb2985364d3f99a6f1",
+          "size": 1487
+        },
+        {
+          "status": "??",
+          "path": "store/journal_test.go",
+          "sha256": "a555186ecb88abc4ebab64355538fb99c976353df542a5028987dc13b3bacfe7",
+          "size": 5008
+        },
+        {
+          "status": "??",
+          "path": "store/transaction.go",
+          "sha256": "b9ddaff05c7d22be78acbd8b90696ac71a854e45713ef456c23aac6680cb7f51",
+          "size": 1839
+        },
+        {
+          "status": "??",
+          "path": "transitionlog/README.md",
+          "sha256": "2277812ac6fc4027f76a8fadb000fede5f76b1af450d49b7f27a5eab6370d896",
+          "size": 4229
+        },
+        {
+          "status": "??",
+          "path": "transitionlog/log.go",
+          "sha256": "633fbc2a760bcc8cee3b2c1fb3bf4f62d0e5196c34ac638e80ec4d1d32a537dc",
+          "size": 5084
+        },
+        {
+          "status": "??",
+          "path": "transitionlog/log_test.go",
+          "sha256": "c5679abed878d6bc22ee392ae684abf20c9f1cca71722326a1efa3ce337c3fb8",
+          "size": 4935
+        },
+        {
+          "status": "??",
+          "path": "transitionlog/memory.go",
+          "sha256": "7c4f93b6fdc5862b6ee7a5f02092aa02547cc9df2c1d821c6e6c44cb966ba277",
+          "size": 2077
+        },
+        {
+          "status": "??",
+          "path": "transitionlog/nats.go",
+          "sha256": "5bbc3a66cb8d1dadf70ad6998c165db066337854e55dc489e05ca7a7f8302874",
+          "size": 9892
+        },
+        {
+          "status": "??",
+          "path": "transitionlog/nats_test.go",
+          "sha256": "7f00a8f76fdf2647b301286b3237d933fdcdac77436b0fea01d914474e011a01",
+          "size": 7641
+        }
+      ]
+    },
+    {
+      "path": "/home/omen/Documents/Project/agentd",
+      "head": "e251645924a868f0468a6635182b4ea8634f9f18",
+      "branch": "tape",
+      "worktrees": "worktree /home/omen/Documents/Project/agentd\nHEAD e251645924a868f0468a6635182b4ea8634f9f18\nbranch refs/heads/tape\n\n",
+      "changes": [
+        {
+          "status": " M",
+          "path": "facade/facade.go",
+          "sha256": "674e483e1a7630c2d88cd295f903de494e54cef1a2d1c2e79bd086670da2f4d9",
+          "size": 8390
+        },
+        {
+          "status": " M",
+          "path": "internal/core/agent_loop.go",
+          "sha256": "06e81e31e8725c0a5e422cc8cce5bd1f1876f09d2ebdaef7a22de8f88ce17b06",
+          "size": 37532
+        },
+        {
+          "status": " M",
+          "path": "internal/core/recovery.go",
+          "sha256": "b03da09e7015cfad3ada028999c5a99d8b53115e8ea7a9976b95f9e749bcb88c",
+          "size": 16939
+        }
+      ]
+    },
+    {
+      "path": "/home/omen/Documents/Project/fabric-fleet",
+      "head": "d785609de9d244a338d70752a8170591e062b964",
+      "branch": "realnode-fleet",
+      "worktrees": "worktree /home/omen/Documents/Project/fabric\nHEAD a0a046a1aac1e8ab6bd1175a95dc0222e4d42a75\nbranch refs/heads/main\n\nworktree /home/omen/Documents/Project/fabric-fleet\nHEAD d785609de9d244a338d70752a8170591e062b964\nbranch refs/heads/realnode-fleet\n\nworktree /home/omen/Documents/Project/fabric-lab1\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab2\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab3\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab4\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab5\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab6\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\n",
+      "changes": [
+        {
+          "status": "??",
+          "path": "research/fleet-model-catalog.md",
+          "sha256": "685f1b9f8c21120dd0714438a9b7f6bd886339614728770e1252483d3f71425a",
+          "size": 3080
+        }
+      ]
+    },
+    {
+      "path": "/home/omen/Documents/Project/ipad-lab",
+      "head": "1b2ced64cbe270053a9d9405cc9a7f1c511689a2",
+      "branch": "master",
+      "worktrees": "worktree /home/omen/Documents/Project/ipad-lab\nHEAD 1b2ced64cbe270053a9d9405cc9a7f1c511689a2\nbranch refs/heads/master\n\n",
+      "changes": [
+        {
+          "status": " M",
+          "path": "host/halgw/halgw.py",
+          "sha256": "ee8e38290b35815f7eba5e8dd18cdcc055b77fcc4c64bd920eab72b02111a9b2",
+          "size": 76777
+        },
+        {
+          "status": " M",
+          "path": "host/halgw/test_halgw.py",
+          "sha256": "b2a9d70422c88623c51404a0a0a69dea1b68af9cca7682517887cab7cacb0e0f",
+          "size": 44309
+        },
+        {
+          "status": " M",
+          "path": "host/powerserver/power.out",
+          "sha256": "4c3042b7f54f6b2d121d8d648c2ad51b57cf1de569b2063225bea7bfec0b2953",
+          "size": 5376
+        },
+        {
+          "status": "??",
+          "path": "device/backups/apks/com.termux.api.apk",
+          "sha256": "4497dbbf81906df52e59ed387a5223d225aa0de3aca817cc557a621e4dadda44",
+          "size": 3956196
+        },
+        {
+          "status": "??",
+          "path": "device/backups/apks/com.termux.apk",
+          "sha256": "e6265a57eb5ca363808488e3b01955958bed93bc0c8a0d281849b363b11027ec",
+          "size": 113880067
+        },
+        {
+          "status": "??",
+          "path": "device/backups/apks/com.termux.boot.apk",
+          "sha256": "6f7cf9b94f539d3efd4af3544ff819947b49395275d8cfa7e5f80de14f3d9cf8",
+          "size": 26000
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/boot.img",
+          "sha256": "19d2491d44f50f351934f005701b5f664baba335fda3366f3c5c2567d1a8fe3f",
+          "size": 67108864
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/dtbo.img",
+          "sha256": "51cf63696c3d4ca256702a31157b0ef91b064a2b375fa6792bcc258994440d4c",
+          "size": 16777216
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/lineage-23.2-20260829-nightly-bluejay-signed.zip",
+          "sha256": "641fcf42065c11c65b65600bb751a6c8f65ed0b08781e1fe785284576bf8a2dc",
+          "size": 1331992266
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/magisk-patched-boot.img",
+          "sha256": "ef6de63a88a401215de1ae99fadd1165eaf842fed6a77621ddf7f92d653d7141",
+          "size": 67108864
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/payload.bin",
+          "sha256": "8013d3ebfe66629c00e030976f75c09e31668a0cfe6f661742c84d8a4d6c1c98",
+          "size": 1331984542
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/vendor_boot.img",
+          "sha256": "e86dc7068cec5197ffb2c593f5b9d8e0cbe41b97beb9fd426617eab92aeaf3d5",
+          "size": 67108864
+        },
+        {
+          "status": "??",
+          "path": "device/backups/phone-home-backup.tgz",
+          "sha256": "cb0994a72f274a7b5e39dcbcc9bbd68b954202fccccda05572ee986341bba56b",
+          "size": 153886850
+        },
+        {
+          "status": "??",
+          "path": "device/backups/sdcard-viz-backup.tgz",
+          "sha256": "96ea85c016954e8f0917393552db61221155853978b189c369be038ac7335ad4",
+          "size": 18849
+        }
+      ]
+    }
+  ]
+}

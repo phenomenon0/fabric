@@ -1,0 +1,18 @@
+{
+  "command": [
+    "env",
+    "GOWORK=off",
+    "GOTOOLCHAIN=auto",
+    "GOCACHE=/tmp/fabric-review-gocache",
+    "GOFLAGS=-p=2",
+    "sh",
+    "scripts/check-clean-build.sh"
+  ],
+  "cwd": "/home/omen/Documents/Project/fabric",
+  "started_at": "2026-09-05T01:20:13.771326+00:00",
+  "duration_seconds": 1.645,
+  "exit_code": 1,
+  "counts": {},
+  "stdout_sha256": "0019306061b4e976a5bb181a6f3ac6c8eb1a3c761c096f6548d15c5d36d430c9",
+  "stderr_sha256": "136646fda3544c7efd4b21711b592433a1a3eaa13f77ab80b0d8fdcd79f368a0"
+}

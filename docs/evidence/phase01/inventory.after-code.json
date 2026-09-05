@@ -1,0 +1,594 @@
+{
+  "captured_at": "2026-09-05T01:20:14.948414+00:00",
+  "repositories": [
+    {
+      "path": "/home/omen/Documents/Project/fabric",
+      "head": "411749842a648d4b7e2af062eb23552ebfcf12f6",
+      "branch": "main",
+      "worktrees": "worktree /home/omen/Documents/Project/fabric\nHEAD 411749842a648d4b7e2af062eb23552ebfcf12f6\nbranch refs/heads/main\n\nworktree /home/omen/Documents/Project/fabric-fleet\nHEAD d785609de9d244a338d70752a8170591e062b964\nbranch refs/heads/realnode-fleet\n\nworktree /home/omen/Documents/Project/fabric-lab1\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab2\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab3\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab4\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab5\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab6\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\n",
+      "changes": [
+        {
+          "status": "??",
+          "path": "contractdraft/README.md",
+          "sha256": "b79accd641b7fb1113abb7335f201dd40c49ef16be9398825ead0ccd27cb3566",
+          "size": 1654
+        },
+        {
+          "status": "??",
+          "path": "contractdraft/__pycache__/check_digest.cpython-311.pyc",
+          "sha256": "f315fd9bcfa7f522e32598b9b581f108379363fcc2c5bb07996b8eacfbd87974",
+          "size": 6275
+        },
+        {
+          "status": "??",
+          "path": "contractdraft/check_digest.py",
+          "sha256": "656e2cb1f3bd60ddeea1a9bcb3b56b1191aeff04a1ec33bba829160e442ecb34",
+          "size": 2844
+        },
+        {
+          "status": "??",
+          "path": "contractdraft/digest.go",
+          "sha256": "5ef6c2ad5651b1c565c4275813c38f88eeff3109693b1d04a7973ce21c82215e",
+          "size": 4839
+        },
+        {
+          "status": "??",
+          "path": "contractdraft/digest_test.go",
+          "sha256": "e0a18c7df44904f7a5dcb4e2a189b427ce1af672fa0bf9254cd97bd205971053",
+          "size": 1661
+        },
+        {
+          "status": "??",
+          "path": "contractdraft/testdata/digest-v1.json",
+          "sha256": "573911379bc6e91707090a4ea01514d658922fe2535d350924ed1c47aed935a3",
+          "size": 1916
+        },
+        {
+          "status": "??",
+          "path": "docs/agentd-pin-review.md",
+          "sha256": "796eb15c198b0693ae7e8084f4dc73b3b569236fdbeb52de0f2da04d82143303",
+          "size": 6700
+        },
+        {
+          "status": "??",
+          "path": "docs/contracts-v0.1.md",
+          "sha256": "9e0b87d1208596449b37fa538cf65fe671a76dfa956c7a59bdbe3075f4553070",
+          "size": 38911
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/agentd-tests.json",
+          "sha256": "34aa5354cc20a21768c1858803a392dcb22f643c59c4ca6c1a3b15e2ff72563c",
+          "size": 102274
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/SHA256SUMS",
+          "sha256": "81d8f83acabb3d73a384ec5a11273b86d10da57724b8fc055dd1eb7ba4c73ae6",
+          "size": 4550
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/environment.txt",
+          "sha256": "7803ee5e723a3557d3c148055b7779afc911478ac8a98a233f71eb3d238ab813",
+          "size": 1727
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/evidence-index.txt",
+          "sha256": "d314250e925a1301f1cdd122f7a139ecc311307b25f85121da7cfcc97e1c5c5c",
+          "size": 885
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-diff-check-final.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-diff-check-final.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-diff-check-final.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-diff-check.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-diff-check.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-diff-check.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-go-test-all.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-go-test-all.json",
+          "sha256": "cfa6d2d4eb1408a1509122b8282e1a096f3cffd20bd72cd7f6d3c684a78fd2d2",
+          "size": 644711
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-go-test-all.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-core.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-core.json",
+          "sha256": "5129916113c5d21b7bf6229fc5808f7e2b9da32758f340fa113879656814bb6a",
+          "size": 158291
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-core.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-dependency.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-dependency.json",
+          "sha256": "5501dd4b43fd3f27b5ef30e983ff3328e9493796d3de9cdea882ad37c59881be",
+          "size": 7345
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-dependency.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-halgw.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-halgw.json",
+          "sha256": "d241c7ff6ceaeab64ab7b2d3936d9b223fd68e37b58b8fce2f70bb06e31ff50b",
+          "size": 18016
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-halgw.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-journal-dependency.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-journal-dependency.json",
+          "sha256": "0fe16c56dc4efb5f8482707bb90e3173c50217e73bdb16b7e982716a471e9229",
+          "size": 1427
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-race-journal-dependency.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-vet.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-vet.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/fabric-vet.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-halgw-pycompile.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-halgw-pycompile.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-halgw-pycompile.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-halgw-selfcheck.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-halgw-selfcheck.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-halgw-selfcheck.stdout",
+          "sha256": "4a4400f640bdabec9d8d22392527c1e114011a087bba51eba5bad3200e98147c",
+          "size": 20
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-lab-diff-check.exit",
+          "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+          "size": 2
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-lab-diff-check.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/baseline/ipad-lab-diff-check.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/digest-go-race.json",
+          "sha256": "7d213df6b5700c83b9173fe5b736f37326a613dd1a73f64bd081ffd87c6b31e9",
+          "size": 611
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/digest-go-race.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/digest-go-race.stdout",
+          "sha256": "b24b187c2d576c6b754c695dacb9ef0128b73e9b3d71635fe4e9a9264c82fa6d",
+          "size": 22384
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/digest-python.json",
+          "sha256": "ea0de4a52739506650770e78d52735f8d0eec7c560f383e008e63b83b8fe09cf",
+          "size": 411
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/digest-python.stderr",
+          "sha256": "8a5c9cd15ddaba70acc2d3bdf47bccc1360bb3fab9eac35c60ab4b1169fa86f9",
+          "size": 1772
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/digest-python.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/fixture-integrity.json",
+          "sha256": "5a6bdd0edd710b469ebafafd15974585b59699a3d3bfb07f2698cb9f131728b8",
+          "size": 414
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/fixture-integrity.stderr",
+          "sha256": "d88966afe7080cd21c70caf878a5837a02c16d5a68fa7c9b5fdb2716464f3419",
+          "size": 987
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/fixture-integrity.stdout",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/draft/independent-review.md",
+          "sha256": "391d9c02067ef44167f810b144c88a20884596bac5311d5a9b448c6b57496a4e",
+          "size": 1885
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/inventory.before.json",
+          "sha256": "f8feab1d628e0ba950fe865a4b63cbaf993a41f18899abd4faff60a99f524c60",
+          "size": 17238
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/0001-build-prepare-agentd-suspension-pin-publication-pend.patch",
+          "sha256": "de20534638172de2e33ae518a0104d2244eba0a2700f9a13c8563d39cfd1ac5c",
+          "size": 1903
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/agentd-final-race.json",
+          "sha256": "b83230c01c315adca571539be2e1edcb150a13ed8880e728efd13f1a34c8c78a",
+          "size": 665
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/agentd-final-race.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/agentd-final-race.stdout",
+          "sha256": "fd55e4f9302659e43dd1242b944926b24c60ce0e3feea36abf9e6d116cb2e333",
+          "size": 102363
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/candidate-build.json",
+          "sha256": "483e48c96b003dbd26416e0139189c780d18e3559a568ea3c5090e71629f1466",
+          "size": 751
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/candidate-build.stderr",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/candidate-build.stdout",
+          "sha256": "0019306061b4e976a5bb181a6f3ac6c8eb1a3c761c096f6548d15c5d36d430c9",
+          "size": 59
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/clean-candidate-fresh-modcache.json",
+          "sha256": "8fd880ceb8430f274aee75ecb78ce745d9e9c2b80ceb79c0cf98a0c055d76910",
+          "size": 887
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/clean-candidate-fresh-modcache.stderr",
+          "sha256": "ce04d4f226393833889c72d69becb68de897b64b20e1862a37e5c40c50ea452a",
+          "size": 1619
+        },
+        {
+          "status": "??",
+          "path": "docs/evidence/phase01/staging/clean-candidate-fresh-modcache.stdout",
+          "sha256": "0019306061b4e976a5bb181a6f3ac6c8eb1a3c761c096f6548d15c5d36d430c9",
+          "size": 59
+        },
+        {
+          "status": "??",
+          "path": "docs/fixtures/phase1-fleet.json",
+          "sha256": "f11397982698af8051152fad940cdc4fcf6df928f22d0ff0a7172dddbbb88856",
+          "size": 14945
+        },
+        {
+          "status": "??",
+          "path": "docs/gateway-camera-contract.md",
+          "sha256": "0c10afa9e29cfaf7f63aba96727fab17cc225b1633e9ceb502dc4d91a1b59729",
+          "size": 5130
+        },
+        {
+          "status": "??",
+          "path": "docs/grand-plan.md",
+          "sha256": "79c0d6eb2ca25c4a58fe73b799b0ef8d856d6c6d2b1574a8afd8ea7b348fadba",
+          "size": 46708
+        },
+        {
+          "status": "??",
+          "path": "docs/node-fleet-decision.md",
+          "sha256": "6b750eeb4e1383ee8e8d095a0078eb4db4177303a46be88da8c9fc5237c8194d",
+          "size": 6127
+        },
+        {
+          "status": "??",
+          "path": "docs/operational-journal.md",
+          "sha256": "23df42a95f841ef29dee6919b67006b281edc0a5b8826638fc4ab9d22e9109d6",
+          "size": 4707
+        },
+        {
+          "status": "??",
+          "path": "docs/ownership-nf-002.md",
+          "sha256": "b452ca50e7451b007ab4abf8df1f9aca58ff6242f6318be016d6d5b30615f017",
+          "size": 16736
+        },
+        {
+          "status": "??",
+          "path": "docs/phase0-baseline-tests.md",
+          "sha256": "9cb92daafd6a92a3a3f10b2b9c59b8a53fa55f21af5ce96283ea11b16cc061a0",
+          "size": 4375
+        },
+        {
+          "status": "??",
+          "path": "docs/phase01-preserved-changes.md",
+          "sha256": "f0f332f8c60eb6312bb73ade0251f713950ec9fe79cef49e2ec3e9220a4d2c32",
+          "size": 3390
+        },
+        {
+          "status": "??",
+          "path": "docs/six-journey-stage-report.md",
+          "sha256": "5a5a677a2f43d96c3fdf5cfee46caba9922693df578340e0069cc6bd5837f72d",
+          "size": 12324
+        },
+        {
+          "status": "??",
+          "path": "scripts/check-phase1-fixtures.py",
+          "sha256": "fbe80d324a4bbbdaab9c079f6a4bbfe7723ab336a6ab702950f38447db7dd6dd",
+          "size": 5740
+        },
+        {
+          "status": "??",
+          "path": "scripts/phase01_check.py",
+          "sha256": "6263a750d4162b3b06ec9be4270d4d91821a34d1255f8da1674021aa0158061c",
+          "size": 2203
+        },
+        {
+          "status": "??",
+          "path": "scripts/phase01_inventory.py",
+          "sha256": "856903f04e97e72dc2ccf6bff5b544b631bbecaff08f096525a0bb635854a25f",
+          "size": 2064
+        }
+      ]
+    },
+    {
+      "path": "/home/omen/Documents/Project/agentd",
+      "head": "6bf6dc071f7a1b75873c34af1e0b14f11caaf39f",
+      "branch": "tape",
+      "worktrees": "worktree /home/omen/Documents/Project/agentd\nHEAD 6bf6dc071f7a1b75873c34af1e0b14f11caaf39f\nbranch refs/heads/tape\n\n",
+      "changes": []
+    },
+    {
+      "path": "/home/omen/Documents/Project/fabric-fleet",
+      "head": "d785609de9d244a338d70752a8170591e062b964",
+      "branch": "realnode-fleet",
+      "worktrees": "worktree /home/omen/Documents/Project/fabric\nHEAD 411749842a648d4b7e2af062eb23552ebfcf12f6\nbranch refs/heads/main\n\nworktree /home/omen/Documents/Project/fabric-fleet\nHEAD d785609de9d244a338d70752a8170591e062b964\nbranch refs/heads/realnode-fleet\n\nworktree /home/omen/Documents/Project/fabric-lab1\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab2\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab3\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab4\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab5\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\nworktree /home/omen/Documents/Project/fabric-lab6\nHEAD 87bb1e8ac9e587d53dca443f86518ceb91088472\ndetached\n\n",
+      "changes": [
+        {
+          "status": "??",
+          "path": "research/fleet-model-catalog.md",
+          "sha256": "685f1b9f8c21120dd0714438a9b7f6bd886339614728770e1252483d3f71425a",
+          "size": 3080
+        }
+      ]
+    },
+    {
+      "path": "/home/omen/Documents/Project/ipad-lab",
+      "head": "1b2ced64cbe270053a9d9405cc9a7f1c511689a2",
+      "branch": "master",
+      "worktrees": "worktree /home/omen/Documents/Project/ipad-lab\nHEAD 1b2ced64cbe270053a9d9405cc9a7f1c511689a2\nbranch refs/heads/master\n\n",
+      "changes": [
+        {
+          "status": " M",
+          "path": "host/halgw/halgw.py",
+          "sha256": "ee8e38290b35815f7eba5e8dd18cdcc055b77fcc4c64bd920eab72b02111a9b2",
+          "size": 76777
+        },
+        {
+          "status": " M",
+          "path": "host/halgw/test_halgw.py",
+          "sha256": "b2a9d70422c88623c51404a0a0a69dea1b68af9cca7682517887cab7cacb0e0f",
+          "size": 44309
+        },
+        {
+          "status": " M",
+          "path": "host/powerserver/power.out",
+          "sha256": "4c3042b7f54f6b2d121d8d648c2ad51b57cf1de569b2063225bea7bfec0b2953",
+          "size": 5376
+        },
+        {
+          "status": "??",
+          "path": "device/backups/apks/com.termux.api.apk",
+          "sha256": "4497dbbf81906df52e59ed387a5223d225aa0de3aca817cc557a621e4dadda44",
+          "size": 3956196
+        },
+        {
+          "status": "??",
+          "path": "device/backups/apks/com.termux.apk",
+          "sha256": "e6265a57eb5ca363808488e3b01955958bed93bc0c8a0d281849b363b11027ec",
+          "size": 113880067
+        },
+        {
+          "status": "??",
+          "path": "device/backups/apks/com.termux.boot.apk",
+          "sha256": "6f7cf9b94f539d3efd4af3544ff819947b49395275d8cfa7e5f80de14f3d9cf8",
+          "size": 26000
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/boot.img",
+          "sha256": "19d2491d44f50f351934f005701b5f664baba335fda3366f3c5c2567d1a8fe3f",
+          "size": 67108864
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/dtbo.img",
+          "sha256": "51cf63696c3d4ca256702a31157b0ef91b064a2b375fa6792bcc258994440d4c",
+          "size": 16777216
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/lineage-23.2-20260829-nightly-bluejay-signed.zip",
+          "sha256": "641fcf42065c11c65b65600bb751a6c8f65ed0b08781e1fe785284576bf8a2dc",
+          "size": 1331992266
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/magisk-patched-boot.img",
+          "sha256": "ef6de63a88a401215de1ae99fadd1165eaf842fed6a77621ddf7f92d653d7141",
+          "size": 67108864
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/payload.bin",
+          "sha256": "8013d3ebfe66629c00e030976f75c09e31668a0cfe6f661742c84d8a4d6c1c98",
+          "size": 1331984542
+        },
+        {
+          "status": "??",
+          "path": "device/backups/los/vendor_boot.img",
+          "sha256": "e86dc7068cec5197ffb2c593f5b9d8e0cbe41b97beb9fd426617eab92aeaf3d5",
+          "size": 67108864
+        },
+        {
+          "status": "??",
+          "path": "device/backups/phone-home-backup.tgz",
+          "sha256": "cb0994a72f274a7b5e39dcbcc9bbd68b954202fccccda05572ee986341bba56b",
+          "size": 153886850
+        },
+        {
+          "status": "??",
+          "path": "device/backups/sdcard-viz-backup.tgz",
+          "sha256": "96ea85c016954e8f0917393552db61221155853978b189c369be038ac7335ad4",
+          "size": 18849
+        }
+      ]
+    }
+  ]
+}

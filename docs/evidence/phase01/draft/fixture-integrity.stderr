@@ -1,0 +1,15 @@
+test_dangling_reference_rejected (__main__.StaticFixtures.test_dangling_reference_rejected) ... ok
+test_device_class_rejected (__main__.StaticFixtures.test_device_class_rejected) ... ok
+test_display_directions (__main__.StaticFixtures.test_display_directions) ... ok
+test_distinct_locality_and_gateway (__main__.StaticFixtures.test_distinct_locality_and_gateway) ... ok
+test_duplicate_rejected (__main__.StaticFixtures.test_duplicate_rejected) ... ok
+test_hardware_claim_rejected (__main__.StaticFixtures.test_hardware_claim_rejected) ... ok
+test_independent_mics (__main__.StaticFixtures.test_independent_mics) ... ok
+test_optional_capabilities (__main__.StaticFixtures.test_optional_capabilities) ... ok
+test_references_and_examples (__main__.StaticFixtures.test_references_and_examples) ... ok
+test_revocation_expectations (__main__.StaticFixtures.test_revocation_expectations) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.002s
+
+OK

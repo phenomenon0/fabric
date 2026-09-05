@@ -1,0 +1,29 @@
+{
+  "command": [
+    "env",
+    "GOWORK=off",
+    "GOTOOLCHAIN=auto",
+    "GOCACHE=/tmp/fabric-review-gocache",
+    "go",
+    "test",
+    "-race",
+    "-p",
+    "2",
+    "-count=1",
+    "-timeout=120s",
+    "-json",
+    "./..."
+  ],
+  "cwd": "/home/omen/Documents/Project/agentd",
+  "started_at": "2026-09-05T01:19:31.536202+00:00",
+  "duration_seconds": 25.457,
+  "exit_code": 0,
+  "counts": {
+    "package.skip": 3,
+    "test.pass": 79,
+    "package.pass": 4,
+    "subtest.pass": 33
+  },
+  "stdout_sha256": "fd55e4f9302659e43dd1242b944926b24c60ce0e3feea36abf9e6d116cb2e333",
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

@@ -1,0 +1,12 @@
+# github.com/phenomenon0/fabric/adapters/agentd
+adapters/agentd/agentd.go:199:4: unknown field Completer in struct literal of type facade.AgentLoopConfig
+adapters/agentd/agentd.go:212:29: undefined: facade.ErrSuspended
+adapters/agentd/agentd.go:324:4: unknown field Completer in struct literal of type facade.AgentLoopConfig
+adapters/agentd/agentd.go:342:28: undefined: facade.ErrSuspended
+adapters/agentd/agentd.go:394:52: undefined: facade.ChatCompleter
+adapters/agentd/completer.go:27:14: undefined: facade.ChatCompleter
+adapters/agentd/completer.go:31:46: undefined: facade.ChatCompleter
+adapters/agentd/completer.go:35:114: undefined: facade.ToolDef
+adapters/agentd/completer.go:35:132: undefined: facade.ChatCompletionResponse
+adapters/agentd/completer.go:92:63: undefined: facade.ChatCompletionResponse
+adapters/agentd/agentd.go:342:28: too many errors

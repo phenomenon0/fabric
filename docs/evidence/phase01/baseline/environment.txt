@@ -1,0 +1,62 @@
+2026-09-04T20:11:00-05:00
+fabric=a0a046a1aac1e8ab6bd1175a95dc0222e4d42a75
+ipad-lab=1b2ced64cbe270053a9d9405cc9a7f1c511689a2
+agentd=e251645924a868f0468a6635182b4ea8634f9f18
+fabric status:
+ M adapters/agentd/agentd.go
+ M adapters/agentd/completer.go
+ M adapters/agentd/completer_test.go
+ M adapters/halgw/halgw.go
+ M adapters/halgw/halgw_test.go
+ M adapters/halgw/lanes.go
+ M adapters/llamaswap/llamaswap.go
+ M adapters/llamaswap/llamaswap_test.go
+ M bus/nats/nats.go
+ M cmd/fabricd/main.go
+ M cmd/fabricd/tape.go
+ M control.go
+ M resourcebroker/broker.go
+ M resourcebroker/broker_test.go
+ M sched/coordinator.go
+ M sched/delegate_test.go
+ M store/events.go
+ M store/migrate.go
+ M store/schema.sql
+ M store/secrets.go
+ M store/store.go
+ M store/tasks.go
+ M worker/worker.go
+?? adapters/agentd/dependency_test.go
+?? bus/nats/journal.go
+?? bus/nats/journal_integration_test.go
+?? cmd/fabricd/journal_config_test.go
+?? cmd/fabricd/journal_lifecycle_test.go
+?? docs/gateway-camera-contract.md
+?? docs/grand-plan.md
+?? docs/node-fleet-decision.md
+?? docs/operational-journal.md
+?? docs/six-journey-stage-report.md
+?? store/dependencies.go
+?? store/dependencies_test.go
+?? store/durability.go
+?? store/export_checkpoint.go
+?? store/export_checkpoint_test.go
+?? store/journal.go
+?? store/journal_safeguards_test.go
+?? store/journal_schema.go
+?? store/journal_schema_test.go
+?? store/journal_test.go
+?? store/transaction.go
+?? transitionlog/
+ipad-lab status:
+ M host/halgw/halgw.py
+ M host/halgw/test_halgw.py
+ M host/powerserver/power.out
+?? device/backups/
+agentd status:
+ M facade/facade.go
+ M internal/core/agent_loop.go
+ M internal/core/recovery.go
+GOWORK=
+GOVERSION=go version go1.25.5 X:nodwarf5 linux/amd64
+PYTHON=Python 3.11.15

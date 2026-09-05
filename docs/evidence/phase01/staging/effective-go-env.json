@@ -1,0 +1,20 @@
+{
+  "command": [
+    "env",
+    "GOTOOLCHAIN=auto",
+    "GOCACHE=/tmp/fabric-review-gocache",
+    "go",
+    "env",
+    "GOVERSION",
+    "GOWORK",
+    "GOMODCACHE",
+    "GOCACHE"
+  ],
+  "cwd": "/home/omen/Documents/Project/fabric",
+  "started_at": "2026-09-05T01:25:02.172243+00:00",
+  "duration_seconds": 0.007,
+  "exit_code": 0,
+  "counts": {},
+  "stdout_sha256": "806ab8e1c1b41ea2366cd36d5b03f8a30ef1bf21a3886e56d1240f4104b35a99",
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

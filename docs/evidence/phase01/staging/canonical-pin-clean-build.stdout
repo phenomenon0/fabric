@@ -1,0 +1,1 @@
+clean module build: GOWORK=off, GOFLAGS=-p=2 -mod=readonly

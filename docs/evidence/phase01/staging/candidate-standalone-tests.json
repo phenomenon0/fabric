@@ -1,0 +1,32 @@
+{
+  "command": [
+    "env",
+    "GOWORK=off",
+    "GOTOOLCHAIN=auto",
+    "GOCACHE=/tmp/fabric-review-gocache",
+    "GOMODCACHE=/home/omen/Documents/Project/.fabric-phase01-release.WpdGkV/fresh-modcache",
+    "GOPROXY=file:///home/omen/Documents/Project/.fabric-phase01-release.WpdGkV/proxy,file:///home/omen/go/pkg/mod/cache/download,https://proxy.golang.org,direct",
+    "GONOSUMDB=github.com/phenomenon0/agentd",
+    "GONOPROXY=none",
+    "go",
+    "test",
+    "-p",
+    "2",
+    "-count=1",
+    "-timeout=120s",
+    "-json",
+    "./..."
+  ],
+  "cwd": "/home/omen/Documents/Project/.fabric-phase01-release.WpdGkV/fabric-candidate",
+  "started_at": "2026-09-05T01:20:45.538081+00:00",
+  "duration_seconds": 197.861,
+  "exit_code": 0,
+  "counts": {
+    "test.pass": 536,
+    "subtest.pass": 186,
+    "package.pass": 27,
+    "package.skip": 8
+  },
+  "stdout_sha256": "ce5975a5ed50d1247914fd83fe2a18abab38831e08b01f7e42aeef969da1a692",
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

@@ -1,0 +1,120 @@
+{"Time":"2026-09-04T20:19:14.208166143-05:00","Action":"start","Package":"github.com/phenomenon0/fabric/contractdraft"}
+{"Time":"2026-09-04T20:19:14.215518749-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures"}
+{"Time":"2026-09-04T20:19:14.215568163-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures","Output":"=== RUN   TestSharedFixtures\n"}
+{"Time":"2026-09-04T20:19:14.215921385-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/sorted"}
+{"Time":"2026-09-04T20:19:14.215926635-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/sorted","Output":"=== RUN   TestSharedFixtures/sorted\n"}
+{"Time":"2026-09-04T20:19:14.216075979-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/sorted","Output":"--- PASS: TestSharedFixtures/sorted (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.216087-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/sorted","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216098732-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/omitted"}
+{"Time":"2026-09-04T20:19:14.216101297-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/omitted","Output":"=== RUN   TestSharedFixtures/omitted\n"}
+{"Time":"2026-09-04T20:19:14.216179085-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/omitted","Output":"--- PASS: TestSharedFixtures/omitted (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.216193662-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/omitted","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216199433-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/null"}
+{"Time":"2026-09-04T20:19:14.216201357-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/null","Output":"=== RUN   TestSharedFixtures/null\n"}
+{"Time":"2026-09-04T20:19:14.216289154-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/null","Output":"--- PASS: TestSharedFixtures/null (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.21629773-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/null","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216316676-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/false"}
+{"Time":"2026-09-04T20:19:14.21631883-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/false","Output":"=== RUN   TestSharedFixtures/false\n"}
+{"Time":"2026-09-04T20:19:14.216398682-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/false","Output":"--- PASS: TestSharedFixtures/false (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.216412108-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/false","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216422868-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/zero"}
+{"Time":"2026-09-04T20:19:14.216425363-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/zero","Output":"=== RUN   TestSharedFixtures/zero\n"}
+{"Time":"2026-09-04T20:19:14.216503171-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/zero","Output":"--- PASS: TestSharedFixtures/zero (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.216509683-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/zero","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216524531-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integer-boundary"}
+{"Time":"2026-09-04T20:19:14.216526495-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integer-boundary","Output":"=== RUN   TestSharedFixtures/integer-boundary\n"}
+{"Time":"2026-09-04T20:19:14.216621836-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integer-boundary","Output":"--- PASS: TestSharedFixtures/integer-boundary (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.216638688-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integer-boundary","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216651362-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unicode"}
+{"Time":"2026-09-04T20:19:14.216653096-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unicode","Output":"=== RUN   TestSharedFixtures/unicode\n"}
+{"Time":"2026-09-04T20:19:14.2167661-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unicode","Output":"--- PASS: TestSharedFixtures/unicode (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.216800887-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unicode","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.216840522-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-unicode"}
+{"Time":"2026-09-04T20:19:14.216842295-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-unicode","Output":"=== RUN   TestSharedFixtures/escaped-unicode\n"}
+{"Time":"2026-09-04T20:19:14.217010365-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-unicode","Output":"--- PASS: TestSharedFixtures/escaped-unicode (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217028209-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-unicode","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217050591-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/decomposed"}
+{"Time":"2026-09-04T20:19:14.217052765-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/decomposed","Output":"=== RUN   TestSharedFixtures/decomposed\n"}
+{"Time":"2026-09-04T20:19:14.217114362-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/decomposed","Output":"--- PASS: TestSharedFixtures/decomposed (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217120314-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/decomposed","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217137957-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/composed"}
+{"Time":"2026-09-04T20:19:14.217143287-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/composed","Output":"=== RUN   TestSharedFixtures/composed\n"}
+{"Time":"2026-09-04T20:19:14.217192271-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/composed","Output":"--- PASS: TestSharedFixtures/composed (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217195757-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/composed","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217206057-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/codepoint-order"}
+{"Time":"2026-09-04T20:19:14.217208061-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/codepoint-order","Output":"=== RUN   TestSharedFixtures/codepoint-order\n"}
+{"Time":"2026-09-04T20:19:14.217277563-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/codepoint-order","Output":"--- PASS: TestSharedFixtures/codepoint-order (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217280498-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/codepoint-order","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217293503-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/controls"}
+{"Time":"2026-09-04T20:19:14.217295417-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/controls","Output":"=== RUN   TestSharedFixtures/controls\n"}
+{"Time":"2026-09-04T20:19:14.217363586-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/controls","Output":"--- PASS: TestSharedFixtures/controls (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217376651-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/controls","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.21738129-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nested"}
+{"Time":"2026-09-04T20:19:14.217382963-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nested","Output":"=== RUN   TestSharedFixtures/nested\n"}
+{"Time":"2026-09-04T20:19:14.217457204-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nested","Output":"--- PASS: TestSharedFixtures/nested (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217459949-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nested","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217471491-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/fraction"}
+{"Time":"2026-09-04T20:19:14.217474016-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/fraction","Output":"=== RUN   TestSharedFixtures/fraction\n"}
+{"Time":"2026-09-04T20:19:14.217514333-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/fraction","Output":"--- PASS: TestSharedFixtures/fraction (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217519032-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/fraction","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.21753374-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integral-float"}
+{"Time":"2026-09-04T20:19:14.217535483-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integral-float","Output":"=== RUN   TestSharedFixtures/integral-float\n"}
+{"Time":"2026-09-04T20:19:14.217563146-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integral-float","Output":"--- PASS: TestSharedFixtures/integral-float (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217575088-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/integral-float","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217579557-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/exponent"}
+{"Time":"2026-09-04T20:19:14.21758122-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/exponent","Output":"=== RUN   TestSharedFixtures/exponent\n"}
+{"Time":"2026-09-04T20:19:14.217617208-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/exponent","Output":"--- PASS: TestSharedFixtures/exponent (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217621667-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/exponent","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217634441-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/negative-zero"}
+{"Time":"2026-09-04T20:19:14.217636174-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/negative-zero","Output":"=== RUN   TestSharedFixtures/negative-zero\n"}
+{"Time":"2026-09-04T20:19:14.217675018-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/negative-zero","Output":"--- PASS: TestSharedFixtures/negative-zero (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217680138-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/negative-zero","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217693744-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unsafe-integer"}
+{"Time":"2026-09-04T20:19:14.217699194-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unsafe-integer","Output":"=== RUN   TestSharedFixtures/unsafe-integer\n"}
+{"Time":"2026-09-04T20:19:14.217742086-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unsafe-integer","Output":"--- PASS: TestSharedFixtures/unsafe-integer (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217752656-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unsafe-integer","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217761052-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/duplicate"}
+{"Time":"2026-09-04T20:19:14.217762785-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/duplicate","Output":"=== RUN   TestSharedFixtures/duplicate\n"}
+{"Time":"2026-09-04T20:19:14.217802781-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/duplicate","Output":"--- PASS: TestSharedFixtures/duplicate (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217806628-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/duplicate","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217817639-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-duplicate"}
+{"Time":"2026-09-04T20:19:14.217819663-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-duplicate","Output":"=== RUN   TestSharedFixtures/escaped-duplicate\n"}
+{"Time":"2026-09-04T20:19:14.217854539-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-duplicate","Output":"--- PASS: TestSharedFixtures/escaped-duplicate (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217865731-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/escaped-duplicate","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217868847-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-high"}
+{"Time":"2026-09-04T20:19:14.21787049-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-high","Output":"=== RUN   TestSharedFixtures/unpaired-high\n"}
+{"Time":"2026-09-04T20:19:14.217903733-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-high","Output":"--- PASS: TestSharedFixtures/unpaired-high (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.21791264-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-high","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217921968-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-low"}
+{"Time":"2026-09-04T20:19:14.217923691-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-low","Output":"=== RUN   TestSharedFixtures/unpaired-low\n"}
+{"Time":"2026-09-04T20:19:14.217950822-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-low","Output":"--- PASS: TestSharedFixtures/unpaired-low (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.217961312-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/unpaired-low","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.217981882-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nan"}
+{"Time":"2026-09-04T20:19:14.217983865-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nan","Output":"=== RUN   TestSharedFixtures/nan\n"}
+{"Time":"2026-09-04T20:19:14.218025925-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nan","Output":"--- PASS: TestSharedFixtures/nan (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.218034381-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/nan","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.218042597-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/infinity"}
+{"Time":"2026-09-04T20:19:14.21804429-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/infinity","Output":"=== RUN   TestSharedFixtures/infinity\n"}
+{"Time":"2026-09-04T20:19:14.218071532-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/infinity","Output":"--- PASS: TestSharedFixtures/infinity (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.218074057-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/infinity","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.218085108-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/trailing"}
+{"Time":"2026-09-04T20:19:14.218086791-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/trailing","Output":"=== RUN   TestSharedFixtures/trailing\n"}
+{"Time":"2026-09-04T20:19:14.218112049-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/trailing","Output":"--- PASS: TestSharedFixtures/trailing (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.218115846-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/trailing","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.218127408-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/leading-zero"}
+{"Time":"2026-09-04T20:19:14.218130845-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/leading-zero","Output":"=== RUN   TestSharedFixtures/leading-zero\n"}
+{"Time":"2026-09-04T20:19:14.218160321-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/leading-zero","Output":"--- PASS: TestSharedFixtures/leading-zero (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.218169518-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures/leading-zero","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.218185899-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures","Output":"--- PASS: TestSharedFixtures (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.218194816-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestSharedFixtures","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.218212099-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestProfileLimits"}
+{"Time":"2026-09-04T20:19:14.218215215-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestProfileLimits","Output":"=== RUN   TestProfileLimits\n"}
+{"Time":"2026-09-04T20:19:14.221946017-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestProfileLimits","Output":"--- PASS: TestProfileLimits (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.221956246-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestProfileLimits","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.221967568-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestDistinctMeaning"}
+{"Time":"2026-09-04T20:19:14.221970644-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestDistinctMeaning","Output":"=== RUN   TestDistinctMeaning\n"}
+{"Time":"2026-09-04T20:19:14.222077016-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestDistinctMeaning","Output":"--- PASS: TestDistinctMeaning (0.00s)\n"}
+{"Time":"2026-09-04T20:19:14.222086454-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Test":"TestDistinctMeaning","Elapsed":0}
+{"Time":"2026-09-04T20:19:14.222101512-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Output":"PASS\n"}
+{"Time":"2026-09-04T20:19:15.223740547-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/contractdraft","Output":"ok  \tgithub.com/phenomenon0/fabric/contractdraft\t1.015s\n"}
+{"Time":"2026-09-04T20:19:15.223762299-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/contractdraft","Elapsed":1.016}

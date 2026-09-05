@@ -1,0 +1,36 @@
+{"Time":"2026-09-04T20:13:49.498311052-05:00","Action":"start","Package":"github.com/phenomenon0/fabric/worker"}
+{"Time":"2026-09-04T20:13:49.507950235-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/worker","Test":"TestDelegateBytesWithAttrsCarriesTargetConstraints"}
+{"Time":"2026-09-04T20:13:49.50799525-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/worker","Test":"TestDelegateBytesWithAttrsCarriesTargetConstraints","Output":"=== RUN   TestDelegateBytesWithAttrsCarriesTargetConstraints\n"}
+{"Time":"2026-09-04T20:13:49.508594009-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/worker","Test":"TestDelegateBytesWithAttrsCarriesTargetConstraints","Output":"--- PASS: TestDelegateBytesWithAttrsCarriesTargetConstraints (0.00s)\n"}
+{"Time":"2026-09-04T20:13:49.508598928-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/worker","Test":"TestDelegateBytesWithAttrsCarriesTargetConstraints","Elapsed":0}
+{"Time":"2026-09-04T20:13:49.509979121-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/worker","Output":"PASS\n"}
+{"Time":"2026-09-04T20:13:49.959585483-05:00","Action":"start","Package":"github.com/phenomenon0/fabric/sched"}
+{"Time":"2026-09-04T20:13:49.971333515-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/sched","Test":"TestDelegateCreatesDedupedConstrainedChild"}
+{"Time":"2026-09-04T20:13:49.971364434-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/sched","Test":"TestDelegateCreatesDedupedConstrainedChild","Output":"=== RUN   TestDelegateCreatesDedupedConstrainedChild\n"}
+{"Time":"2026-09-04T20:13:50.031898703-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/sched","Test":"TestDelegateCreatesDedupedConstrainedChild","Output":"2026/09/04 20:13:50 ERROR fabric/sched: delegate run token denied task=01HF7YAT00SMZBJ52MA45ZJXHV worker=omen.boot\n"}
+{"Time":"2026-09-04T20:13:50.033593805-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/sched","Test":"TestDelegateCreatesDedupedConstrainedChild","Output":"2026/09/04 20:13:50 ERROR fabric/sched: delegate capability denied task=01HF7YAT00SMZBJ52MA45ZJXHV parent_capability=agent.run requested_capability=system.reboot\n"}
+{"Time":"2026-09-04T20:13:50.034729334-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/sched","Test":"TestDelegateCreatesDedupedConstrainedChild","Output":"--- PASS: TestDelegateCreatesDedupedConstrainedChild (0.06s)\n"}
+{"Time":"2026-09-04T20:13:50.034737359-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/sched","Test":"TestDelegateCreatesDedupedConstrainedChild","Elapsed":0.06}
+{"Time":"2026-09-04T20:13:50.038998579-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/sched","Output":"PASS\n"}
+{"Time":"2026-09-04T20:13:50.511645919-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/worker","Output":"ok  \tgithub.com/phenomenon0/fabric/worker\t1.013s\n"}
+{"Time":"2026-09-04T20:13:50.511666037-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/worker","Elapsed":1.013}
+{"Time":"2026-09-04T20:13:51.041907307-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/sched","Output":"ok  \tgithub.com/phenomenon0/fabric/sched\t1.082s\n"}
+{"Time":"2026-09-04T20:13:51.041930121-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/sched","Elapsed":1.082}
+{"Time":"2026-09-04T20:13:51.312841183-05:00","Action":"start","Package":"github.com/phenomenon0/fabric/adapters/agentd"}
+{"Time":"2026-09-04T20:13:51.33057352-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterPreservesDependencySuspension"}
+{"Time":"2026-09-04T20:13:51.330622753-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterPreservesDependencySuspension","Output":"=== RUN   TestFabricCompleterPreservesDependencySuspension\n"}
+{"Time":"2026-09-04T20:13:51.330840467-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterPreservesDependencySuspension","Output":"--- PASS: TestFabricCompleterPreservesDependencySuspension (0.00s)\n"}
+{"Time":"2026-09-04T20:13:51.330853552-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterPreservesDependencySuspension","Elapsed":0}
+{"Time":"2026-09-04T20:13:51.331056839-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterDelegatesFullTurnWithModelConstraint"}
+{"Time":"2026-09-04T20:13:51.331058923-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterDelegatesFullTurnWithModelConstraint","Output":"=== RUN   TestFabricCompleterDelegatesFullTurnWithModelConstraint\n"}
+{"Time":"2026-09-04T20:13:51.331469523-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterDelegatesFullTurnWithModelConstraint","Output":"--- PASS: TestFabricCompleterDelegatesFullTurnWithModelConstraint (0.00s)\n"}
+{"Time":"2026-09-04T20:13:51.331474683-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestFabricCompleterDelegatesFullTurnWithModelConstraint","Elapsed":0}
+{"Time":"2026-09-04T20:13:51.332613528-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestAgentRunDependencyReleasesSameQueueMaxRunningSlot"}
+{"Time":"2026-09-04T20:13:51.332617175-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestAgentRunDependencyReleasesSameQueueMaxRunningSlot","Output":"=== RUN   TestAgentRunDependencyReleasesSameQueueMaxRunningSlot\n"}
+{"Time":"2026-09-04T20:13:51.478079062-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestAgentRunDependencyReleasesSameQueueMaxRunningSlot","Output":"2026/09/04 20:13:51 INFO fabric/worker: attempt parked for delegated dependency task=01M1QJ22GR7H0MNMNXPKMXS13N epoch=1\n"}
+{"Time":"2026-09-04T20:13:51.609855524-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestAgentRunDependencyReleasesSameQueueMaxRunningSlot","Output":"2026/09/04 20:13:51 INFO agentd resume task=01M1QJ22GR7H0MNMNXPKMXS13N success=true steps=1 tools=0 error=\"\"\n"}
+{"Time":"2026-09-04T20:13:51.629783114-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestAgentRunDependencyReleasesSameQueueMaxRunningSlot","Output":"--- PASS: TestAgentRunDependencyReleasesSameQueueMaxRunningSlot (0.30s)\n"}
+{"Time":"2026-09-04T20:13:51.629800287-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/adapters/agentd","Test":"TestAgentRunDependencyReleasesSameQueueMaxRunningSlot","Elapsed":0.3}
+{"Time":"2026-09-04T20:13:51.629951835-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Output":"PASS\n"}
+{"Time":"2026-09-04T20:13:52.634066205-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/adapters/agentd","Output":"ok  \tgithub.com/phenomenon0/fabric/adapters/agentd\t1.321s\n"}
+{"Time":"2026-09-04T20:13:52.634084279-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/adapters/agentd","Elapsed":1.321}

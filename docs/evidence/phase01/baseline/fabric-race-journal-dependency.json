@@ -1,0 +1,8 @@
+{"Time":"2026-09-04T20:13:56.541629298-05:00","Action":"start","Package":"github.com/phenomenon0/fabric/store"}
+{"Time":"2026-09-04T20:13:56.553801276-05:00","Action":"run","Package":"github.com/phenomenon0/fabric/store","Test":"TestJournalRecoversDependencyAndPendingWakeOnFreshDisk"}
+{"Time":"2026-09-04T20:13:56.553842314-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/store","Test":"TestJournalRecoversDependencyAndPendingWakeOnFreshDisk","Output":"=== RUN   TestJournalRecoversDependencyAndPendingWakeOnFreshDisk\n"}
+{"Time":"2026-09-04T20:13:57.253905166-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/store","Test":"TestJournalRecoversDependencyAndPendingWakeOnFreshDisk","Output":"--- PASS: TestJournalRecoversDependencyAndPendingWakeOnFreshDisk (0.70s)\n"}
+{"Time":"2026-09-04T20:13:57.253929522-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/store","Test":"TestJournalRecoversDependencyAndPendingWakeOnFreshDisk","Elapsed":0.7}
+{"Time":"2026-09-04T20:13:57.254240012-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/store","Output":"PASS\n"}
+{"Time":"2026-09-04T20:13:58.257405108-05:00","Action":"output","Package":"github.com/phenomenon0/fabric/store","Output":"ok  \tgithub.com/phenomenon0/fabric/store\t1.716s\n"}
+{"Time":"2026-09-04T20:13:58.257431548-05:00","Action":"pass","Package":"github.com/phenomenon0/fabric/store","Elapsed":1.716}
