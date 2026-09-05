@@ -4,6 +4,13 @@ Date: 2026-09-04. Status: accepted operator scope decision; required before
 Phase 1 contract freeze. Implementation and physical validation remain pending.
 Applies to [grand-plan.md v1.1](grand-plan.md).
 
+**Amendment (2026-09-05, operator decision D4):** the enumerated capability
+set is amended to six types by adding `display-output` (the operator's
+display-beam addition, grand-plan v1.2 taxonomy table; role/transport content
+in contracts-v0.1.md §3 and the phase1-freeze packet). The set now matches
+the schema to be frozen: `display-lease`, `display-output`, `mic-stream`,
+`cam-stream`, `edge-compute-on-node`, `broadcast-output`.
+
 ## Context and decision
 
 The earlier plan incorrectly reduced iPad Lab/fleethub to presentation and room

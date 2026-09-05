@@ -5,6 +5,14 @@ v1.2 Phase 1, [NF-001](node-fleet-decision.md), its Q1–Q4 interpretation and
 display-beam amendment. Ownership and compatibility transition are specified
 in [NF-002](ownership-nf-002.md). No runtime capability is enabled by this text.
 
+**Freeze status (2026-09-05):** operator decisions D1–D9/D12 recorded in
+[phase1-freeze/operator-decisions-2026-09-05.md](phase1-freeze/operator-decisions-2026-09-05.md);
+the decided schema/semantics rows and errata E1–E5 readings are operator-frozen.
+Still OPEN: F02/F03 measured support and bridge availability (D10),
+numeric-value validation (F05/F08), F07 mechanism whitelist, F10 enforcement
+mechanics, and all CT acceptance obligations until executed with evidence.
+§11 errata below is binding interpretation, not new content.
+
 Evidence labels used here: **DECIDED** = operator-approved scope/invariant;
 **DRAFT** = proposed contract; **SOURCE** = inspected implementation behavior;
 **OPEN** = missing decision or proof. A mock fixture demonstrates expressibility

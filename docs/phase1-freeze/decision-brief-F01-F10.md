@@ -1,5 +1,12 @@
 # Decision briefs — OPEN gates F01–F10
 
+> **Post-approval (2026-09-05):** operator decisions D1–D9/D12 are recorded in
+> [operator-decisions-2026-09-05.md](operator-decisions-2026-09-05.md). The
+> verdicts below are the pre-decision analysis; approved rows are frozen as
+> stated in the decision record, and the residuals listed there remain OPEN
+> (F02/F03 measurement, F05/F08 value validation, F07 whitelist, F10
+> mechanics).
+
 Draft for Phase-1 freeze review — 2026-09-05 wave; not frozen, not implemented,
 not operator-approved.
 
