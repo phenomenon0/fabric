@@ -1,0 +1,60 @@
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s -v ./cmd/fabricd/...
+=== RUN   TestTheControlSurfaceRefusesToBindOffLoopback
+--- PASS: TestTheControlSurfaceRefusesToBindOffLoopback (0.00s)
+=== RUN   TestNoTokenNeverReachesAHandler
+--- PASS: TestNoTokenNeverReachesAHandler (0.00s)
+=== RUN   TestATokenOtherUsersCanReadIsRefused
+--- PASS: TestATokenOtherUsersCanReadIsRefused (0.00s)
+=== RUN   TestSettingAQuotaLeavesTheRestOfTheQueueAlone
+--- PASS: TestSettingAQuotaLeavesTheRestOfTheQueueAlone (0.00s)
+=== RUN   TestAQuotaOnANonexistentQueueIs404
+--- PASS: TestAQuotaOnANonexistentQueueIs404 (0.00s)
+=== RUN   TestCallIdempotencyKeyReturnsOneDurableTask
+--- PASS: TestCallIdempotencyKeyReturnsOneDurableTask (0.01s)
+=== RUN   TestCallTimeoutReturnsDurableTaskID
+--- PASS: TestCallTimeoutReturnsDurableTaskID (0.01s)
+=== RUN   TestProtectedModeRefusesUnsafeStartupBeforeOpeningStorage
+--- PASS: TestProtectedModeRefusesUnsafeStartupBeforeOpeningStorage (0.00s)
+=== RUN   TestProtectedFabricdLifecycleRecoveryAndIdentity
+--- PASS: TestProtectedFabricdLifecycleRecoveryAndIdentity (1.46s)
+=== RUN   TestStartupFailureQuiescesCoordinatorAndReleasesLeadership
+--- PASS: TestStartupFailureQuiescesCoordinatorAndReleasesLeadership (0.03s)
+=== RUN   TestLeadershipIsMaintainedBeforeSchedulerAndCancelsRecoveryOnLoss
+--- PASS: TestLeadershipIsMaintainedBeforeSchedulerAndCancelsRecoveryOnLoss (0.03s)
+=== RUN   TestLosingLeadershipExitsTheProcess
+--- PASS: TestLosingLeadershipExitsTheProcess (0.23s)
+=== RUN   TestClaimLeadershipWaitsOutADeadOwnersLease
+--- PASS: TestClaimLeadershipWaitsOutADeadOwnersLease (0.53s)
+=== RUN   TestAuthTurnsTheEmbeddedServerOn
+--- PASS: TestAuthTurnsTheEmbeddedServerOn (0.05s)
+=== RUN   TestAuthOnAJoinerIsRefused
+--- PASS: TestAuthOnAJoinerIsRefused (0.00s)
+=== RUN   TestParentSameAsCellIsRefused
+--- PASS: TestParentSameAsCellIsRefused (0.00s)
+=== RUN   TestAuthWithParentIsRefused
+--- PASS: TestAuthWithParentIsRefused (0.00s)
+=== RUN   TestStoppingAStandbyIsACleanExit
+--- PASS: TestStoppingAStandbyIsACleanExit (1.03s)
+=== RUN   TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart
+--- PASS: TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart (1.65s)
+=== RUN   TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters
+--- PASS: TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters (1.41s)
+=== RUN   TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes
+--- PASS: TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes (1.37s)
+=== RUN   TestE2EFailClosedOnWrongJournalSchemaMismatchAndLostArtifacts
+--- PASS: TestE2EFailClosedOnWrongJournalSchemaMismatchAndLostArtifacts (1.43s)
+=== RUN   TestE2ECheckpointRecoveryAtTheFabricdBoundary
+--- PASS: TestE2ECheckpointRecoveryAtTheFabricdBoundary (1.49s)
+=== RUN   TestEveryFinalizedTaskGetsExactlyOneTerminalEvent
+--- PASS: TestEveryFinalizedTaskGetsExactlyOneTerminalEvent (0.01s)
+=== RUN   TestTheTapeCarriesTheCodeAndNotTheMessage
+--- PASS: TestTheTapeCarriesTheCodeAndNotTheMessage (0.00s)
+=== RUN   TestTheCursorPassesTasksThatFinishInTheSameMillisecond
+--- PASS: TestTheCursorPassesTasksThatFinishInTheSameMillisecond (0.01s)
+=== RUN   TestTheGradingKeyGroupsTheSameCallAcrossRuns
+--- PASS: TestTheGradingKeyGroupsTheSameCallAcrossRuns (0.01s)
+=== RUN   TestPlacementAndOutcomeBothNameTheNodeThatRanIt
+--- PASS: TestPlacementAndOutcomeBothNameTheNodeThatRanIt (0.00s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	10.781s
+exit: 0

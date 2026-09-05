@@ -1,10 +1,21 @@
 # Phase 2 — fabricd-boundary recovery end-to-end evidence
 
 Date: 2026-09-05 (packet 1) and follow-up integrator packet wiring
-verified-checkpoint recovery into the fabricd boundary (2026-09-05). Fabric
-revision at run start: see `revision.txt` (working tree, uncommitted — no
-commits were made, per execution rules). Scope: the durable-agent recovery
-path at the `cmd/fabricd` boundary, local only.
+verified-checkpoint recovery into the fabricd boundary (2026-09-05), plus the
+Wave-3.5 repair packet fixing review finding FNDW2-01 (2026-09-05). Scope: the
+durable-agent recovery path at the `cmd/fabricd` boundary, local only.
+
+Revision pointer (FNDW2-10): the 28/28 suite, race and checkpoint-scenario
+claims below were first recorded on the dirty tree at `f4b054c` (packet run
+time) and are attached to the commit that wrapped the wave, **`3525592`
+("feat(phase2): verified checkpoints, staged genesis, prefix-trim reads,
+fabricd recovery e2e")** — that commit carries `cmd/fabricd/app.go`,
+`cmd/fabricd/recovery_e2e_test.go`, the `main.go` delegation and this evidence
+dir. The Wave-3.5 repair packet below re-ran and re-recorded the same claims
+after fixing the 6c dead-code finding; current worktree `HEAD` is `7532061`
+with unrelated concurrent-agent dirt under `store/`, `worker/`,
+`adapters/agentd/`. "No commits" statements in the body refer to packet-run
+time and are superseded by `3525592` for the final tree.
 
 ## What this proves and at which seam
 
@@ -38,10 +49,10 @@ Two seams are used, and they are labeled because they are different:
    transaction never committed is exactly what a kill between the two leaves
    behind, and restart replays it. No store or production code was modified
    to enable this; only test-side decorators at an existing interface.
-3. **Checkpoint-aware boot path (scenario 6, follow-up packet).** The store
-   agent's `CheckpointEngine` (store/checkpoint_recovery.go — read-only here)
-   is wired into `OpenProtectedStore`: when a checkpoint root is configured
-   and the projection file is absent, boot first attempts
+3. **Checkpoint-aware boot path (scenario 6, follow-up + repair packets).**
+   The store agent's `CheckpointEngine` (store/checkpoint_recovery.go —
+   read-only here) is wired into `OpenProtectedStore`: when a checkpoint root
+   is configured and the projection file is absent, boot first attempts
    `CheckpointEngine.RecoverToStore` (newest retained checkpoint that verifies
    against its parts *and* this journal, materialized onto the fresh target),
    and only then lets the existing `OpenJournal` path replay the journal
@@ -52,10 +63,18 @@ Two seams are used, and they are labeled because they are different:
    Building a checkpoint remains an operator-invoked step: this seam only
    consumes what an operator built (engine API: `Build` against the live
    journal-backed store and the same transition log, e.g. before a planned
-   shutdown). A `-checkpoint-build-on-shutdown` style flag is deliberately not
-   threaded into `serve()`: it would touch config/flag plumbing beyond the
-   minimal surface of this packet, so the operator path is documented here and
-   exercised end to end by the test (build → lose projection → recover).
+   shutdown).
+
+   **Plain scope statement (FNDW2-05): checkpoint recovery is wired at the
+   `OpenProtectedStore` boot seam used by the recovery tests — NOT into
+   `serve()`. The production daemon has no checkpoint flag yet: `serve()` in
+   `cmd/fabricd/main.go` still calls `store.OpenJournal` directly and nothing
+   builds checkpoints on its behalf.** The Phase-2 gate claim made by this
+   evidence is therefore **"checkpoint recovery proven at the store layer +
+   the fabricd boot seam that mirrors serve()'s `-journal` wiring"** — not
+   "the shipped binary recovers from checkpoints". Threading a
+   `-checkpoint-dir` (and an optional build-on-shutdown hook) into `serve()`
+   is pending integrator wiring, exactly as the Wave-2 review recorded.
 
 ## Files changed (this packet's ownership)
 
@@ -63,8 +82,8 @@ Two seams are used, and they are labeled because they are different:
 |---|---|
 | `cmd/fabricd/app.go` (new) | Exported `Run` (the entrypoint `main` delegates to, unchanged behavior); `OpenProtectedStore` (serve's protected-mode wiring as a harness seam; follow-up packet adds an optional `checkpointDir` that attempts `CheckpointEngine.RecoverToStore` on a fresh target before the unchanged `OpenJournal` path); `JournalFault` (one-shot fault hooks: fail-before-append, lost-ack, poisoned receipt). |
 | `cmd/fabricd/main.go` (delegation only) | `run()` now returns `Run(ctx, stop, cfg, slog.Default())` from app.go instead of calling `serve` directly; flags/config/serve untouched. |
-| `cmd/fabricd/recovery_e2e_test.go` (new) | Five scenario tests plus helpers. |
-| `docs/evidence/phase2/e2e/` (this dir) | Evidence logs: `fabricd-suite-verbose.log`, `fabricd-suite-repeat.log`, `fabricd-race-e2e.log`, `fabricd-store.log`, `fabricd-vet.log`, `revision.txt`, `changed-files.txt`. |
+| `cmd/fabricd/recovery_e2e_test.go` (new) | Five scenario tests plus helpers. Wave-3.5 repair (FNDW2-01): scenario 6c now actually bit-flips the newest retained checkpoint on disk before reopening and asserts the engine falls back to the older manifest; the all-corrupt negative is scenario 6e (deletes every part file — an idempotent corruption — and asserts boundary refusal with no target created). |
+| `docs/evidence/phase2/e2e/` (this dir) | Evidence logs (attached to `3525592`): `fabricd-suite-verbose.log`, `fabricd-suite-repeat.log`, `fabricd-race-e2e.log`, `fabricd-store.log`, `fabricd-vet.log`, `revision.txt`, `changed-files.txt`. Wave-3.5 repair re-runs: `fabricd-suite-verbose-wave35.log`, `fabricd-race-e2e-wave35.log`, `fabricd-vet-wave35.log`. |
 
 All other files are untouched (read-only for this packet). The store/ agent's
 concurrent work — `store/checkpoint_recovery.go` + tests, staged-genesis
@@ -89,8 +108,8 @@ claimed).
 | 5 | Stale writer restart (older term/epoch) → rejected or fenced | Open a fresh projection over a journal whose head term is 3 with a term-1 writer claim | Refused with `transitionlog.ErrFenced` before any write; current-term projection still opens and matches the head; journal barriers exactly [1 2 3], no term regression anywhere | PASS — `TestE2EProtectedFaultWindows…` (stale-writer section) |
 | 6a | Verified checkpoint + journal suffix recovery at the fabricd boundary (grand-plan: "Recover from a verified checkpoint plus journal suffix") | Live journal-backed store (real cluster); `engine.Build` at applied seq S; more committed work after S (a real suffix); close and delete the projection; reopen through `OpenProtectedStore` with the checkpoint root | Recovered store digest equals the live state (StateDigest), `AppliedSequence == journal head` (checkpoint S + suffix), journal identity preserved (checkpoint `JournalID` == projection origin before and after), suffix task present, recovered projection stable across a plain reopen | PASS — `TestE2ECheckpointRecoveryAtTheFabricdBoundary` |
 | 6b | No retained checkpoint → fall back unchanged | Same boot with an empty checkpoint root vs. no root at all | Both recoveries produce the identical StateDigest and reach the head; empty root reports no checkpoints | PASS — same test |
-| 6c | Corrupt newest checkpoint with valid retained fallback | Bit-rot the newest checkpoint's part file; reopen through the root | Recovery skips the corrupt newest, materializes the older verified checkpoint and replays the full suffix to the head (digest equals live state, tail task present) | PASS — same test |
-| 6d | Every retained checkpoint corrupt → fail closed | Delete part files of all retained checkpoints; attempt recovery onto a fresh target | Refused with `store.ErrCheckpointCorrupt`; no recovery target file created | PASS — same test |
+| 6c | Corrupt newest checkpoint with valid retained fallback (FNDW2-01 repair: corruption is actually injected on disk) | Bit-flip the newest retained checkpoint's first part file; assert the engine's `Recover` (the call the seam delegates to) returns the **older** checkpoint's manifest; reopen through the checkpoint root | Engine fallback probe returns the older checkpoint's `AppliedSeq`; seam recovery succeeds, digest equals live state, `AppliedSequence == journal head` (fallback + full suffix), tail task present | PASS — `TestE2ECheckpointRecoveryAtTheFabricdBoundary` (repaired) |
+| 6e | Every retained checkpoint corrupt at the boundary → fail closed (no target, no full-replay fallback) | Delete part files of all retained checkpoints; attempt recovery onto a fresh target through the checkpoint root | Refused with `store.ErrCheckpointCorrupt` (the corrupt set is not conflated with "no checkpoint", so no silent full-replay fallback); no recovery target file created | PASS — same test |
 | — | Process-level `kill -9` crash at an arbitrary instruction | Impossible deterministically in-process without infrastructure changes; crash windows are modeled at the append/ack seam (above). The "dead owner's lease is waited out" behavior is separately pinned by the existing `TestClaimLeadershipWaitsOutADeadOwnersLease` | — | SKIP — documented reason |
 | — | Independent-host loss (Phase 10) | Requires multiple physical hosts/disks; explicitly out of scope of this local packet | — | SKIP — documented reason |
 
@@ -110,6 +129,22 @@ All commands run from `/home/omen/Documents/Project/fabric` with
 Per grand-plan §7 the whole-repo suite was deliberately **not** run: store/ and
 other packages are owned by concurrent agents working in the same tree. The
 store package itself is run above because this packet's seam consumes it.
+
+## Wave-3.5 repair verification (FNDW2-01 fix, re-run 2026-09-05)
+
+After restoring the missing `corruptNewestCheckpoint` call (scenario 6c) and
+the 6e all-corrupt negative, re-run on the repair working tree (HEAD
+`7532061`, cmd/fabricd tree unchanged from `3525592` apart from the repair):
+
+| Command | Result | Log |
+|---|---|---|
+| `GOTOOLCHAIN=auto go test -count=1 -timeout=300s -v ./cmd/fabricd/...` | exit 0 — 28/28 PASS (incl. repaired `TestE2ECheckpointRecoveryAtTheFabricdBoundary`) | `fabricd-suite-verbose-wave35.log` |
+| `GOTOOLCHAIN=auto go test -race -count=1 -timeout=300s -run 'TestE2E' ./cmd/fabricd/` | exit 0 — no races | `fabricd-race-e2e-wave35.log` |
+| `GOTOOLCHAIN=auto go vet ./cmd/fabricd/` | exit 0, no findings | `fabricd-vet-wave35.log` |
+
+The repair changed no production code (`cmd/fabricd/app.go` and `main.go`
+untouched by Wave 3.5); it repaired the test so scenario 6c exercises the
+fallback branch it claimed, and renamed the all-corrupt negative to 6e.
 
 ## Limitations — what this "e2e" does and does not prove
 
@@ -142,16 +177,17 @@ store package itself is run above because this packet's seam consumes it.
   restarted coordinator may legitimately wait out a predecessor lease record
   (up to the 30 s cell TTL) when a graceful release races a renewal, which the
   test tolerates the same way production `claimLeadership` does.
-- **Checkpoint building is not a serve() flag (scenario 6 scope).** This
-  packet wires checkpoint *recovery* into the boot seam (`OpenProtectedStore`)
-  but deliberately skips a `-checkpoint-build-on-shutdown`-style flag: it
-  would thread config/flags through `serve()` and `main.go` beyond the minimal
-  delegation surface. Operator build path (exercised end to end by the test):
-  with the coordinator running, call the engine API
-  `store.NewCheckpointEngine(dir, …).Build(ctx, store, transitionLog)` against
-  the live journal-backed store and the cell's transition log (or run it in a
-  shutdown hook in a future change). Checkpoints and manifests are purely
-  local files under the engine dir.
+- **Checkpoint recovery is seam-proven, not daemon-proven (FNDW2-05).**
+  Neither recovery nor building is reachable from the shipped `serve()`:
+  `OpenProtectedStore`'s checkpoint path is invoked only by these tests, and
+  there is no operator flag. The gate claim for checkpoint recovery is "store
+  layer + fabricd boot seam (mirror of serve()'s `-journal` wiring)", not
+  "the fabricd binary recovers from checkpoints". Building stays an
+  operator-invoked engine call
+  (`store.NewCheckpointEngine(dir, …).Build(ctx, store, transitionLog)`)
+  against the live journal-backed store and the cell's transition log until
+  integrator wiring threads a `-checkpoint-dir` into `serve()`. Checkpoints
+  and manifests are purely local files under the engine dir.
 - **Trimmed-prefix journals and staged genesis are not wired at fabricd.**
   The store/transitionlog agents added journal-prefix-trim semantics (a
   trimmed journal opens fail closed rather than skip history) and staged

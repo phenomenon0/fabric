@@ -818,6 +818,27 @@ func TestE2ECheckpointRecoveryAtTheFabricdBoundary(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// (c→6c) Actually corrupt the newest retained checkpoint on disk before
+	// reopening: bit-flip its first part file (bit rot). Recovery must skip it,
+	// fall back to the older verified checkpoint and replay the whole suffix.
+	corruptNewestCheckpoint(t, ckDir)
+	// Prove the fallback branch of the engine's candidate loop is what fires
+	// (the seam's RecoverToStore hides the chosen manifest): the engine's own
+	// Recover — the exact call the seam delegates to — must return the older
+	// checkpoint's manifest, not the corrupt newest one.
+	probeEngine, perr := store.NewCheckpointEngine(ckDir, store.CheckpointOptions{VerifyArtifacts: verify})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	probeUsed, probeErr := probeEngine.Recover(ctx, busLog, filepath.Join(dir, "6c-probe.db"))
+	if probeErr != nil {
+		t.Fatalf("engine fallback recovery after corrupting the newest checkpoint: %v", probeErr)
+	}
+	if probeUsed.AppliedSeq != fallback.AppliedSeq {
+		t.Fatalf("engine recovered from checkpoint %d, want fallback %d: the corrupt newest was not skipped",
+			probeUsed.AppliedSeq, fallback.AppliedSeq)
+	}
+	removeSQLite(t, filepath.Join(dir, "6c-probe.db"))
 	removeSQLite(t, db)
 	st, err = OpenProtectedStore(ctx, b, "home", db, 5, false, true, false, ckDir, busLog, nil)
 	if err != nil {
@@ -838,8 +859,9 @@ func TestE2ECheckpointRecoveryAtTheFabricdBoundary(t *testing.T) {
 		t.Fatalf("tail task %s missing after fallback recovery: %v", idTail, err)
 	}
 
-	// Fail closed: corrupt every retained checkpoint — recovery must refuse,
-	// and no recovery target may be created.
+	// (e→6e) Fail closed: corrupt every retained checkpoint — recovery must
+	// refuse at the boundary (no full-replay fallback), and no recovery target
+	// may be created.
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
