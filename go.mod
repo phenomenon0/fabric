@@ -8,7 +8,7 @@ require (
 	github.com/nats-io/nats-server/v2 v2.11.15
 	github.com/nats-io/nats.go v1.49.0
 	github.com/oklog/ulid/v2 v2.1.2
-	github.com/phenomenon0/agentd v0.0.0-20260904020728-9f73149de84f
+	github.com/phenomenon0/agentd v0.0.0-20260905011457-6bf6dc071f7a
 	github.com/zeebo/blake3 v0.2.4
 	go.opentelemetry.io/otel v1.46.0
 	go.opentelemetry.io/otel/trace v1.46.0
