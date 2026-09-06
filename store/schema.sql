@@ -203,3 +203,30 @@ CREATE TABLE IF NOT EXISTS leases (
   released_at_ms       INTEGER,
   revocation_reason    TEXT
 ) STRICT;
+
+
+-- §4 provider-outcome evidence (schema rev 4): append-only keyed event table
+-- for the broker evidence engine (resourcebroker/evidence) so raw outcomes
+-- survive restarts and reconstruct placement adjustments from their source
+-- cursors. Rows are journaled row images like every other operational table;
+-- there is deliberately NO update/delete/revoke path (append-only by design).
+-- recorded_at_ms is the CALLER's clock (no wall clock is taken in the store),
+-- term is the journal term the transition was recorded under, seq is a
+-- monotonic global sequence assigned inside the journaled transaction.
+CREATE TABLE IF NOT EXISTS evidence_events (
+  seq            INTEGER NOT NULL,
+  term           INTEGER NOT NULL,
+  provider       TEXT NOT NULL,
+  capability     TEXT NOT NULL,
+  model          TEXT NOT NULL,
+  runtime        TEXT NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN
+                    ('success','failure','user_cancel','approval_wait','dependency_wait')),
+  latency_ms     INTEGER NOT NULL CHECK (latency_ms >= 0),
+  pressure       REAL,          -- NULL = unknown (broker NaN)
+  code           TEXT NOT NULL DEFAULT '',
+  policy_version INTEGER NOT NULL DEFAULT 0,
+  recorded_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (seq)
+) STRICT;
+CREATE INDEX IF NOT EXISTS evidence_events_key_seq ON evidence_events(provider, capability, model, runtime, seq);

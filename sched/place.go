@@ -16,6 +16,7 @@ import (
 	"github.com/phenomenon0/fabric/internal/res"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/resourcebroker/evidence"
 	"github.com/phenomenon0/fabric/store"
 	"github.com/phenomenon0/fabric/worker"
 )
@@ -82,6 +83,12 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 		return err
 	}
 	p.sick = c.quarantined
+	p.draining = c.drainingNode
+	// Phase 7: arm the evidence engine once the operator gate is set and at
+	// least one real placement has recorded a comparison window.
+	if c.pe != nil {
+		c.pe.maybeActivate()
+	}
 	// Wall clock, not c.now(): this bounds how long the single cycle goroutine
 	// is unavailable to workers, which is real elapsed time. The injectable
 	// clock is frozen in tests and jumped by hand, so budgeting on it would be
@@ -165,6 +172,15 @@ type pass struct {
 	// coordinator, if a dry run that silently lists a passed-over node costs
 	// somebody an afternoon.
 	sick func(node string, now time.Time) bool
+
+	// draining is the Phase-8 node-drain fence: a node the operator has asked
+	// the coordinator to drain takes NO new work, even when it is the only
+	// candidate — the drain is why it is being skipped, and a fence that
+	// quietly placed anyway would be admitting work to a node whose operator
+	// was about to take it down. place fills it from c.drainingNode; Explain
+	// leaves it nil because Explain holds a store and no coordinator (same
+	// caveat as sick).
+	draining func(node string) bool
 }
 
 type candidate struct {
@@ -250,6 +266,10 @@ func rank(now time.Time, t *store.Task, p *pass, note noteFn) ([]candidate, bool
 	for _, w := range p.workers {
 		if w.Draining {
 			note(w, "draining")
+			continue
+		}
+		if p.draining != nil && p.draining(w.Node) {
+			note(w, "node draining (Phase-8 drain fence)")
 			continue
 		}
 		if pinned && w.Node != requiredNode {
@@ -345,6 +365,14 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 	p *pass) (bool, error) {
 
 	cands, quotaBlocked := rank(now, t, p, nil)
+	// Phase 7: compute the shadow ranking over the post-filter candidates and
+	// adopt the proposed order only after activation. While inactive (the
+	// production default) cands is returned unchanged, so shadow never
+	// applies.
+	var shadow *evidence.ShadowResult
+	if c.pe != nil {
+		cands, shadow = c.pe.shadowFor(now, t, cands)
+	}
 	if len(cands) == 0 {
 		if quotaBlocked {
 			if err := c.st.HoldEligible(now, t.ID, &fabricv0.Error{
@@ -507,6 +535,12 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		}
 		res.Add(p.nodeReserved[nodeID], cd.need)
 		p.running[cd.w.ID]++
+		// Phase 7 decision side: one shadow-comparison window per real
+		// placement, provider + contract chosen, baseline-only (scorer
+		// version 0). Never re-ranks anything already leased.
+		if c.pe != nil {
+			c.pe.recordPlacement(bound, t.ID, t, cd, shadow)
+		}
 		return true, nil
 	}
 	return false, nil

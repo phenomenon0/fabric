@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/phenomenon0/fabric/internal/openaiwire"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/resourcebroker"
+	"github.com/phenomenon0/fabric/resourcebroker/evidence"
 )
 
 // Config is §15.1's second line: where llama-swap listens and where its config
@@ -42,6 +44,16 @@ type Config struct {
 	// always supplies it so generation cannot bypass host admission.
 	Broker *resourcebroker.Broker
 	Device string
+	// Evidence, when non-nil, receives one provider-outcome record per
+	// backend generation: provider = this llama-swap URL (the same string
+	// bound as the device's resident authority), contract = llm.generate +
+	// the placed model + its canonical ctx runtime descriptor, kind =
+	// success / failure / user_cancel, the backend call's latency, and the
+	// broker device's resource pressure after serving. Only those typed
+	// fields are recorded — prompts, replies and error text never enter the
+	// evidence store. Nil keeps embedders and the current cmd wiring
+	// compatible (Phase 7 sets it once cmd/fabric-worker grows the wiring).
+	Evidence *evidence.Store
 }
 
 const (
@@ -87,6 +99,9 @@ type adapter struct {
 	log    *slog.Logger
 	models []Model
 	vram   map[string]int64 // model name -> its reservation
+	// ctxByModel is the model's configured context length, used as the
+	// canonical runtime descriptor in provider-outcome evidence.
+	ctxByModel map[string]int
 	// publish is a.provide, replaced only by tests. poll's retry is the one
 	// path here whose behaviour is defined by a *failed* publish, and
 	// fabric.ProvideAll against a live fabric cannot be made to fail.
@@ -179,7 +194,7 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 	}
 	a := &adapter{
 		cfg: cfg, f: f, http: &http.Client{Timeout: callTimeout}, log: cfg.Log, backendMu: backendLock(cfg.URL),
-		vram: map[string]int64{}, loaded: map[string]bool{},
+		vram: map[string]int64{}, loaded: map[string]bool{}, ctxByModel: map[string]int{},
 	}
 	a.publish = a.provide
 	for _, m := range models {
@@ -195,6 +210,7 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 		}
 		a.models = append(a.models, m)
 		a.vram[m.Name] = size
+		a.ctxByModel[m.Name] = m.Ctx
 	}
 	if len(a.models) == 0 {
 		return nil, fmt.Errorf("fabric/llamaswap: %s names no model this node can serve", cfg.ConfigPath)
@@ -557,6 +573,62 @@ func (a *adapter) acquire(ctx context.Context, req resourcebroker.AcquireRequest
 		})
 }
 
+// evidenceContract describes the contract one generation was served under, for
+// the Phase 7 outcome ledger: capability, the placed model, and the canonical
+// runtime descriptor (the configured context length). A runtime or model
+// change is a different comparable bucket.
+func (a *adapter) evidenceContract(model string) evidence.Contract {
+	return evidence.Contract{Capability: Cap, Model: model, Runtime: fmt.Sprintf("ctx=%d", a.ctxByModel[model])}
+}
+
+func (a *adapter) evidenceKey(model string) evidence.Key {
+	return evidence.Key{Provider: strings.TrimRight(a.cfg.URL, "/"), Contract: a.evidenceContract(model)}
+}
+
+// devicePressure is the fraction of the managed device's capacity in use at
+// this instant, or NaN when no broker is attached. It is the resource-pressure
+// sample for provider-outcome evidence.
+func (a *adapter) devicePressure() float64 {
+	if a.cfg.Broker == nil {
+		return math.NaN()
+	}
+	for _, d := range a.cfg.Broker.Snapshot().Devices {
+		if d.Device == a.cfg.Device && d.Capacity > 0 {
+			return float64(d.Used) / float64(d.Capacity)
+		}
+	}
+	return math.NaN()
+}
+
+// recordOutcome writes one provider-outcome observation after a backend
+// generation call. User cancellation (the caller's context was cancelled while
+// the provider was still answering) is recorded as KindUserCancel, which the
+// evidence policy never counts as a provider failure. Only typed metadata
+// crosses into the store — never prompts, replies or raw error text.
+func (a *adapter) recordOutcome(ctx context.Context, model string, chatErr error, start time.Time) {
+	ev := a.cfg.Evidence
+	if ev == nil {
+		return
+	}
+	in := evidence.RecordInput{Key: a.evidenceKey(model), Latency: time.Since(start), Pressure: a.devicePressure()}
+	switch {
+	case chatErr == nil:
+		in.Kind = evidence.KindSuccess
+	case errors.Is(ctx.Err(), context.Canceled):
+		in.Kind = evidence.KindUserCancel
+		in.Code = "user_cancel"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		in.Kind = evidence.KindFailure
+		in.Code = "deadline"
+	default:
+		in.Kind = evidence.KindFailure
+		in.Code = "error"
+	}
+	if _, err := ev.Record(in); err != nil {
+		a.log.Warn("fabric/llamaswap: evidence record", "err", err)
+	}
+}
+
 // admissionRetryable classifies a host admission failure for the wire. Most
 // failures — a wedged probe, an unload that did not take effect, no evictable
 // idle model — describe a transient backend state that a later attempt may
@@ -627,6 +699,7 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 	// The reply names the alias placement chose, not llama.cpp's echo of the
 	// GGUF path on the serving host: openaiwire.Chat fills it from `model` for
 	// exactly that reason.
+	chatStart := time.Now()
 	out, err := openaiwire.Chat(ctx, a.http, a.cfg.URL, model, in)
 	// Whether the request succeeded or failed, make the backend's complete
 	// observed set the next broker truth before releasing this active-use pin.
@@ -636,6 +709,9 @@ func (a *adapter) generate(ctx context.Context, in *fabricv0.GenerateRequest) (*
 			a.log.Warn("fabric/llamaswap: post-generation broker reconcile", "model", model, "err", reconcileErr)
 		}
 	}
+	// One outcome per backend generation, after the ledger was reconciled so
+	// the resource-pressure sample reflects the served state.
+	a.recordOutcome(ctx, model, err, chatStart)
 	if err != nil {
 		return nil, err
 	}

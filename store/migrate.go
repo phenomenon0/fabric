@@ -108,6 +108,26 @@ var alters = []string{
 	  created_at_ms           INTEGER NOT NULL,
 	  CHECK (revoked_at_ms IS NULL OR revocation_epoch > 0)
 	) STRICT`,
+	// Schema rev 4 (§4 provider-outcome evidence): append-only keyed event
+	// table for the broker evidence engine. New table, so the CREATE is
+	// unconditional and IF NOT EXISTS idempotent; journal-table discipline.
+	`CREATE TABLE IF NOT EXISTS evidence_events (
+	  seq            INTEGER NOT NULL,
+	  term           INTEGER NOT NULL,
+	  provider       TEXT NOT NULL,
+	  capability     TEXT NOT NULL,
+	  model          TEXT NOT NULL,
+	  runtime        TEXT NOT NULL,
+	  kind           TEXT NOT NULL CHECK (kind IN
+	                    ('success','failure','user_cancel','approval_wait','dependency_wait')),
+	  latency_ms     INTEGER NOT NULL CHECK (latency_ms >= 0),
+	  pressure       REAL,
+	  code           TEXT NOT NULL DEFAULT '',
+	  policy_version INTEGER NOT NULL DEFAULT 0,
+	  recorded_at_ms INTEGER NOT NULL,
+	  PRIMARY KEY (seq)
+	) STRICT`,
+	`CREATE INDEX IF NOT EXISTS evidence_events_key_seq ON evidence_events(provider, capability, model, runtime, seq)`,
 	`CREATE TABLE IF NOT EXISTS leases (
 	  lease_id             TEXT PRIMARY KEY,
 	  entity_id            TEXT NOT NULL,

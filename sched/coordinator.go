@@ -29,6 +29,7 @@ import (
 	"github.com/phenomenon0/fabric/internal/protocol"
 	"github.com/phenomenon0/fabric/object"
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
+	"github.com/phenomenon0/fabric/resourcebroker/evidence"
 	"github.com/phenomenon0/fabric/store"
 )
 
@@ -86,6 +87,17 @@ type Config struct {
 	// before the knob existed, and is the only safe default: how long an
 	// operator must retain an audit trail is their policy, not this code's.
 	EventRetention time.Duration
+
+	// PlacementEvidence optionally attaches the broker evidence engine to
+	// placement (Phase 7, decision side). While the engine is inactive —
+	// the default — placement order is byte-identical to the baseline path;
+	// the feed only records shadow-comparison windows and the audit. Nil
+	// keeps placement exactly as it was before Phase 7.
+	PlacementEvidence *evidence.Store
+	// PlacementEvidenceActivate is the operator seam behind a
+	// -placement-evidence-activate flag. The engine refuses to arm until a
+	// comparison window has been recorded; production defaults to false.
+	PlacementEvidenceActivate bool
 }
 
 type Coordinator struct {
@@ -138,11 +150,23 @@ type Coordinator struct {
 	// job until every declared I/O binding holds a fenced lease.
 	onnode onNodeSessions
 
+	// drains is the Phase-8 node-drain ledger: operator-initiated drains that
+	// stop new admission to a node and close its bounded on-node sessions
+	// before the node may rejoin on a fresh observation. Placement consults it
+	// every pass (drainingNode); cycle() advances it (drainStep) and rebuilds
+	// it from durable draining worker rows (reconcileDrains). Unlike sick it
+	// is touched from the operator surface as well as the cycle goroutine, so
+	// it is mutex-guarded.
+	drains drainLedger
+
 	// sick is the quarantine ledger, keyed by node. Only the cycle goroutine
 	// touches it — cycle() writes it after Reap, onComplete clears it, and
 	// every worker-originated handler is funnelled through serial() onto that
 	// same goroutine — so it needs no lock, like every other field here.
 	sick map[string]*health
+
+	// pe is the Phase-7 decision feed; nil when no engine was attached.
+	pe *placementFeed
 }
 
 // BytesIn is that counter. It is monotonic for the life of the process.
@@ -169,17 +193,23 @@ func New(cfg Config) *Coordinator {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Coordinator{
+	co := &Coordinator{
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
 		every: cfg.Interval, epoch: cfg.CoordEpoch, keep: cfg.EventRetention, log: cfg.Log,
 		sick:      map[string]*health{},
+		pe:        nil,
 		onnode:    onNodeSessions{},
+		drains:    drainLedger{entries: map[string]*drainEntry{}},
 		inbound:   make(chan func()),
 		cycles:    make(chan chan error),
 		nudges:    make(chan struct{}, 1),
 		stopped:   make(chan struct{}),
 		closeDone: make(chan struct{}),
 	}
+	if cfg.PlacementEvidence != nil {
+		co.pe = &placementFeed{engine: cfg.PlacementEvidence, activate: cfg.PlacementEvidenceActivate}
+	}
+	return co
 }
 
 // Start subscribes and then owns the coordinator's state on its own goroutine
@@ -445,6 +475,12 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 	if err := c.place(ctx, now); err != nil {
 		fail("place", err)
 	}
+	// Phase-8 drain step: reconcile the ledger from durable draining worker
+	// rows (a coordinator that restarted mid-drain keeps the node fenced) and
+	// advance any drain that now holds no work — closing its bounded on-node
+	// sessions exactly once and letting a fresh worker observation rejoin.
+	c.reconcileDrains(now)
+	c.drainStep(now)
 	// Forget adverts nothing has refreshed. A NATS bucket TTL expiry arrives as
 	// no event at all — there is no delete marker — so the Watch below cannot be
 	// the only thing that removes rows; without this every process restart, which
