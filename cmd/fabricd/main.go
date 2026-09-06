@@ -128,6 +128,22 @@ func run() error {
 		// "vram_bytes=24GiB" units -resources already accepts on
 		// cmd/fabric-worker, not a second syntax to learn.
 		parentResFlag = flag.String("parent-resources", "", "capacity this cell advertises to -parent, e.g. cpu_milli=4000,vram_bytes=24GiB")
+		// ---- F10 gateway composition (gateway.go) ----
+		// Wire the authority chain into the daemon: a grant authority, the
+		// durable send-ledger directory and the registry roster the gateway
+		// adapter's effect path is composed from. Unset = no composition (the
+		// adapter's effects fail closed, as before). These flags are inert on a
+		// coordinator that hosts no adapter: they validate and materialize the
+		// composition (grants resolvable, ledger dir prepared, roster synced)
+		// so the pieces are ready to hand to the gateway adapter on a node
+		// that runs it.
+		gatewayAuthority = flag.String("gateway-authority", "", "grant authority for the gateway effect path: dev (operator grant directory); store-backed is refused until durable grant rows exist in the store (F10)")
+		gatewayGrants    = flag.String("gateway-grants-dir", "", "directory of coordinator-written grant documents (dev authority): grants/<id>.json, revocations/<id>")
+		gatewayLedger    = flag.String("gateway-ledger-dir", "", "directory for the durable send ledger; effects fail closed without one")
+		gatewayLedgerID  = flag.String("gateway-ledger-identity", "", "pinned send-ledger installation identity (empty self-mints on first open)")
+		gatewayEnforcer  = flag.String("gateway-enforcer", "", "this gateway's audience_enforcer_id (default enforcer-halgw)")
+		gatewayRoster    = flag.String("gateway-roster-file", "", "DEV registry feed: JSON array of registry observations (validated static roster)")
+		gatewayRegistry  = flag.String("gateway-registry-dir", "", "persist the registry projection under this directory (empty keeps it in memory)")
 	)
 	flag.Parse()
 	parentRes, err := fabric.ParseResources(*parentResFlag)
@@ -144,6 +160,12 @@ func run() error {
 		tape:    tapeURL(*tape),
 		natsURL: *natsURL, renew: *renew, keep: *keep, replicate: *replicate,
 		parent: *parent, parentCreds: pc, parentRes: parentRes,
+		gateway: GatewayConfig{
+			AuthorityMode: *gatewayAuthority, GrantsDir: *gatewayGrants,
+			LedgerDir: *gatewayLedger, LedgerIdentity: *gatewayLedgerID,
+			EnforcerID: *gatewayEnforcer, RosterFile: *gatewayRoster,
+			RegistryDir: *gatewayRegistry,
+		},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -193,6 +215,10 @@ type config struct {
 	// replicate typed durations rather than flag strings.
 	parent, parentCreds string
 	parentRes           fabric.Resources
+	// gateway is the F10 composition (gateway.go): the grant authority, send
+	// ledger and registry roster for the gateway effect path. The zero value
+	// installs nothing and changes no behavior.
+	gateway GatewayConfig
 }
 
 // coordinatorCredentialRenewEvery renews the self-minted coordinator JWT well
@@ -206,6 +232,16 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	// component must be quiesced before its deferred Close waits for it.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// F10 composition (gateway.go): install the grant authority + send ledger
+	// + registry roster feed for the gateway effect path. Fails closed before
+	// anything else when the requested mode is incoherent or unimplemented.
+	if gw, err := ComposeGateway(ctx, cfg.gateway, log); err != nil {
+		return err
+	} else if gw != nil {
+		// Composition installed; a future status surface reads it. ComposeGateway
+		// has already validated grants/roster and prepared the ledger dir.
+		_ = gw
+	}
 	if cfg.journal && (cfg.natsURL == "" || !cfg.journalSync || cfg.replicate > 0) {
 		return errors.New("-journal requires external -nats and -journal-sync-always-attested; asynchronous -replicate cannot be combined with protected mode")
 	}

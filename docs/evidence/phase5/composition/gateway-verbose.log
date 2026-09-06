@@ -1,0 +1,26 @@
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run TestGatewayF10 -v ./cmd/fabricd/
+=== RUN   TestGatewayF10EffectWithoutGrantFailsClosed
+--- PASS: TestGatewayF10EffectWithoutGrantFailsClosed (0.01s)
+=== RUN   TestGatewayF10GrantedEffectSendsAndLedgerRecords
+--- PASS: TestGatewayF10GrantedEffectSendsAndLedgerRecords (0.00s)
+=== RUN   TestGatewayF10WithdrawnAndStaleGenerationRefuse
+--- PASS: TestGatewayF10WithdrawnAndStaleGenerationRefuse (0.00s)
+=== RUN   TestGatewayF10RevocationFailsClosed
+--- PASS: TestGatewayF10RevocationFailsClosed (0.00s)
+=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent
+=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/store-backed_refused
+=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/unknown_mode_refused
+=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_grants_refused
+=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_ledger_refused
+=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/roster_without_authority_refused
+--- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent (0.00s)
+    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/store-backed_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/unknown_mode_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_grants_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_ledger_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/roster_without_authority_refused (0.00s)
+=== RUN   TestGatewayF10LeaseScopedRendererEffectFailsClosed
+--- PASS: TestGatewayF10LeaseScopedRendererEffectFailsClosed (0.00s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	0.021s
+exit: 0
