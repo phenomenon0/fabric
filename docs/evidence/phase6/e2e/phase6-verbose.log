@@ -1,0 +1,12 @@
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run TestPhase6 -v ./cmd/fabricd/
+=== RUN   TestPhase6CameraViewAndRecordAuthority
+--- PASS: TestPhase6CameraViewAndRecordAuthority (1.35s)
+=== RUN   TestPhase6ExpiryLimitsStartOnly
+--- PASS: TestPhase6ExpiryLimitsStartOnly (1.35s)
+=== RUN   TestPhase6CameraDisconnectMidEffect
+--- PASS: TestPhase6CameraDisconnectMidEffect (1.35s)
+=== RUN   TestPhase6CameraGenerationAdvanceInvalidates
+--- PASS: TestPhase6CameraGenerationAdvanceInvalidates (1.34s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	5.388s
+exit: 0

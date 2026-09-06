@@ -1,0 +1,44 @@
+--- FAIL: TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting (0.01s)
+    testing.go:1369: TempDir RemoveAll cleanup: unlinkat /tmp/TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting1292185963/001: directory not empty
+2026/09/06 05:11:42 INFO agentd resume task=01M1V37KXFZC5TQ6NQG0YQ1BXR success=true steps=1 tools=0 error=""
+FAIL
+FAIL	github.com/phenomenon0/fabric	28.098s
+ok  	github.com/phenomenon0/fabric/adapters/agentd	110.524s
+ok  	github.com/phenomenon0/fabric/adapters/cell	40.053s
+ok  	github.com/phenomenon0/fabric/adapters/halgw	0.135s
+ok  	github.com/phenomenon0/fabric/adapters/llamaswap	5.639s
+ok  	github.com/phenomenon0/fabric/adapters/openai	0.031s
+?   	github.com/phenomenon0/fabric/adapters/probe	[no test files]
+ok  	github.com/phenomenon0/fabric/adapters/resourcebroker	0.005s
+ok  	github.com/phenomenon0/fabric/bus	6.042s
+ok  	github.com/phenomenon0/fabric/bus/inproc	0.133s
+ok  	github.com/phenomenon0/fabric/bus/nats	9.525s
+ok  	github.com/phenomenon0/fabric/cell	0.067s
+ok  	github.com/phenomenon0/fabric/cmd/fabric	0.008s
+ok  	github.com/phenomenon0/fabric/cmd/fabric-worker	0.013s
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	21.928s
+ok  	github.com/phenomenon0/fabric/contractdraft	0.003s
+ok  	github.com/phenomenon0/fabric/enroll	0.022s
+?   	github.com/phenomenon0/fabric/examples/dayone	[no test files]
+?   	github.com/phenomenon0/fabric/internal/apierror	[no test files]
+?   	github.com/phenomenon0/fabric/internal/capcontract	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/fp	0.008s
+ok  	github.com/phenomenon0/fabric/internal/identity	0.002s
+?   	github.com/phenomenon0/fabric/internal/journal	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/openaiwire	0.004s
+?   	github.com/phenomenon0/fabric/internal/protocol	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/res	0.001s
+?   	github.com/phenomenon0/fabric/internal/telemetry	[no test files]
+ok  	github.com/phenomenon0/fabric/live	0.001s
+?   	github.com/phenomenon0/fabric/migtest	[no test files]
+ok  	github.com/phenomenon0/fabric/object	0.015s
+?   	github.com/phenomenon0/fabric/proto/fabric/v0	[no test files]
+ok  	github.com/phenomenon0/fabric/registry	0.052s
+ok  	github.com/phenomenon0/fabric/replica	0.081s
+ok  	github.com/phenomenon0/fabric/resourcebroker	0.065s
+ok  	github.com/phenomenon0/fabric/sched	21.642s
+ok  	github.com/phenomenon0/fabric/store	2.670s
+ok  	github.com/phenomenon0/fabric/transitionlog	2.209s
+ok  	github.com/phenomenon0/fabric/worker	0.595s
+FAIL
+FULL_SUITE_EXIT=1

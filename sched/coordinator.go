@@ -133,6 +133,11 @@ type Coordinator struct {
 	// 4 GB input walked through the ledger.
 	bytesIn atomic.Uint64
 
+	// onnode is the coordinator's live on-node session registry (journey-7A
+	// seed): sessions bound through BindOnNodeSession gate the Start of their
+	// job until every declared I/O binding holds a fenced lease.
+	onnode onNodeSessions
+
 	// sick is the quarantine ledger, keyed by node. Only the cycle goroutine
 	// touches it — cycle() writes it after Reap, onComplete clears it, and
 	// every worker-originated handler is funnelled through serial() onto that
@@ -168,6 +173,7 @@ func New(cfg Config) *Coordinator {
 		st: cfg.Store, bus: cfg.Bus, cell: cfg.Cell, now: cfg.Now,
 		every: cfg.Interval, epoch: cfg.CoordEpoch, keep: cfg.EventRetention, log: cfg.Log,
 		sick:      map[string]*health{},
+		onnode:    onNodeSessions{},
 		inbound:   make(chan func()),
 		cycles:    make(chan chan error),
 		nudges:    make(chan struct{}, 1),
@@ -1221,6 +1227,26 @@ func (c *Coordinator) onStart(m bus.Msg) error {
 	}
 	if err := c.checkWorker("start", m, msg.GetWorkerId(), msg.GetEpoch(), msg.GetTaskId()); err != nil {
 		return err
+	}
+	// On-node session gate (journey-7A): the job may start only after its whole
+	// declared I/O binding set holds fenced leases — partial activation never
+	// happens. A refused Start leaves the job leased and unstarted; teardown
+	// releases every hold that was taken.
+	if sess, ok := c.sessionFor(msg.GetTaskId()); ok {
+		if err := c.verifyBindingsHeld(c.now(), sess.manifest); err != nil {
+			// Best-effort journal of the refusal (the job still holds its
+			// lease, so the fenced append lands).
+			if job, gerr := c.st.Get(msg.GetTaskId()); gerr == nil && job.LeaseOwner == msg.GetWorkerId() {
+				payload, perr := store.CanonJSON(map[string]string{
+					"session_id": sess.manifest.SessionID, "reason": err.Error(),
+				})
+				if perr == nil {
+					_ = c.st.AppendRunEvent(c.now(), msg.GetTaskId(), job.LeaseEpoch, job.LeaseOwner,
+						OnNodeRejectedEvent, payload, onNodeDedupePrefix+"reject:"+sess.manifest.SessionID)
+				}
+			}
+			return err
+		}
 	}
 	return c.st.Start(c.now(), msg.GetTaskId(), msg.GetEpoch(), msg.GetWorkerId())
 }
