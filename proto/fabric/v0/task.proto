@@ -58,6 +58,14 @@ message Assign {
   // delegated child requests carry it beside task_id/epoch/worker_id so a
   // handler cannot use a sibling attempt's visible lease tuple.
   string run_token = 14;
+  // The advert generation (the chosen worker advert's boot_id) placement
+  // observed and granted against. The worker records it on the attempt and
+  // rechecks its own current generation at the send boundary, so a worker that
+  // rebooted into a newer boot cannot act under a stale placement grant
+  // (analogous to the registry Verify recheck on the gateway side). Empty on
+  // Assigns from pre-generation coordinators; a worker treats an empty value
+  // as no fence.
+  string worker_generation = 15;
 }
 
 message AssignAck {

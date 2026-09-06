@@ -1,0 +1,5 @@
+ok  	github.com/phenomenon0/fabric/adapters/halgw	1.065s
+ok  	github.com/phenomenon0/fabric/registry	1.016s
+ok  	github.com/phenomenon0/fabric/sched	1.099s
+ok  	github.com/phenomenon0/fabric/worker	1.025s
+ok  	github.com/phenomenon0/fabric	1.228s [no tests to run]

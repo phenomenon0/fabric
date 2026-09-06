@@ -358,10 +358,15 @@ type Worker struct {
 	// draining is §6's advertised drain, set by Drain and cleared by nothing:
 	// a worker that has decided to go away does not change its mind, it exits.
 	draining bool
-	caps     []*fabricv0.Capability
-	hs       map[string]Handler
-	held     map[string]*attempt
-	cmds     map[string]bus.Sub
+	// genOverride lets tests model a process reboot (a new boot id) while an
+	// attempt is still alive; in production the worker's identity generation is
+	// its birth boot id and can only change across a restart, which is exactly
+	// the stale-self event the send-boundary fence refuses to act under.
+	genOverride string
+	caps        []*fabricv0.Capability
+	hs          map[string]Handler
+	held        map[string]*attempt
+	cmds        map[string]bus.Sub
 	// executionMu/executing are the one worker-wide handler gate shared by tasks
 	// and Commands. Commands have no task row or resource reservation, but they
 	// still consume the same advertised MaxConcurrency as leased work.
@@ -396,6 +401,10 @@ type Worker struct {
 type attempt struct {
 	epoch      uint64
 	capability string
+	// generation is the advert generation (the chosen advert's boot id) the
+	// Assign carried. The send boundary refuses to act under this grant once
+	// the worker's own current generation no longer matches it (a reboot).
+	generation string
 	// resumable is the typed continuation marker of the capability this
 	// attempt runs (Capability.Resumable): the handler replays from a durable
 	// journal/checkpoint, which is what makes parking this attempt on a
@@ -1109,6 +1118,63 @@ func RequireApproval(ctx context.Context, reason string) error {
 	return ErrParked
 }
 
+// currentGeneration is the worker's identity generation for the stale-self
+// fence: the boot id this process was born with. In production it can only
+// change across a restart; genOverride is the test seam that models a reboot
+// while an attempt is still alive.
+func (w *Worker) currentGeneration() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.genOverride != "" {
+		return w.genOverride
+	}
+	return w.cfg.BootID
+}
+
+// RequireCurrentGeneration is the send-boundary stale-self recheck: before an
+// effectful send on behalf of a placed grant, the worker verifies that the
+// advert generation the grant was placed under still equals its own current
+// generation. A worker that rebooted into a newer boot must not act under a
+// stale placement grant — the same stale-worker fencing the coordinator
+// applies is mirrored here at the moment of the send (analogous to the
+// registry Verify recheck on the gateway side). It fails closed with a
+// LEASE_LOST-style coded error and no send; a coordinator receiving that
+// outcome ignores it (its own reaper owns a genuinely dead worker). Nil on a
+// lane with no attempt (a Command has no grant to fence) and when the grant
+// carried no generation (a pre-generation coordinator).
+func RequireCurrentGeneration(ctx context.Context) error {
+	w, _ := ctx.Value(workerKey{}).(*Worker)
+	if w == nil {
+		return nil
+	}
+	id := CallID(ctx)
+	if id == "" || CallEpoch(ctx) == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	at := w.held[id]
+	var granted string
+	if at != nil && at.epoch == CallEpoch(ctx) {
+		granted = at.generation
+	}
+	current := w.cfg.BootID
+	if w.genOverride != "" {
+		current = w.genOverride
+	}
+	w.mu.Unlock()
+	if granted == "" {
+		return nil // pre-generation grant: nothing to fence
+	}
+	if granted != current {
+		return &RemoteError{E: &fabricv0.Error{
+			Code: "LEASE_LOST", Retryable: true,
+			Message: fmt.Sprintf("fabric/worker: attempt %s was granted under worker generation %q, "+
+				"but this worker is now generation %q (it restarted); refusing to send under a stale "+
+				"placement grant", id, granted, current)}}
+	}
+	return nil
+}
+
 // RequireDependency parks the current task until child reaches a terminal
 // state. It uses the same fenced Block wire lane as approval, while the store
 // records a dependency-specific reason so the child completion path can wake
@@ -1182,6 +1248,12 @@ func DelegateBytesWithAttrs(ctx context.Context, capability string, request []by
 	}
 	if len(request) > object.MaxInline {
 		return nil, &RemoteError{E: &fabricv0.Error{Code: "SCHEMA_MISMATCH", Message: "worker.DelegateBytes: request exceeds inline delegation limit"}}
+	}
+	// Send-boundary stale-self recheck: the durable child request is an
+	// effectful delegation on behalf of this grant, so a worker that rebooted
+	// since the grant must refuse before any request goes out.
+	if err := RequireCurrentGeneration(ctx); err != nil {
+		return nil, err
 	}
 	for {
 		b, err := proto.Marshal(&fabricv0.Delegate{TaskId: CallID(ctx), Epoch: CallEpoch(ctx), WorkerId: w.ID(),
@@ -2260,7 +2332,8 @@ func (w *Worker) start(a *fabricv0.Assign, h Handler, cap *fabricv0.Capability) 
 		}
 		ctx = timed
 	}
-	at := &attempt{epoch: a.GetEpoch(), capability: a.GetTask().GetCapability(), cancel: cancel, deadline: deadline, postCommit: postCommit}
+	at := &attempt{epoch: a.GetEpoch(), capability: a.GetTask().GetCapability(), cancel: cancel, deadline: deadline, postCommit: postCommit,
+		generation: a.GetWorkerGeneration()}
 	if cap != nil {
 		at.replyFp = append([]byte(nil), cap.GetReplyFp()...)
 		at.replyType = cap.GetReplyType()

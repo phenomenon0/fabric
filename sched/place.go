@@ -405,6 +405,12 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			CapabilityTimeoutMs: t.CapabilityTimeoutMS,
 			ContractFp:          t.ContractFP,
 			RunToken:            t.RunToken,
+			// The advert generation this grant was placed against (the chosen
+			// worker advert's boot id). The worker records it and rechecks its
+			// own current generation before an effectful send, so a worker
+			// reboot between placement and send cannot act under a stale
+			// grant (advert-generation carry into assign).
+			WorkerGeneration: cd.w.BootID,
 		})
 		if err != nil {
 			return false, err

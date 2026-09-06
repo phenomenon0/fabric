@@ -81,7 +81,12 @@ var frozen = []struct {
 	// file's closure) gained Capability.resumable + cancellation_policy — the
 	// typed continuation marker that replaced the "agent.run" name sets in
 	// worker/sched. Additive; worker.pb.go regenerated via buf.
-	{&fabricv0.Assign{}, "a0baf10e8cccfd73f3a1074f07bb8dbd48de102a32fa5a4e08e7f2eece4c2512"},
+	// Rotated by the wave-7 advert-generation carry: Assign gained
+	// worker_generation (15) — the advert boot generation placement granted
+	// against, which the worker rechecks at the send boundary (stale-self
+	// fencing; see docs/evidence/journey7-placement/advert-generation).
+	// Additive; task.pb.go regenerated via buf.
+	{&fabricv0.Assign{}, "5eb49f5f47d4a5f86021b2607cfcae9b945682a9f5a1e1a7cf66dac13feabb74"},
 	// Rotated with it: Capability gained request_type / reply_type, the full
 	// names that let a refusal name the two types that disagree. The
 	// fingerprints stay the routing authority; the names are for the error.

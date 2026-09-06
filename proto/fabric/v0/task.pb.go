@@ -70,9 +70,17 @@ type Assign struct {
 	// The parent run claim copied from the durable task row. Worker-originated
 	// delegated child requests carry it beside task_id/epoch/worker_id so a
 	// handler cannot use a sibling attempt's visible lease tuple.
-	RunToken      string `protobuf:"bytes,14,opt,name=run_token,json=runToken" json:"run_token,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RunToken string `protobuf:"bytes,14,opt,name=run_token,json=runToken" json:"run_token,omitempty"`
+	// The advert generation (the chosen worker advert's boot_id) placement
+	// observed and granted against. The worker records it on the attempt and
+	// rechecks its own current generation at the send boundary, so a worker that
+	// rebooted into a newer boot cannot act under a stale placement grant
+	// (analogous to the registry Verify recheck on the gateway side). Empty on
+	// Assigns from pre-generation coordinators; a worker treats an empty value
+	// as no fence.
+	WorkerGeneration string `protobuf:"bytes,15,opt,name=worker_generation,json=workerGeneration" json:"worker_generation,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Assign) Reset() {
@@ -199,6 +207,13 @@ func (x *Assign) GetContractFp() []byte {
 func (x *Assign) GetRunToken() string {
 	if x != nil {
 		return x.RunToken
+	}
+	return ""
+}
+
+func (x *Assign) GetWorkerGeneration() string {
+	if x != nil {
+		return x.WorkerGeneration
 	}
 	return ""
 }
@@ -1356,7 +1371,7 @@ var File_fabric_v0_task_proto protoreflect.FileDescriptor
 
 const file_fabric_v0_task_proto_rawDesc = "" +
 	"\n" +
-	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd3\x04\n" +
+	"\x14fabric/v0/task.proto\x12\tfabric.v0\x1a\x18fabric/v0/envelope.proto\x1a\x16fabric/v0/worker.proto\x1a!google/protobuf/go_features.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x80\x05\n" +
 	"\x06Assign\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12;\n" +
@@ -1376,7 +1391,8 @@ const file_fabric_v0_task_proto_rawDesc = "" +
 	"\x15capability_timeout_ms\x18\f \x01(\rR\x13capabilityTimeoutMs\x12\x1f\n" +
 	"\vcontract_fp\x18\r \x01(\fR\n" +
 	"contractFp\x12\x1b\n" +
-	"\trun_token\x18\x0e \x01(\tR\brunToken\x1a;\n" +
+	"\trun_token\x18\x0e \x01(\tR\brunToken\x12+\n" +
+	"\x11worker_generation\x18\x0f \x01(\tR\x10workerGeneration\x1a;\n" +
 	"\rCapAttrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc0\x01\n" +

@@ -131,3 +131,99 @@ in this directory. `./...` was not run (concurrent agents own other packages).
 - 53 deterministic tests + race pass; the remaining Phase-5 bullets
   (coordinator grant records, agentd tool factory, node-hosted job adapter)
   belong to sibling work packets.
+
+---
+
+## Wave-7 follow-on — registry → generation feed into the gateway
+
+Date: work-packet at repo HEAD `004dda7` (identity packet `3cd4f8b` +
+gateway packet `da33fab` merged upstream). Owner scope: `adapters/halgw/`
++ `registry/` (read fully: store/reads/sync/snapshot/errors + tests), plus
+this evidence directory. `worker/`, `sched/`, `fabric.go`, `cmd/fabricd`,
+`store/` remain read-only here (sibling agents own them; their in-tree edits
+are visible and untouched).
+
+### Wave-7 requirement → status (file:func)
+
+| Requirement | Status | file:func |
+|---|---|---|
+| Bind gateway roster to registry identities: effect-capable endpoints resolve through a registry.Source-synced projection; the raw /list probe stays only the transport observation source | NEW | `registry.go:syncRoster/filterOffered/registryEnabled`; `halgw.go:Register/poll/provide` (roster ticker now syncs the registry feed); `Config.Roster/Registry` |
+| Mediation verifies the object still holds its generation at send time (registry Verify semantics — a returned address never proves the same object) | NEW | `registry.go:registryVerifyClaim` + `registry.go:registryGate`; `mediation.go:mediate` (registry check before the grant check) |
+| Thread registry-observed generation into the grant checks (never a caller-supplied one) | NEW | `registry.go:registryVerifyClaim` returns the projection's current generation; `mediation.go` substitutes it into `claim.ObservedGeneration` before `VerifyEffect` |
+| Withdrawal (empty capability set): refuse effect sends immediately, offer nothing, even while the raw probe answers; List-side offline identity preserved | NEW | `registry.go:registryGate/filterOffered/offerDigest`; `provide()` advertises only Available rows; refusal + advert-drop + offline-identity assertions in tests |
+| Tests: success on match; stale-generation refusal with byte-identical address; withdrawn-object refusal with live probe; rejoin after fresh observation; roster sync clock regression refuses loudly | NEW | `registry_feed_test.go` (5 tests) |
+| Keep all 53 existing halgw tests green | VERIFIED | suite now 58 top-level tests, 0 failures |
+
+### Wiring shape
+
+- `Config.Roster registry.Source` (full-roster snapshots; `registry.SliceSource`
+  in tests and for embedding validated seeds) and `Config.Registry
+  *registry.Store` (projection; nil = adapter-owned in-memory store).
+- `adapter.syncRoster` runs on the same roster ticker as the raw probe:
+  `Store.Sync` applies whole-state observations deterministically. A refused
+  snapshot applies nothing; a clock regression (`ErrStaleObservation`) is
+  logged loudly (`registry sync refused`) and kept readable via
+  `adapter.lastRosterError`.
+- `provide()` advertises `filterOffered(eps)`: only endpoints whose registry
+  row is currently Available. Withdrawal reaches the advert on the next
+  sync+republish; when the registry offers nothing the three lanes are
+  withdrawn via the existing `Config.Withdraw` seam (legacy probe-only workers
+  keep exactly their previous behaviour when `Roster` is nil).
+- Handler: after the raw-probe roster check, `registryGate` refuses every send
+  to an unknown or unavailable endpoint (offer nothing, send nothing).
+- Mediation (`adapter.mediate`): `registryVerifyClaim` — object known,
+  Available, still bound to the dispatched endpoint (address==current route),
+  caller's observed generation still current — then hands the projection's
+  current generation (never the caller-supplied one) into `VerifyEffect`.
+- Registry rows map one stable object identity per served endpoint/route, with
+  capability descriptors; grant `entity_id` == registry object, grant
+  `capability_id` == descriptor ID, grant `generation` == observed generation.
+
+### Test commands and exit codes
+
+| Check | Command | Exit |
+|---|---|---|
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...` | 0 (halgw 58 tests incl. 5 new; registry 20) |
+| Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./registry/` | 0 |
+| Race (scoped, new tests incl.) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=300s ./adapters/halgw/ ./registry/` | 0 (≈3 s wall) |
+| Format | `gofmt -l adapters/halgw/ registry/` | clean |
+
+Raw outputs: `registry-feed-tests.stdout`, `registry-feed-vet.stdout`,
+`registry-feed-race.stdout` in this directory.
+
+### Files changed / added (wave 7)
+
+- `adapters/halgw/registry.go` (new) — registry feed, offer filtering,
+  endpoint gate, mediation claim verification.
+- `adapters/halgw/halgw.go`, `adapters/halgw/mediation.go` (edited) — Config
+  Roster/Registry; sync-on-tick and at Register; advert filtering; handler
+  gate; mediation registry check + generation substitution.
+- `adapters/halgw/halgw_test.go` (edited: `register()` keeps a caller-supplied
+  Log), `adapters/halgw/registry_feed_test.go` (new, 5 tests).
+- `docs/evidence/phase5/gateway/README.md` + `*.stdout` logs (this section).
+
+### Required changes elsewhere
+
+1. **Composition feeds the registry**: `fabricd`/worker composition must
+   supply `Config.Roster` (observations from the deployment registry /
+   probe-derived observations) and optionally a shared `Config.Registry`
+   store, so placement and the gateway read one projection. Without a feed the
+   adapter remains probe-only (unchanged legacy behaviour).
+2. **Authority generation source**: the coordinator-backed `GrantAuthority`
+   implementation should read observed generations from the same registry
+   projection (the adapter now enforces registry generation itself, so this is
+   consistency, not a new gate).
+3. Optional: advert attributes could carry `observed_generation` so placement
+   filters/pins on the incarnation (attrs currently carry node/endpoint/kind).
+
+### Limitations
+
+- Registry rows are fed by observations only; live fleet-registry integration
+  (ipad-lab/fleethub) remains a deployment item — this wave wires the consumer
+  side against `registry.SliceSource`/Store fakes.
+- The adapter gate is per endpoint-address; one object per served route. If a
+  later registry model gives one object several addresses, the address→row
+  scan (`rowForAddress`) needs an index.
+- Whole-roster withdrawal still relies on the `Config.Withdraw` seam when a
+  parent installs it (ProvideAll cannot publish an empty set); refusal is
+  always enforced at the handler regardless.

@@ -134,7 +134,10 @@ func openFabric(t *testing.T) *fabric.Fabric {
 
 func register(t *testing.T, f *fabric.Fabric, s *fake, cfg Config) *adapter {
 	t.Helper()
-	cfg.URL, cfg.Token, cfg.Log = s.URL, "tok", quiet()
+	cfg.URL, cfg.Token = s.URL, "tok"
+	if cfg.Log == nil {
+		cfg.Log = quiet()
+	}
 	if cfg.Authority == nil {
 		// The Phase-5 checked seam refuses effects without a grant authority.
 		// These transport/roster/lane tests are not about authority, so the

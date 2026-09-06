@@ -80,6 +80,17 @@ func (a *adapter) mediate(ctx context.Context, lane, ep, method, kind string,
 			Hint:    "verified staleness is StaleForSteal's job at the ensemble boundary, not a wire steal"}
 	}
 	claim := claimFromFields(ep, method, fields)
+	// Registry half of the seam: the object must still hold the generation the
+	// dispatch was planned under (a returned address never proves the same
+	// physical object), and the generation handed to the grant checks below is
+	// the registry-observed one — never a caller-supplied value.
+	regGen, err := a.registryVerifyClaim(ctx, claim)
+	if err != nil {
+		return false, nil, err
+	}
+	if regGen != "" {
+		claim.ObservedGeneration = regGen
+	}
 	if err := VerifyEffect(ctx, a.auth, a.enforcer, claim, now); err != nil {
 		var d *Denial
 		if errors.As(err, &d) {

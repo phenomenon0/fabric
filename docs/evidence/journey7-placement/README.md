@@ -156,3 +156,51 @@ no store, proto, or capability-contract change was needed.
 - `GOTOOLCHAIN=auto go vet ./sched/ ./worker/ .` → exit 0.
 - `GOTOOLCHAIN=auto go test -race` scoped to the new/changed pin tests → exit 0.
 - gofmt clean. Not touched: store/, cmd/fabricd/, adapters/halgw/, registry/enroll.
+
+---
+
+## Advert-generation carry into assign + send-boundary recheck (wave 7)
+
+Follow-on to the phase-5 identity packet's required change #2 ("carry the
+advert generation used at placement into the assign path and recheck it at the
+worker send boundary, analogous to registry.Verify").
+
+- **proto/fabric/v0/task.proto**: `Assign.worker_generation` (field 15) — the
+  advert generation (the chosen worker advert's `boot_id`) placement granted
+  against. No existing carrier existed on Assign, so a field was added; the
+  frozen `internal/fp` Assign constant was rotated in the same change per the
+  Invariant IX procedure (comment appended at the rotation site). Empty on
+  Assigns from pre-generation coordinators = no fence (backward compatible).
+- **sched/place.go**: `assign()` now stamps `WorkerGeneration: cd.w.BootID` on
+  every Assign it sends.
+- **worker/worker.go**: `attempt.generation` records the Assign's generation
+  at `start()`; `currentGeneration()` is the worker's birth boot id (a
+  `genOverride` seam lets tests model a reboot while an attempt is alive);
+  exported `RequireCurrentGeneration(ctx)` is the send-boundary stale-self
+  recheck (nil on non-attempt lanes and pre-generation grants), and
+  `DelegateBytesWithAttrs` calls it before any delegated request goes out — a
+  mismatch refuses fail-closed with a LEASE_LOST-style coded error and sends
+  nothing. The coordinator that receives such an outcome ignores it (its own
+  reaper owns a genuinely dead worker) — mirroring stale-worker fencing at the
+  worker's own send boundary.
+- Worker restart between assign and send can therefore never act under a stale
+  placement grant.
+
+Tests (deterministic):
+- `worker/advertgen_test.go`: `TestDelegateSendsUnderMatchingGeneration`
+  (grant generation == current → one delegated send); `TestStaleGenerationRefusesBeforeAnySend`
+  (boot advances between grant and send → LEASE_LOST refusal, zero delegate
+  requests).
+- `sched/advertgen_test.go`: `TestAssignCarriesTheAdvertGenerationChosenAtPlacement`
+  — capture the real coordinator's Assign for a placed job and assert
+  `worker_generation == "boot"` (the advert boot placement matched).
+- Coordinator-level restart simulation is at the worker boundary (attempt
+  alive across a generation advance); the sched seam proves the generation is
+  carried; a full process-restart end-to-end remains the migration harness's
+  territory (disclosed SKIP in the migration e2e).
+
+### Verification (advertgen-*.exit/stdout)
+- `GOTOOLCHAIN=auto go test -count=1 ./sched/... ./worker/... . ./internal/fp/` → exit 0 (sched 21.5s, worker 0.6s, root 28.0s, fp 0.01s). One earlier combined run hit a transient TempDir cleanup error in an unrelated root test (directory-not-empty during RemoveAll); an immediate clean re-run passed and the recorded exit files are the clean run.
+- `GOTOOLCHAIN=auto go vet ./sched/ ./worker/ .` → exit 0.
+- `GOTOOLCHAIN=auto go test -race` scoped to the new tests (+ pin tests) → exit 0.
+- gofmt clean. Untouched: adapters/halgw, registry/, cmd/fabricd, store/, adapters/agentd.

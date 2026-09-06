@@ -1,0 +1,4 @@
+$ GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...
+ok  	github.com/phenomenon0/fabric/adapters/halgw	0.119s
+ok  	github.com/phenomenon0/fabric/registry	0.003s
+exit=0

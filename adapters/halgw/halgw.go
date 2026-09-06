@@ -73,6 +73,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/registry"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -158,6 +159,22 @@ type Config struct {
 	ObservedStopped func(endpoint string) bool
 	// Now overrides the clock. Tests set it; nothing else should.
 	Now func() time.Time
+
+	// ---- registry identity/route binding (Phase 5, wave 7) ----
+	//
+	// The raw /list probe is only the transport observation source. When
+	// Roster is set, the adapter syncs the registry projection from it on
+	// every roster tick and resolves every endpoint through the registry:
+	// offers include only Available objects, withdrawn objects are refused
+	// immediately (even while the probe answers), and mediation hands the
+	// registry-observed generation — never a caller-supplied one — to the
+	// grant checks. nil keeps the legacy probe-only behaviour.
+	Roster registry.Source
+	// Registry is the projection Store to sync Roster into (and to read for
+	// offers/verification). nil lets the adapter own an in-memory store. A
+	// composition may inject a store shared with placement so both read one
+	// projection.
+	Registry *registry.Store
 }
 
 // Register advertises the three lanes for every endpoint halgw can currently
@@ -176,6 +193,9 @@ func Register(ctx context.Context, f *fabric.Fabric, cfg Config) error {
 	}
 	if _, err := a.refresh(ctx); err != nil {
 		a.log.Warn("fabric/halgw: fleet unknown at register", "url", a.cfg.URL, "err", err)
+	}
+	if _, err := a.syncRoster(ctx); err != nil {
+		a.log.Warn("fabric/halgw: registry unknown at register", "url", a.cfg.URL, "err", err)
 	}
 	if err := a.provide(); err != nil {
 		return err
@@ -219,6 +239,13 @@ type adapter struct {
 	now      func() time.Time
 	guard    *surfaceGuard
 	ledger   *sendLedger
+
+	// reg is the registry projection this adapter verifies sends against;
+	// roster is the feed that populates it; regState carries the last sync
+	// outcome (a regressed/wedged feed is loud, never silent).
+	reg      *registry.Store
+	roster   registry.Source
+	regState regState
 }
 
 // probeGiveUp is how many consecutive failed roster reads make this adapter
@@ -285,6 +312,17 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 	if cfg.Ledger != "" {
 		a.ledger = newSendLedger(cfg.Ledger, cfg.LedgerIdentity, now, cfg.Log)
 	}
+	if cfg.Registry != nil {
+		a.reg = cfg.Registry
+	} else {
+		reg, err := registry.Open("")
+		if err != nil {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+				Message: "fabric/halgw: registry store: " + err.Error()}
+		}
+		a.reg = reg
+	}
+	a.roster = cfg.Roster
 	return a, nil
 }
 
@@ -340,11 +378,20 @@ func (a *adapter) poll(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			changed, err := a.refresh(ctx)
+			changed := false
+			if a.registryEnabled() {
+				// A regressed/wedged feed is refused loudly inside syncRoster
+				// and changes nothing; a moved offer set owes a republish.
+				if rc, rerr := a.syncRoster(ctx); rerr == nil {
+					changed = rc
+				}
+			}
+			c2, err := a.refresh(ctx)
 			if err != nil {
 				a.log.Warn("fabric/halgw: roster", "url", a.cfg.URL, "err", err)
-				changed = a.probeFailed()
+				changed = a.probeFailed() || changed
 			}
+			changed = changed || c2
 			if !changed && !pending {
 				continue
 			}
@@ -380,6 +427,11 @@ func (a *adapter) provide() error {
 	a.mu.Lock()
 	eps := slices.Clone(a.eps)
 	a.mu.Unlock()
+	// The raw probe roster is the transport observation; when the adapter is
+	// registry-bound, only endpoints the projection currently offers are
+	// advertised (withdrawal reaches the advert immediately, even while the
+	// probe still answers).
+	offered := a.filterOffered(eps)
 	// Not fatal: the pads are mobile by design and poll corrects this within
 	// Refresh of one coming back. But it is the one state where this adapter is
 	// registered, healthy and advertising nothing at all, and saying so is the
@@ -387,9 +439,15 @@ func (a *adapter) provide() error {
 	// never placed on. cmd/fabric-worker's pick refuses exactly this shape at
 	// the flag and cannot catch it here: the flag resolved fine, and what is
 	// empty is the fleet.
-	if len(eps) == 0 {
-		a.log.Warn("fabric/halgw: no endpoint is reachable; advertising nothing",
-			"url", a.cfg.URL, "hint", "the worker is healthy and serves none of the three device lanes")
+	if len(offered) == 0 {
+		if a.registryEnabled() {
+			a.log.Warn("fabric/halgw: registry offers no endpoint; advertising nothing",
+				"url", a.cfg.URL, "probe_endpoints", len(eps),
+				"hint", "every probed endpoint is unknown or withdrawn in the registry projection")
+		} else {
+			a.log.Warn("fabric/halgw: no endpoint is reachable; advertising nothing",
+				"url", a.cfg.URL, "hint", "the worker is healthy and serves none of the three device lanes")
+		}
 		if a.cfg.Withdraw != nil {
 			for _, lane := range []string{CapQuery, CapCommand, CapAdmin} {
 				if err := a.cfg.Withdraw(lane); err != nil {
@@ -410,8 +468,8 @@ func (a *adapter) provide() error {
 		{CapCommand, fabric.RiskMediumWrite, fabric.SideEffectExternal, false},
 		{CapAdmin, fabric.RiskDangerous, fabric.SideEffectDestructive, false},
 	} {
-		caps := make([]fabric.Capability, 0, len(eps))
-		for _, e := range eps {
+		caps := make([]fabric.Capability, 0, len(offered))
+		for _, e := range offered {
 			caps = append(caps, fabric.Capability{
 				Name:       lane.name,
 				Attrs:      a.attrs(e),
@@ -493,6 +551,12 @@ func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (
 			return nil, &fabric.Error{Code: fabric.ErrWorkerLost.Code, Retryable: true,
 				Message: "fabric/halgw: " + ep + " is not on the reachable roster",
 				Hint:    "halgw's /list no longer reports it; the advert is stale until the next refresh"}
+		}
+		// The registry gate: even when the raw probe still answers, an object
+		// that is unknown or withdrawn in the registry projection is refused —
+		// offer nothing, send nothing.
+		if err := a.registryGate(ctx, ep); err != nil {
+			return nil, err
 		}
 		contract := ContractOf(method)
 		if !contract.Supported {
