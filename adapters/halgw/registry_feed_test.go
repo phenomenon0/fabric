@@ -61,7 +61,7 @@ func findEndpointInAdvert(t *testing.T, f *fabric.Fabric, ep string) bool {
 func TestRegistryFeedEffectSucceedsWhenIdentityGenerationMatchGrant(t *testing.T) {
 	obj, ep, gen := "obj-ipad-a-render", "hal://fleet/ipad-a/render", "boot-1"
 	m := newMemAuthority()
-	leaseRender(m)                           // scene.present is lease-scoped (FNDW6-02)
+	leaseRender(m, obj)                      // scene.present is lease-scoped; the lease must cover the registry object (FNDW8-03)
 	seedGrant(m, "grant-reg-ok-1", "render") // entity ipad-b.panel by default — rebind below
 	g := m.grants["grant-reg-ok-1"]
 	g.EntityID = obj

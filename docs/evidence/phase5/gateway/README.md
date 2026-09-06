@@ -324,3 +324,49 @@ Raw outputs: `fndw6-tests/vet/race.stdout`, `fndw7-tests/vet/race.stdout`,
   last-applied-wins), FNDW7-04/-05/-09/-10 (worker-fence future trigger, fp
   rotation, ownership, re-runs) are NOTE/verified items outside this packet's
   requested scope; FNDW6-08/-09 notes remain tracked.
+
+---
+
+## Wave-9 repairs — FNDW8-03/-04/-05 (phase8-review findings)
+
+Date: work-packet at repo HEAD `4627a6d`. Owner scope: `adapters/halgw/` +
+`registry/` + this evidence directory. No git ops; `cmd/fabricd/` (FNDW8-01/-02
+agent) and `store/` (grant-rows agent) are other agents' in-flight work,
+untouched. Sources: docs/evidence/phase8-review/findings-wave8-2026-09-05.md.
+
+### Finding → fix (file:func)
+
+| Finding | Fix | file:func |
+|---|---|---|
+| FNDW8-03 (MINOR, latent) the lease fence never binds the lease to the granted object — a live lease on B could fence an effect on A once a real lease authority exists | Optional `LeaseBound` capability on `GrantAuthority`: `LeaseEntity(ctx, leaseID) (entityID, error)`. `VerifyEffect`'s lease block now resolves the lease's object from the authority and refuses when it ≠ the grant's object (`lease-object-mismatch`, LEASE_LOST); an unresolvable binding refuses (`lease-object-unverifiable`). Lease-issuing authorities must implement `LeaseBound` (the dev authority issues no leases — document-closed). Tests: `authority_test.go:TestLeaseFenceBindsTheLeaseToTheGrantedObject` (mem lease authority: lease on mic-A cannot fence a mic-B grant; matching binding passes; unresolvable binding refuses) | `authority.go:LeaseBound/VerifyEffect`; `authority_test.go:memLease.bindingErr/LeaseEntity` |
+| FNDW8-04 (MINOR, perf) the by-address index made reads O(1) but every Apply scanned the whole index to drop stale entries — full-roster syncs O(n²) | `reindexObjectLocked(id, prevAddr)` now touches only the changed row's old and new address entries (O(1) amortized); the caller captures `previousAddress` before the apply (memory and durable paths). Withdrawn rows keep their address bindings (still addressable as unavailable). Feed-side benchmark added: `registry/bench_test.go:BenchmarkRosterSync` over a full-roster Sync — recorded ≈0.54 ms / 1.18 ms / 3.30 ms for 1000 / 2000 / 4000 objects (≈linear scaling; the read side stays ~146 ns `ByAddress`, previously recorded) | `registry/store.go:previousAddress/reindexObjectLocked`; `registry/bench_test.go:BenchmarkRosterSync`; `registry/fndw8_test.go:TestByAddressIndexMaintenanceIsPerEntry` (move-address clears old binding; second object at an address replaces; withdrawal clears) |
+| FNDW8-05 (NOTE) `Open` rebuild was map-order nondeterministic for duplicate addresses while live applies are last-apply-wins | `reindexAllLocked` rebuilds by replaying rows in deterministic ascending (lastObservedAt, object) order, last-wins — matching the live apply rule (documented on the function; Sync order coincides for the normal later-observation/later-object roster). Test: two Available rows at one address (distinct and equal timestamps) assert `Open` binds the same winner as live state | `registry/store.go:reindexAllLocked`; `registry/fndw8_test.go:TestOpenRebuildMatchesLiveLastApplyWins` |
+
+### Test commands and exit codes (recorded)
+
+| Check | Command | Exit |
+|---|---|---|
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...` | 0 (halgw 65 top-level pass / 76 runs incl. subtests; registry 23 top-level) |
+| Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./registry/` | 0 |
+| Race (scoped, new tests incl.) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=300s ./adapters/halgw/ ./registry/` | 0 (≈2.4 s + 1.4 s) |
+| Feed-path benchmark | `GOTOOLCHAIN=auto go test -run '^$' -bench 'RosterSync' -benchtime=200ms ./registry/` | 0 (see fndw8-bench.stdout) |
+| Format / whitespace | `gofmt -l adapters/halgw/ registry/`; `git diff --check` | clean |
+
+Raw outputs: `fndw8-tests.stdout`, `fndw8-vet.stdout`, `fndw8-race.stdout`,
+`fndw8-bench.stdout` in this directory.
+
+### Files changed (FNDW8)
+
+- `adapters/halgw/authority.go` (LeaseBound + object-binding refusal),
+  `adapters/halgw/authority_test.go` (memLease entity/bindingErr + cross-object
+  test), `mediation_test.go`/`registry_feed_test.go` (leaseRender now binds the
+  lease to each test's granted object).
+- `registry/store.go` (O(1) index maintenance + deterministic rebuild),
+  `registry/fndw8_test.go` (new), `registry/bench_test.go` (BenchmarkRosterSync).
+
+### Residual notes (not this packet)
+
+- FNDW8-01/-02 belong to the `cmd/fabricd` composition agent (in-flight);
+  FNDW8-06/-07/-08/-09/-10 are NOTE/verified items; FNDW7-07 (assert one
+  Available object per address — the duplicate-address invariant) remains the
+  tracked follow-on that would remove the FNDW8-05 tie case entirely.

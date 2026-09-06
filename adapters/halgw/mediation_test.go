@@ -27,9 +27,10 @@ func seedGrant(m *memAuthority, id, ops string) *ScopedGrant {
 	return g
 }
 
-// leaseRender binds a fenced renderer lease on m for the scene-group claims.
-func leaseRender(m *memAuthority) {
-	m.leases["lease-render-1"] = memLease{term: 1, epoch: 7, held: true}
+// leaseRender binds a fenced renderer lease on m, covering entity, for the
+// scene-group claims (FNDW8-03: the lease must cover the granted object).
+func leaseRender(m *memAuthority, entity string) {
+	m.leases["lease-render-1"] = memLease{entity: entity, term: 1, epoch: 7, held: true}
 }
 
 // sceneFullClaim is fullClaim plus the mandatory fenced-lease claim: the
@@ -177,7 +178,7 @@ func TestStrictGrantScopeRefusalsNeverReachTheWire(t *testing.T) {
 
 func TestValidGrantEffectSendsAndLedgerRecordsIt(t *testing.T) {
 	m := newMemAuthority()
-	leaseRender(m)
+	leaseRender(m, "ipad-b.panel")
 	seedGrant(m, "grant-ok-1", "render")
 	ep := "hal://fleet/ipad-b/render"
 	s := newFake(t, pad("ipad-b", "render"))
@@ -206,7 +207,7 @@ func TestValidGrantEffectSendsAndLedgerRecordsIt(t *testing.T) {
 
 func TestDuplicateSameIdReturnsRecordedStatusWithoutResending(t *testing.T) {
 	m := newMemAuthority()
-	leaseRender(m)
+	leaseRender(m, "ipad-b.panel")
 	seedGrant(m, "grant-dup-1", "render")
 	ep := "hal://fleet/ipad-b/render"
 	s := newFake(t, pad("ipad-b", "render"))
@@ -235,7 +236,7 @@ func TestDuplicateSameIdReturnsRecordedStatusWithoutResending(t *testing.T) {
 
 func TestChangedDigestConflicts(t *testing.T) {
 	m := newMemAuthority()
-	leaseRender(m)
+	leaseRender(m, "ipad-b.panel")
 	seedGrant(m, "grant-conflict-1", "render")
 	ep := "hal://fleet/ipad-b/render"
 	s := newFake(t, pad("ipad-b", "render"))
@@ -307,7 +308,7 @@ func TestLeaseStealIsNeverSentByTheGateway(t *testing.T) {
 
 func TestG3UncertainSurfaceDispatchQuarantinesUntilObservedStop(t *testing.T) {
 	m := newMemAuthority()
-	leaseRender(m)
+	leaseRender(m, "ipad-b.panel")
 	seedGrant(m, "grant-q-1", "render")
 	seedGrant(m, "grant-q-2", "render")
 	ep := "hal://fleet/ipad-b/render"

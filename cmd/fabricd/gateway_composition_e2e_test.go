@@ -166,7 +166,7 @@ func gwOpenInstall(t *testing.T, compose func(*GatewayConfig)) *gwInstall {
 	if compose != nil {
 		compose(&cfg)
 	}
-	gw, err := ComposeGateway(t.Context(), cfg, gwLog())
+	gw, err := ComposeGateway(t.Context(), nil, cfg, gwLog())
 	if err != nil {
 		t.Fatalf("compose gateway: %v", err)
 	}
@@ -396,34 +396,118 @@ func grantsDirOf(t *testing.T, in *gwInstall) string {
 // TestGatewayF10ComposeRefusesUnimplementedOrIncoherent: store-backed is
 // refused at boot with the precise reason, dev without a ledger/grants fails
 // closed, and an unknown mode fails closed.
-func TestGatewayF10ComposeRefusesUnimplementedOrIncoherent(t *testing.T) {
+func TestGatewayF10ComposeValidateIsTheSingleGate(t *testing.T) {
 	dir := t.TempDir()
-	cases := []struct {
+	refuse := []struct {
 		name string
 		cfg  GatewayConfig
 		want string
 	}{
-		{"store-backed refused", GatewayConfig{AuthorityMode: "store-backed", LedgerDir: dir}, "store-backed"},
+		{"grants-dir only refused", GatewayConfig{GrantsDir: filepath.Join(dir, "grants")}, "authority"},
+		{"ledger-dir only refused", GatewayConfig{LedgerDir: dir}, "authority"},
+		{"ledger-identity only refused", GatewayConfig{LedgerIdentity: "ledger-1"}, "authority"},
+		{"enforcer only refused", GatewayConfig{EnforcerID: "enforcer-x"}, "authority"},
+		{"roster-file only refused", GatewayConfig{RosterFile: filepath.Join(dir, "r.json")}, "authority"},
+		{"registry-dir only refused", GatewayConfig{RegistryDir: dir}, "authority"},
+		{"grants+ledger without authority refused", GatewayConfig{GrantsDir: dir, LedgerDir: dir}, "authority"},
+		{"store-backed with dev-only grants-dir refused", GatewayConfig{AuthorityMode: "store-backed", GrantsDir: filepath.Join(dir, "grants"), LedgerDir: dir}, "grants-dir"},
+		{"store-backed without ledger refused", GatewayConfig{AuthorityMode: "store-backed"}, "ledger-dir"},
 		{"unknown mode refused", GatewayConfig{AuthorityMode: "magic", LedgerDir: dir}, "unknown"},
 		{"dev without grants refused", GatewayConfig{AuthorityMode: "dev", LedgerDir: dir}, "grants"},
 		{"dev without ledger refused", GatewayConfig{AuthorityMode: "dev", GrantsDir: dir}, "ledger"},
-		{"roster without authority refused", GatewayConfig{LedgerDir: dir, RosterFile: filepath.Join(dir, "r.json")}, "authority"},
+		{"dev grants+identity without ledger refused", GatewayConfig{AuthorityMode: "dev", GrantsDir: dir, LedgerIdentity: "ledger-1"}, "ledger"},
 	}
-	for _, c := range cases {
+	for _, c := range refuse {
+		c := c
 		t.Run(c.name, func(t *testing.T) {
-			_, err := ComposeGateway(t.Context(), c.cfg, gwLog())
-			if err == nil {
-				t.Fatalf("config %+v accepted", c.cfg)
+			if err := c.cfg.Validate(); err == nil {
+				t.Fatalf("Validate accepted %+v", c.cfg)
+			} else if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Validate error %q does not name %q", err, c.want)
 			}
-			if !strings.Contains(err.Error(), c.want) {
-				t.Fatalf("error %q does not name %q", err, c.want)
+			if _, err := ComposeGateway(t.Context(), nil, c.cfg, gwLog()); err == nil {
+				t.Fatalf("ComposeGateway accepted %+v", c.cfg)
 			}
 		})
 	}
-	// A zero GatewayConfig composes nothing and changes no behavior.
-	gw, err := ComposeGateway(t.Context(), GatewayConfig{}, gwLog())
+	// store-backed + ledger passes Validate (the protected store handle is a
+	// compose-time requirement, checked in gateway_store_e2e_test.go) but
+	// ComposeGateway without the handle refuses precisely.
+	sb := GatewayConfig{AuthorityMode: "store-backed", LedgerDir: filepath.Join(dir, "lsb")}
+	if err := sb.Validate(); err != nil {
+		t.Fatalf("valid store-backed config refused by Validate: %v", err)
+	}
+	if _, err := ComposeGateway(t.Context(), nil, sb, gwLog()); err == nil || !strings.Contains(err.Error(), "store handle") {
+		t.Fatalf("store-backed compose without the store handle = %v, want a store-handle error", err)
+	}
+	good := []GatewayConfig{
+		{AuthorityMode: "dev", GrantsDir: filepath.Join(dir, "g1"), LedgerDir: filepath.Join(dir, "l1")},
+		{AuthorityMode: "dev", GrantsDir: filepath.Join(dir, "g2"), LedgerDir: filepath.Join(dir, "l2"), EnforcerID: "enforcer-x"},
+		{AuthorityMode: "dev", GrantsDir: filepath.Join(dir, "g3"), LedgerDir: filepath.Join(dir, "l3"), LedgerIdentity: "ledger-1"},
+		{AuthorityMode: "dev", GrantsDir: filepath.Join(dir, "g4"), LedgerDir: filepath.Join(dir, "l4"), RegistryDir: filepath.Join(dir, "reg4")},
+	}
+	for _, c := range good {
+		if err := c.Validate(); err != nil {
+			t.Fatalf("coherent config refused by Validate: %+v: %v", c, err)
+		}
+		if _, err := ComposeGateway(t.Context(), nil, c, gwLog()); err != nil {
+			t.Fatalf("coherent config refused by ComposeGateway: %+v: %v", c, err)
+		}
+	}
+	gw, err := ComposeGateway(t.Context(), nil, GatewayConfig{}, gwLog())
 	if err != nil || gw != nil {
 		t.Fatalf("empty composition = %v, %v; want nil, nil", gw, err)
+	}
+}
+
+// TestGatewayF10DevAuthoritySingleProjectionWiring (FNDW8-02): DevAuthority
+// declares the registry store it reads generations from (ProjectionBacked), so
+// halgw.RequireSingleProjection can prove the composition's authority and the
+// adapter gate on one store. A mismatched store fails loudly; ComposeGateway
+// constructs DevAuthority over the same store it hands the adapter and runs
+// the seam.
+func TestGatewayF10DevAuthoritySingleProjectionWiring(t *testing.T) {
+	regA, err := registry.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	regB, err := registry.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authA, err := NewDevAuthority(filepath.Join(t.TempDir(), "grants"), regA, func() time.Time { return gwFixtureNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Compile-time proof of ProjectionBacked; the runtime check that follows
+	// asserts it declares the store it reads from.
+	pb := halgw.ProjectionBacked(authA)
+	if pb.RegistryStore() != regA {
+		t.Fatal("DevAuthority declares a registry store it does not read from")
+	}
+	err = halgw.RequireSingleProjection(regB, authA)
+	if err == nil || !strings.Contains(err.Error(), "one projection") {
+		t.Fatalf("mismatched projection check = %v, want a one-projection error", err)
+	}
+	if err := halgw.RequireSingleProjection(regA, authA); err != nil {
+		t.Fatalf("matching projection check refused: %v", err)
+	}
+
+	gc := GatewayConfig{AuthorityMode: "dev",
+		GrantsDir: filepath.Join(t.TempDir(), "grants"), LedgerDir: filepath.Join(t.TempDir(), "ledger")}
+	gw, err := ComposeGateway(t.Context(), nil, gc, gwLog())
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	compAuth, ok := gw.Authority.(halgw.ProjectionBacked)
+	if !ok {
+		t.Fatal("composed authority is not ProjectionBacked")
+	}
+	if compAuth.RegistryStore() != gw.Registry {
+		t.Fatal("composed authority and adapter registry are not one store")
+	}
+	if err := halgw.RequireSingleProjection(gw.Registry, gw.Authority); err != nil {
+		t.Fatalf("composed wiring failed the single-projection check: %v", err)
 	}
 }
 

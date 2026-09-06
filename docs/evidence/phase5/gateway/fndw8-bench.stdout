@@ -1,0 +1,11 @@
+$ GOTOOLCHAIN=auto go test -run "^$" -bench "RosterSync" -benchtime=200ms ./registry/
+goos: linux
+goarch: amd64
+pkg: github.com/phenomenon0/fabric/registry
+cpu: AMD Ryzen 7 7700X 8-Core Processor             
+BenchmarkRosterSync/objects=1000-16         	     452	    537338 ns/op
+BenchmarkRosterSync/objects=2000-16         	     199	   1177244 ns/op
+BenchmarkRosterSync/objects=4000-16         	      85	   3297027 ns/op
+PASS
+ok  	github.com/phenomenon0/fabric/registry	0.942s
+exit=0

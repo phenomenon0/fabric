@@ -27,8 +27,10 @@ type memAuthority struct {
 }
 
 type memLease struct {
+	entity      string // object the fenced lease covers (FNDW8-03 lease binding)
 	term, epoch uint64
 	held        bool
+	bindingErr  bool // when set, LeaseEntity fails: binding cannot be resolved
 }
 
 func newMemAuthority() *memAuthority {
@@ -69,6 +71,19 @@ func (m *memAuthority) Lease(_ context.Context, id string) (uint64, uint64, bool
 		return 0, 0, true, nil // an unmentioned lease is current (caller never claims one)
 	}
 	return l.term, l.epoch, l.held, nil
+}
+
+// LeaseEntity reports which object the lease covers, so VerifyEffect can bind
+// the fence to the granted object (FNDW8-03).
+func (m *memAuthority) LeaseEntity(_ context.Context, id string) (string, error) {
+	l, ok := m.leases[id]
+	if !ok {
+		return "", fmt.Errorf("no recorded lease %q", id)
+	}
+	if l.bindingErr {
+		return "", fmt.Errorf("lease %q binding cannot be resolved", id)
+	}
+	return l.entity, nil
 }
 
 // fixtureGrant builds a coordinator-issued grant with fixture-shaped defaults
@@ -223,7 +238,7 @@ func TestVerifyEffectStaleGenerationAndWithdrawal(t *testing.T) {
 
 func TestVerifyEffectEnforcesLeaseFencing(t *testing.T) {
 	m := seed(newMemAuthority(), fixtureGrant("grant-lease-1", "principal-ops-1", "control"))
-	m.leases["lease-7"] = memLease{term: 2, epoch: 1, held: true}
+	m.leases["lease-7"] = memLease{entity: "mic-B", term: 2, epoch: 1, held: true}
 
 	c := fixtureClaim("grant-lease-1")
 	c.LeaseID = "lease-7"
@@ -233,7 +248,7 @@ func TestVerifyEffectEnforcesLeaseFencing(t *testing.T) {
 	c.AuthorityTerm, c.ResourceEpoch = 2, 1
 	expectReason(t, m, "enforcer-halgw", c, "")
 
-	m.leases["lease-7"] = memLease{held: false} // released: old tokens never regain access
+	m.leases["lease-7"] = memLease{entity: "mic-B", held: false} // released: old tokens never regain access
 	expectReason(t, m, "enforcer-halgw", c, ReasonLeaseNotHeld)
 }
 
@@ -360,7 +375,7 @@ func TestLeaseScopedEffectsRequireAFence(t *testing.T) {
 	expectReason(t, m, "enforcer-halgw", c, ReasonLeaseRequired)
 
 	// With a complete fence claim and an authority-recorded lease: passes.
-	m.leases["lease-render-1"] = memLease{term: 1, epoch: 7, held: true}
+	m.leases["lease-render-1"] = memLease{entity: "mic-B", term: 1, epoch: 7, held: true}
 	c.LeaseID = "lease-render-1"
 	c.AuthorityTerm, c.ResourceEpoch = 1, 7
 	expectReason(t, m, "enforcer-halgw", c, "")
@@ -369,7 +384,7 @@ func TestLeaseScopedEffectsRequireAFence(t *testing.T) {
 	// though the fields are present (the fence is authority-resolved, not
 	// caller-supplied).
 	c2 := c
-	m.leases["lease-render-1"] = memLease{held: false}
+	m.leases["lease-render-1"] = memLease{entity: "mic-B", held: false}
 	c2.LeaseID = "lease-render-1"
 	c2.AuthorityTerm, c2.ResourceEpoch = 1, 7
 	expectReason(t, m, "enforcer-halgw", c2, ReasonLeaseNotHeld)
@@ -377,4 +392,34 @@ func TestLeaseScopedEffectsRequireAFence(t *testing.T) {
 	// A non-lease-scoped control verb needs no fence.
 	m3 := seed(newMemAuthority(), fixtureGrant("grant-ctrl-1", "principal-ops-1", "control"))
 	expectReason(t, m3, "enforcer-halgw", fixtureClaim("grant-ctrl-1"), "")
+}
+
+// FNDW8-03: the lease fence binds the lease to the granted object. A live
+// lease on object B must never fence a lease-scoped effect on object A, even
+// when the term/epoch claim is exact — cross-object lease claims are refused
+// once the authority resolves the lease's object.
+func TestLeaseFenceBindsTheLeaseToTheGrantedObject(t *testing.T) {
+	// Grant on mic-B, lease bound to mic-B: passes.
+	m := seed(newMemAuthority(), fixtureGrant("grant-scene-1", "principal-ops-1", "render"))
+	m.grants["grant-scene-1"].Operations = []string{"render"}
+	m.leases["lease-b"] = memLease{entity: "mic-B", term: 1, epoch: 7, held: true}
+	c := fixtureClaim("grant-scene-1")
+	c.Method = "scene.present"
+	c.LeaseID = "lease-b"
+	c.AuthorityTerm, c.ResourceEpoch = 1, 7
+	expectReason(t, m, "enforcer-halgw", c, "")
+
+	// The same grant with a lease bound to mic-A: refused (cross-object).
+	m.leases["lease-b"] = memLease{entity: "mic-A", term: 1, epoch: 7, held: true}
+	expectReason(t, m, "enforcer-halgw", c, ReasonLeaseObjectMismatch)
+
+	// An authority whose lease binding cannot be resolved refuses the fence.
+	m2 := seed(newMemAuthority(), fixtureGrant("grant-scene-2", "principal-ops-1", "render"))
+	m2.grants["grant-scene-2"].Operations = []string{"render"}
+	m2.leases["lease-x"] = memLease{entity: "mic-A", term: 1, epoch: 7, held: true, bindingErr: true}
+	c2 := fixtureClaim("grant-scene-2")
+	c2.Method = "scene.present"
+	c2.LeaseID = "lease-x"
+	c2.AuthorityTerm, c2.ResourceEpoch = 1, 7
+	expectReason(t, m2, "enforcer-halgw", c2, ReasonLeaseObjectUnverifiable)
 }

@@ -232,15 +232,12 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	// component must be quiesced before its deferred Close waits for it.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// F10 composition (gateway.go): install the grant authority + send ledger
-	// + registry roster feed for the gateway effect path. Fails closed before
-	// anything else when the requested mode is incoherent or unimplemented.
-	if gw, err := ComposeGateway(ctx, cfg.gateway, log); err != nil {
+	// F10 composition (gateway.go): Validate is the single config gate and
+	// runs before anything else (before the bus opens); ComposeGateway runs
+	// after the store handle exists below. Store-backed over a journal-less
+	// store, incoherent options and unknown modes fail closed here.
+	if err := cfg.gateway.Validate(); err != nil {
 		return err
-	} else if gw != nil {
-		// Composition installed; a future status surface reads it. ComposeGateway
-		// has already validated grants/roster and prepared the ledger dir.
-		_ = gw
 	}
 	if cfg.journal && (cfg.natsURL == "" || !cfg.journalSync || cfg.replicate > 0) {
 		return errors.New("-journal requires external -nats and -journal-sync-always-attested; asynchronous -replicate cannot be combined with protected mode")
@@ -416,6 +413,17 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		return err
 	}
 	defer st.Close()
+	// F10 composition (gateway.go): install the authority chain once the
+	// protected store handle exists — store-backed mode resolves journaled
+	// grant/lease records from it (dev mode ignores the handle). Validate ran
+	// before the bus opened; compose fails closed here on mode/store
+	// mismatches (e.g. store-backed over a local, non-journal store).
+	if gw, err := ComposeGateway(ctx, st, cfg.gateway, log); err != nil {
+		return err
+	} else if gw != nil {
+		// Composition installed; a future status surface reads it.
+		_ = gw
+	}
 	if cfg.tape != "" {
 		if err := st.EnableTapeRetention(); err != nil {
 			return err

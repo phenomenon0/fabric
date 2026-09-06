@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 )
 
@@ -88,14 +89,16 @@ func (s *Store) Apply(ctx context.Context, obs Observation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dir == "" {
+		prev := previousAddress(s.rows, obs.Object)
 		if err := s.applyLocked(s.rows, obs); err != nil {
 			return err
 		}
-		s.reindexObjectLocked(obs.Object)
+		s.reindexObjectLocked(obs.Object, prev)
 		return nil
 	}
 	// Durable stores commit the proposed state to the snapshot *before* the
 	// in-memory swap, so a persistence failure leaves memory unchanged.
+	prev := previousAddress(s.rows, obs.Object)
 	next := cloneRows(s.rows)
 	if err := s.applyLocked(next, obs); err != nil {
 		return err
@@ -104,19 +107,28 @@ func (s *Store) Apply(ctx context.Context, obs Observation) error {
 		return err
 	}
 	s.rows = next
-	s.reindexObjectLocked(obs.Object)
+	s.reindexObjectLocked(obs.Object, prev)
 	return nil
 }
 
+// previousAddress returns the address the row for id held before this apply
+// ("" for a new object), so the index can drop exactly the old entry instead
+// of scanning every indexed address (FNDW8-04).
+func previousAddress(rows map[ObjectID]*row, id ObjectID) string {
+	if r := rows[id]; r != nil {
+		return r.address
+	}
+	return ""
+}
+
 // reindexObjectLocked re-syncs the address index for one object after its row
-// changed. Callers hold the write lock.
-func (s *Store) reindexObjectLocked(id ObjectID) {
+// changed, touching only the old and new address entries (O(1) amortized —
+// FNDW8-04). Callers hold the write lock.
+func (s *Store) reindexObjectLocked(id ObjectID, prevAddr string) {
 	r := s.rows[id]
-	// Drop the object from any address entry it previously claimed but no
-	// longer serves (address changed or cleared).
-	for addr, o := range s.byAddr {
-		if o == id && (r == nil || r.address == "" || addr != r.address) {
-			delete(s.byAddr, addr)
+	if prevAddr != "" && (r == nil || r.address == "" || r.address != prevAddr) {
+		if s.byAddr[prevAddr] == id {
+			delete(s.byAddr, prevAddr)
 		}
 	}
 	if r == nil || r.address == "" {
@@ -125,11 +137,25 @@ func (s *Store) reindexObjectLocked(id ObjectID) {
 	s.byAddr[r.address] = id // last-apply-wins if two rows claim one address
 }
 
-// reindexAllLocked rebuilds the index from scratch (Open from snapshot).
+// reindexAllLocked rebuilds the index from scratch (Open from snapshot) in
+// the same deterministic order live applies resolve duplicate addresses:
+// rows sorted by (lastObservedAt, object) ascending are bound last-wins, which
+// reproduces a Sync-applied roster (FNDW8-05). Callers hold the write lock.
 func (s *Store) reindexAllLocked() {
 	clear(s.byAddr)
-	for id, r := range s.rows {
-		if r.address != "" {
+	ids := make([]ObjectID, 0, len(s.rows))
+	for id := range s.rows {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := s.rows[ids[i]], s.rows[ids[j]]
+		if a.lastObservedAt != b.lastObservedAt {
+			return a.lastObservedAt < b.lastObservedAt
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids {
+		if r := s.rows[id]; r.address != "" {
 			s.byAddr[r.address] = id
 		}
 	}

@@ -181,6 +181,21 @@ func RequireSingleProjection(reg *registry.Store, auth GrantAuthority) error {
 	return nil
 }
 
+// LeaseBound is an optional capability of GrantAuthority implementations that
+// know which object a resource lease covers. The lease fence verifies
+// term/epoch/held from the authority, but without the leased object a caller
+// could present any live lease to satisfy a lease-scoped fence for a
+// *different* granted object (FNDW8-03, latent until a real lease authority
+// exists). Implementations that issue leases must implement LeaseBound so
+// VerifyEffect can refuse cross-object lease claims; the dev authority holds
+// no lease state and refuses every lease claim, so a missing implementation is
+// document-closed there.
+type LeaseBound interface {
+	// LeaseEntity returns the object entity a fenced lease covers. Errors mean
+	// the lease's binding cannot be established and the fence cannot pass.
+	LeaseEntity(ctx context.Context, leaseID string) (entityID string, err error)
+}
+
 // Denial is a fail-closed verification refusal. Reason codes reuse the freeze
 // fixture vocabulary (grants.json reason_code values) so fixtures and tests
 // stay the executable semantics reference.
@@ -224,6 +239,8 @@ const (
 	ReasonChangedDigest            = "changed-digest"
 	ReasonVerbUnmapped             = "verb-not-mapped"
 	ReasonLeaseRequired            = "lease-required"
+	ReasonLeaseObjectMismatch      = "lease-object-mismatch"
+	ReasonLeaseObjectUnverifiable  = "lease-object-unverifiable"
 )
 
 // newDenial maps a reason onto §4.2's vocabulary: authority/scope failures are
@@ -234,7 +251,8 @@ func newDenial(reason, format string, args ...any) *Denial {
 	code := fabric.ErrUnauthorized.Code
 	switch reason {
 	case ReasonStaleGeneration, ReasonObjectWithdrawn, ReasonLeaseStale, ReasonLeaseNotHeld,
-		ReasonSurfaceQuarantined, ReasonLeaseRequired:
+		ReasonSurfaceQuarantined, ReasonLeaseRequired, ReasonLeaseObjectMismatch,
+		ReasonLeaseObjectUnverifiable:
 		code = fabric.ErrLeaseLost.Code
 	case ReasonMalformedDigest, ReasonMissingIdentity, ReasonVerbUnmapped:
 		code = fabric.ErrSchemaMismatch.Code
@@ -510,6 +528,27 @@ func VerifyEffect(ctx context.Context, auth GrantAuthority, enforcerID string, c
 				"lease %s is fenced at term %d/epoch %d, not the claimed %d/%d",
 				c.LeaseID, term, epoch, c.AuthorityTerm, c.ResourceEpoch)
 		}
+		// FNDW8-03: the fence must cover the granted object — a live lease on
+		// object B must never satisfy a lease-scoped fence for object A.
+		obj := g.EntityID
+		if obj == "" {
+			obj = c.EntityID
+		}
+		if lb, ok := auth.(LeaseBound); ok {
+			leaseEntity, err := lb.LeaseEntity(ctx, c.LeaseID)
+			if err != nil {
+				return newDenial(ReasonLeaseObjectUnverifiable,
+					"lease %s object binding unavailable: %v", c.LeaseID, err)
+			}
+			if leaseEntity != obj {
+				return newDenial(ReasonLeaseObjectMismatch,
+					"lease %s covers object %s, not the granted %s (cross-object lease claims are refused)",
+					c.LeaseID, leaseEntity, obj)
+			}
+		}
+		// Authorities without LeaseBound cannot attest the leased object; a
+		// lease-issuing authority must implement it (document-closed for the
+		// dev authority, which holds and issues no leases).
 	}
 	return nil
 }

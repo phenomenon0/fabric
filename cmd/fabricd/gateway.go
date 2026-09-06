@@ -53,15 +53,15 @@ import (
 
 	"github.com/phenomenon0/fabric/adapters/halgw"
 	"github.com/phenomenon0/fabric/registry"
+	"github.com/phenomenon0/fabric/store"
 )
 
 // GatewayConfig is the flag surface of the gateway composition. Empty means
 // "no gateway composition installed" (fabricd behaves exactly as before).
 type GatewayConfig struct {
 	// AuthorityMode selects the grant authority source: "dev" (operator grant
-	// directory) is the only implemented mode; "store-backed" is refused at
-	// boot with the precise reason until durable grant rows exist in the
-	// store (F10 OPEN).
+	// directory) or "store-backed" (journaled grant/lease records in the
+	// protected store, store/authority.go).
 	AuthorityMode string
 	// GrantsDir is the operator/coordinator grant directory for dev mode:
 	// grants/<grantID>.json holds ScopedGrant documents and revocations/<id>
@@ -109,45 +109,87 @@ type Gateway struct {
 
 // Enabled reports whether a gateway composition was requested at all.
 func (c GatewayConfig) Enabled() bool {
-	return c.AuthorityMode != "" || c.GrantsDir != "" || c.LedgerDir != "" || c.RosterFile != "" || c.RegistryDir != ""
+	return c.AuthorityMode != "" || c.GrantsDir != "" || c.LedgerDir != "" ||
+		c.LedgerIdentity != "" || c.EnforcerID != "" || c.RosterFile != "" || c.RegistryDir != ""
 }
 
 // Validate fails closed on an incoherent or unimplemented composition BEFORE
-// any component is opened or any side effect is possible.
+// any component is opened or any side effect is possible. It is the single
+// gate every -gateway.* boot combination passes through — ComposeGateway and
+// serve() call it first, and nothing else interprets the config, so a stray
+// option (e.g. -gateway-grants-dir alone) is refused with a precise reason
+// instead of degrading into a raw mkdir or an "inert" no-op. Requirements
+// (dev mode, the only implemented one):
+//
+//   - any gateway option requires -gateway-authority (dev or store-backed);
+//     unknown modes are refused; store-backed refuses the dev-only grants-dir;
+//   - dev requires -gateway-grants-dir and -gateway-ledger-dir; store-backed
+//     requires -gateway-ledger-dir and a protected (journaled) store handle at
+//     compose time (a -gateway-ledger-identity only ever rides an installed
+//     ledger);
+//   - -gateway-roster-file and -gateway-registry-dir are optional and
+//     orthogonal (a roster feeds the projection, which is in-memory unless a
+//     registry dir persists it); -gateway-enforcer defaults.
 func (c GatewayConfig) Validate() error {
 	if !c.Enabled() {
 		return nil
+	}
+	if c.AuthorityMode == "" {
+		var set []string
+		for _, opt := range []struct {
+			set  bool
+			name string
+		}{
+			{c.GrantsDir != "", "-gateway-grants-dir"},
+			{c.LedgerDir != "", "-gateway-ledger-dir"},
+			{c.LedgerIdentity != "", "-gateway-ledger-identity"},
+			{c.EnforcerID != "", "-gateway-enforcer"},
+			{c.RosterFile != "", "-gateway-roster-file"},
+			{c.RegistryDir != "", "-gateway-registry-dir"},
+		} {
+			if opt.set {
+				set = append(set, opt.name)
+			}
+		}
+		return fmt.Errorf("%s set without -gateway-authority: a gateway composition requires an authority mode "+
+			"(-gateway-authority dev; store-backed is refused until durable grant rows exist) — nothing is installed otherwise",
+			strings.Join(set, ", "))
 	}
 	switch c.AuthorityMode {
 	case "dev":
 		if c.GrantsDir == "" {
 			return errors.New("-gateway-authority dev requires -gateway-grants-dir (operator/coordinator grant documents)")
 		}
-	case "store-backed":
-		return errors.New("-gateway-authority store-backed is refused: the store has no durable grant/revocation rows " +
-			"(F10 issuer mechanics OPEN; registry/doc.go records no grant rows). Required store change: grant/revocation " +
-			"tables plus a coordinator issuance API; until then use -gateway-authority dev")
-	case "":
-		if c.LedgerDir != "" || c.RosterFile != "" || c.RegistryDir != "" {
-			return errors.New("-gateway-ledger-dir / -gateway-roster-file / -gateway-registry-dir require -gateway-authority dev (effects fail closed without an authority)")
+		if c.LedgerDir == "" {
+			return errors.New("-gateway-authority dev requires -gateway-ledger-dir (effects fail closed without a durable send ledger)")
 		}
-		return nil // stray empty GrantsDir only is inert
+	case "store-backed":
+		if c.GrantsDir != "" {
+			return errors.New("-gateway-grants-dir is dev-mode only: store-backed resolves grants from the protected " +
+				"store's journaled grant/lease records (store/authority.go), not from grant files")
+		}
+		if c.LedgerDir == "" {
+			return errors.New("-gateway-authority store-backed requires -gateway-ledger-dir (effects fail closed without a durable send ledger)")
+		}
 	default:
-		return fmt.Errorf("unknown -gateway-authority %q (dev; store-backed pending durable grant rows)", c.AuthorityMode)
+		return fmt.Errorf("unknown -gateway-authority %q (dev; store-backed resolves journaled grant records)", c.AuthorityMode)
 	}
-	if c.LedgerDir == "" {
-		return errors.New("-gateway-authority dev requires -gateway-ledger-dir (effects fail closed without a durable send ledger)")
-	}
+	// -gateway-ledger-identity is a property of the installed ledger; the dev
+	// gate above already required -gateway-ledger-dir, so no separate check is
+	// reachable — an identity without a ledger is caught by the authority-mode
+	// rules first.
 	return nil
 }
 
 // ComposeGateway installs the F10 composition from cfg. It returns (nil, nil)
-// when no gateway composition is requested. In dev mode it validates the
-// grants directory is readable (each grant id must resolve at open), prepares
-// the ledger directory, seeds and syncs the registry projection from the
-// roster file, and returns a Gateway whose pieces an adapter is constructed
-// with. store-backed and other unsupported modes fail closed with the reason.
-func ComposeGateway(ctx context.Context, cfg GatewayConfig, log *slog.Logger) (*Gateway, error) {
+// when no gateway composition is requested. st is the coordinator's store
+// handle: store-backed mode requires it (nil is refused there); dev mode
+// ignores it. Dev mode prepares the ledger directory and returns a Gateway
+// whose pieces an adapter is constructed with. In dev mode the authority reads
+// operator grant files; in store-backed mode StoreAuthority resolves the
+// journaled grant/lease records the coordinator's issuance surface wrote.
+// Unknown or incoherent modes fail closed with the reason.
+func ComposeGateway(ctx context.Context, st *store.Store, cfg GatewayConfig, log *slog.Logger) (*Gateway, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
@@ -174,12 +216,29 @@ func ComposeGateway(ctx context.Context, cfg GatewayConfig, log *slog.Logger) (*
 		}
 	}
 	var auth halgw.GrantAuthority
-	if cfg.AuthorityMode == "dev" {
+	switch cfg.AuthorityMode {
+	case "dev":
 		da, err := NewDevAuthority(cfg.GrantsDir, reg, cfg.Now)
 		if err != nil {
 			return nil, err
 		}
 		auth = da
+	case "store-backed":
+		da, err := NewStoreAuthority(st, reg, cfg.Now)
+		if err != nil {
+			return nil, err
+		}
+		auth = da
+	}
+	// FNDW8-02: prove the single-projection rule (FNDW7-02) on the
+	// composition's own wiring — the authority declares the registry store it
+	// reads observed generations from (DevAuthority implements
+	// ProjectionBacked), and that store must BE the projection the adapter
+	// syncs and gates on. A future worker-adapter install that hands the
+	// adapter a different store fails here, loudly, instead of producing
+	// spurious stale-generation refusals.
+	if err := halgw.RequireSingleProjection(reg, auth); err != nil {
+		return nil, fmt.Errorf("gateway composition: %w", err)
 	}
 	// The ledger directory is prepared here so a boot with the flag set but an
 	// unusable directory fails before any effect could be attempted. The
@@ -354,4 +413,12 @@ func (a *DevAuthority) Lease(_ context.Context, leaseID string) (uint64, uint64,
 	return 0, 0, false, fmt.Errorf("fabricd: dev grant authority holds no lease state for %q (F10 lease authority OPEN)", leaseID)
 }
 
+// RegistryStore implements halgw.ProjectionBacked (FNDW8-02): it declares the
+// registry projection this authority reads observed generations from, so
+// halgw.RequireSingleProjection can prove the composition's authority and the
+// adapter gate on one store. A DevAuthority is always constructed over exactly
+// one registry store.
+func (a *DevAuthority) RegistryStore() *registry.Store { return a.reg }
+
 var _ halgw.GrantAuthority = (*DevAuthority)(nil)
+var _ halgw.ProjectionBacked = (*DevAuthority)(nil)
