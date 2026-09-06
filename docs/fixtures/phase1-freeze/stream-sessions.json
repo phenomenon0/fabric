@@ -3,7 +3,7 @@
   "contract_schema": "fabric.contracts/v0.1",
   "evidence": "draft-mock-only",
   "family": "stream-sessions",
-  "purpose": "StreamSession documents: dedicated data-plane session with bounded buffers; persistence is a separate right requiring its own storage binding.",
+  "purpose": "StreamSession documents (Phase-6 camera/stream session wave): dedicated data-plane lanes with bounded buffers/backpressure, camera view-vs-record separation, bounded recording with an independent stop watchdog, command-expiry-as-start-deadline only, on-node inference consumers (journey 7A seed), generation replacement invalidation, truthful failure/finalization and cleanup semantics (CT24/CT25).",
   "vocabulary": {
     "stream-session": {
       "doc_fields": {
@@ -14,11 +14,19 @@
         "source_generation": "observed generation of the source",
         "capture_lease_id": "capture lease covering the source",
         "format": "{media, encoding, channels?, sample_rate_hz?}",
-        "transport": "dedicated data-plane transport {profile_id, endpoint_ref, credential_ref}",
-        "consumers": "authorized consumers {consumer_id, binding_id, principal_id, purpose, grant_ids[], lease_id?, storage_binding_id?, persist_limits?}",
+        "transport": "dedicated data-plane transport {profile_id, endpoint_ref, credential_ref, lane?}; lane defaults to dedicated, 'pooled' is invalid (CT24)",
+        "consumers": "authorized consumers {consumer_id, binding_id, principal_id, purpose, grant_ids[], lease_id?, storage_binding_id?, persist_limits?, execution_host_id?, compute_reservation_ref?, implied_rights[]?, failure_policy?}; failure_policy {release_holds, claim_observation} must release holds and invent no observation",
         "buffering": "{max_frames, max_bytes, max_age_ms, overflow}",
         "expires_at_ms": "session expiry",
-        "state": "prepared | opening | active | closing | closed | disconnected | uncertain"
+        "state": "prepared | opening | active | closing | closed | disconnected | uncertain",
+        "current_source_generation": "registry generation rechecked mid-session; must equal source_generation or the session is invalidated (CT24/CT02)",
+        "source_host_id": "execution host that hosts the source entity; on-node inference consumers must run there (journey 7A seed)",
+        "granted_operations": "session-scoped granted operation tokens (subset of OPERATIONS); persist requires 'persist' (CT25)",
+        "requester_principal_id": "principal of the requesting agent (watchdog independence checks)",
+        "recording_watchdog": "independent stop watchdog {watchdog_id, owner_principal_id}; owner must differ from the requester (CT25/F05)",
+        "command_expiry_ms": "TimeMS deadline that limits when recording may START; never a stop timer (CT25)",
+        "command_expiry_is_stop_timer": "must never be true: command expiry is not a stop timer (CT25)",
+        "finalization": "{stop_observed, artifact_ref?, artifact_digest?, deleted_after_finalize?}; a stopped recording needs finalized artifact evidence (CT25/F07)"
       }
     }
   },
@@ -36,16 +44,45 @@
         "source_entity_id": "mic-B",
         "source_generation": "mock-g1",
         "capture_lease_id": "lease-mic-b",
-        "format": {"media": "audio", "encoding": "opus-mock", "channels": 2, "sample_rate_hz": 48000},
-        "transport": {"profile_id": "mock-fanout-transport-v1", "endpoint_ref": "ep://mic-B/stream",
-                      "credential_ref": "cred://session-1"},
+        "format": {
+          "media": "audio",
+          "encoding": "opus-mock",
+          "channels": 2,
+          "sample_rate_hz": 48000
+        },
+        "transport": {
+          "profile_id": "mock-fanout-transport-v1",
+          "endpoint_ref": "ep://mic-B/stream",
+          "credential_ref": "cred://session-1"
+        },
         "consumers": [
-          {"consumer_id": "job-transcribe", "binding_id": "bind-transcribe", "principal_id": "principal-job-1",
-           "purpose": "infer", "grant_ids": ["grant-transcribe"], "lease_id": "lease-transcribe"},
-          {"consumer_id": "job-meter", "binding_id": "bind-meter", "principal_id": "principal-job-2",
-           "purpose": "view", "grant_ids": ["grant-meter"], "lease_id": "lease-meter"}
+          {
+            "consumer_id": "job-transcribe",
+            "binding_id": "bind-transcribe",
+            "principal_id": "principal-job-1",
+            "purpose": "infer",
+            "grant_ids": [
+              "grant-transcribe"
+            ],
+            "lease_id": "lease-transcribe"
+          },
+          {
+            "consumer_id": "job-meter",
+            "binding_id": "bind-meter",
+            "principal_id": "principal-job-2",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-meter"
+            ],
+            "lease_id": "lease-meter"
+          }
         ],
-        "buffering": {"max_frames": 64, "max_bytes": 1048576, "max_age_ms": 1000, "overflow": "drop_oldest"},
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 1048576,
+          "max_age_ms": 1000,
+          "overflow": "drop_oldest"
+        },
         "expires_at_ms": 1757003600000,
         "state": "active"
       }
@@ -64,16 +101,724 @@
         "source_entity_id": "mic-B",
         "source_generation": "mock-g1",
         "capture_lease_id": "lease-mic-b",
-        "format": {"media": "audio", "encoding": "opus-mock", "channels": 2, "sample_rate_hz": 48000},
-        "transport": {"profile_id": "mock-fanout-transport-v1", "endpoint_ref": "ep://mic-B/stream",
-                      "credential_ref": "cred://session-2"},
+        "format": {
+          "media": "audio",
+          "encoding": "opus-mock",
+          "channels": 2,
+          "sample_rate_hz": 48000
+        },
+        "transport": {
+          "profile_id": "mock-fanout-transport-v1",
+          "endpoint_ref": "ep://mic-B/stream",
+          "credential_ref": "cred://session-2"
+        },
         "consumers": [
-          {"consumer_id": "job-record", "binding_id": "bind-record", "principal_id": "principal-record-1",
-           "purpose": "persist", "grant_ids": ["grant-view-only"], "lease_id": "lease-record"}
+          {
+            "consumer_id": "job-record",
+            "binding_id": "bind-record",
+            "principal_id": "principal-record-1",
+            "purpose": "persist",
+            "grant_ids": [
+              "grant-view-only"
+            ],
+            "lease_id": "lease-record"
+          }
         ],
-        "buffering": {"max_frames": 64, "max_bytes": 1048576, "max_age_ms": 1000, "overflow": "reject_consumer"},
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 1048576,
+          "max_age_ms": 1000,
+          "overflow": "reject_consumer"
+        },
         "expires_at_ms": 1757003600000,
         "state": "opening"
+      }
+    },
+    {
+      "fixture_id": "ss-valid-camera-view-no-record",
+      "kind": "stream-session",
+      "expect": "valid",
+      "mock": true,
+      "reason": "Opening and viewing a camera stream never records; no persist consumer or storage binding exists (CT25)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-view-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-view1",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-view1",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "current_source_generation": "mock-g1",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-viewer",
+            "binding_id": "bind-view",
+            "principal_id": "principal-observe-1",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-view-cam"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-valid-camera-bounded-recording",
+      "kind": "stream-session",
+      "expect": "valid",
+      "mock": true,
+      "reason": "Bounded recording: persist grant, duration+storage limits, an enforcer-owned stop watchdog independent of the requester, start-only command expiry, and finalized-artifact evidence with delete-after-finalize (CT25/F05)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-record-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-rec1",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-rec1",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume",
+          "persist"
+        ],
+        "requester_principal_id": "principal-7a-1",
+        "recording_watchdog": {
+          "watchdog_id": "watchdog-node-x-1",
+          "owner_principal_id": "enforcer-node-x-1"
+        },
+        "command_expiry_ms": 1757000600000,
+        "finalization": {
+          "stop_observed": true,
+          "artifact_ref": "artifact://rec1/final.mp4",
+          "artifact_digest": "sha256:d4d85911089daf8e18dadab42a4ddc951241d6207ac0b7d80806ba3287d5ed27",
+          "deleted_after_finalize": true
+        },
+        "consumers": [
+          {
+            "consumer_id": "job-record",
+            "binding_id": "bind-record",
+            "principal_id": "principal-7a-1",
+            "purpose": "persist",
+            "grant_ids": [
+              "grant-record-cam"
+            ],
+            "lease_id": "lease-record-cam",
+            "storage_binding_id": "storage-node-x-1",
+            "persist_limits": {
+              "max_duration_ms": 600000,
+              "retention_ms": 86400000,
+              "storage_resource_id": "store-node-x-1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-record-without-persist-grant",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "persist-without-grant",
+      "mock": true,
+      "reason": "Recording requested while the session grant set lacks the persist operation: opening/viewing/inference never records (CT25)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-record-bad-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad1",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-bad1",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume"
+        ],
+        "requester_principal_id": "principal-7a-1",
+        "recording_watchdog": {
+          "watchdog_id": "watchdog-node-x-1",
+          "owner_principal_id": "enforcer-node-x-1"
+        },
+        "consumers": [
+          {
+            "consumer_id": "job-record",
+            "binding_id": "bind-record",
+            "principal_id": "principal-7a-1",
+            "purpose": "persist",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-record-cam",
+            "storage_binding_id": "storage-node-x-1",
+            "persist_limits": {
+              "max_duration_ms": 600000,
+              "retention_ms": 86400000,
+              "storage_resource_id": "store-node-x-1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-command-expiry-as-stop-timer",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "expiry-as-stop-timer",
+      "mock": true,
+      "reason": "Command expiry limits when recording may start; treating it as the recording stop timer is invalid (CT25)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-expiry-bad-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad2",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-bad2",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume",
+          "persist"
+        ],
+        "requester_principal_id": "principal-7a-1",
+        "recording_watchdog": {
+          "watchdog_id": "watchdog-node-x-1",
+          "owner_principal_id": "enforcer-node-x-1"
+        },
+        "command_expiry_ms": 1757000600000,
+        "command_expiry_is_stop_timer": true,
+        "consumers": [
+          {
+            "consumer_id": "job-record",
+            "binding_id": "bind-record",
+            "principal_id": "principal-7a-1",
+            "purpose": "persist",
+            "grant_ids": [
+              "grant-record-cam"
+            ],
+            "lease_id": "lease-record-cam",
+            "storage_binding_id": "storage-node-x-1",
+            "persist_limits": {
+              "max_duration_ms": 600000,
+              "retention_ms": 86400000,
+              "storage_resource_id": "store-node-x-1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-valid-camera-dedicated-backpressure",
+      "kind": "stream-session",
+      "expect": "valid",
+      "mock": true,
+      "reason": "Dedicated data-plane lane with bounded buffers and reject_consumer backpressure; no pooled request/reply lane (CT24)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-back-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-back1",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-back1",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 16,
+          "max_bytes": 524288,
+          "max_age_ms": 500,
+          "overflow": "reject_consumer"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-viewer",
+            "binding_id": "bind-view",
+            "principal_id": "principal-observe-1",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-view-cam"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-valid-camera-slow-consumer-bounded",
+      "kind": "stream-session",
+      "expect": "valid",
+      "mock": true,
+      "reason": "A slow consumer is bounded by buffering policy and, on failure, releases holds and reports no invented observation (CT24/CT23/F07)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-slow-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-slow1",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-slow1",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 8,
+          "max_bytes": 262144,
+          "max_age_ms": 400,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-slow",
+            "binding_id": "bind-slow",
+            "principal_id": "principal-observe-2",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-slow",
+            "failure_policy": {
+              "release_holds": true,
+              "claim_observation": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-consumer-failure-unsafe",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "consumer-failure-unsafe",
+      "mock": true,
+      "reason": "A consumer failure that leaks its holds and reports an invented observation is unsafe cleanup (CT23/CT24/F07)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-fail-bad-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad3",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-bad3",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-bad",
+            "binding_id": "bind-bad",
+            "principal_id": "principal-observe-2",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-bad",
+            "failure_policy": {
+              "release_holds": false,
+              "claim_observation": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-stream-on-pooled-lane",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "pooled-lane-stream",
+      "mock": true,
+      "reason": "A media stream must never ride a pooled request/reply lane; it needs a dedicated session transport (CT24)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-pooled-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad4",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-pooled-rpc",
+          "endpoint_ref": "ep://node-x.cam/call",
+          "credential_ref": "cred://session-bad4",
+          "lane": "pooled"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-viewer",
+            "binding_id": "bind-view",
+            "principal_id": "principal-observe-1",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-view-cam"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-source-generation-replaced",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "stale-source-generation",
+      "mock": true,
+      "reason": "The camera generation was replaced mid-stream; the session's source generation is stale and access is refused (CT24/CT02)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-replaced-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad5",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-bad5",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "current_source_generation": "mock-g2",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-viewer",
+            "binding_id": "bind-view",
+            "principal_id": "principal-observe-1",
+            "purpose": "view",
+            "grant_ids": [
+              "grant-view-cam"
+            ],
+            "lease_id": "lease-view-cam"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-valid-inference-on-source-node",
+      "kind": "stream-session",
+      "expect": "valid",
+      "mock": true,
+      "reason": "Journey-7A seed: the camera feed is consumed by an on-node inference job bound to the source node/generation with its compute reservation; no extra rights implied (CT25)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-infer-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-inf1",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-inf1",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 32,
+          "max_bytes": 1048576,
+          "max_age_ms": 1000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "source_host_id": "node-x",
+        "current_source_generation": "mock-g1",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-infer-7a",
+            "binding_id": "bind-infer-consumer",
+            "principal_id": "principal-7a-1",
+            "purpose": "infer",
+            "grant_ids": [
+              "grant-infer-7a"
+            ],
+            "lease_id": "lease-infer-7a",
+            "execution_host_id": "node-x",
+            "compute_reservation_ref": "lease-compute-7a"
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-inference-implies-export",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "inference-implies-export",
+      "mock": true,
+      "reason": "A local inference grant alone must not imply raw-feed export or storage; those are separate graph edges and grants (CT05/CT25)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-infer-bad-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad6",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-bad6",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "source_host_id": "node-x",
+        "granted_operations": [
+          "consume"
+        ],
+        "consumers": [
+          {
+            "consumer_id": "job-infer-7a",
+            "binding_id": "bind-infer-consumer",
+            "principal_id": "principal-7a-1",
+            "purpose": "infer",
+            "grant_ids": [
+              "grant-infer-7a"
+            ],
+            "lease_id": "lease-infer-7a",
+            "execution_host_id": "node-x",
+            "compute_reservation_ref": "lease-compute-7a",
+            "implied_rights": [
+              "raw_export",
+              "persist"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "fixture_id": "ss-invalid-recording-no-finalized-evidence",
+      "kind": "stream-session",
+      "expect": "invalid",
+      "reason_code": "missing-finalized-artifact-evidence",
+      "mock": true,
+      "reason": "The recording reports a stop but produces no finalized artifact evidence; stopped state without finalized output stays unproven (CT25/F07)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ss-cam-finalize-bad-1",
+        "source_binding_id": "bind-cam-source",
+        "source_entity_id": "node-x.cam",
+        "source_generation": "mock-g1",
+        "capture_lease_id": "lease-cam-bad7",
+        "format": {
+          "media": "video",
+          "encoding": "raw-rgb-mock",
+          "width_px": 1280,
+          "height_px": 720
+        },
+        "transport": {
+          "profile_id": "mock-cam-stream-v1",
+          "endpoint_ref": "ep://node-x.cam/stream",
+          "credential_ref": "cred://session-bad7",
+          "lane": "dedicated"
+        },
+        "buffering": {
+          "max_frames": 64,
+          "max_bytes": 2097152,
+          "max_age_ms": 2000,
+          "overflow": "drop_oldest"
+        },
+        "expires_at_ms": 1757003600000,
+        "state": "active",
+        "granted_operations": [
+          "consume",
+          "persist"
+        ],
+        "requester_principal_id": "principal-7a-1",
+        "recording_watchdog": {
+          "watchdog_id": "watchdog-node-x-1",
+          "owner_principal_id": "enforcer-node-x-1"
+        },
+        "finalization": {
+          "stop_observed": true
+        },
+        "consumers": [
+          {
+            "consumer_id": "job-record",
+            "binding_id": "bind-record",
+            "principal_id": "principal-7a-1",
+            "purpose": "persist",
+            "grant_ids": [
+              "grant-record-cam"
+            ],
+            "lease_id": "lease-record-cam",
+            "storage_binding_id": "storage-node-x-1",
+            "persist_limits": {
+              "max_duration_ms": 600000,
+              "retention_ms": 86400000,
+              "storage_resource_id": "store-node-x-1"
+            }
+          }
+        ]
       }
     }
   ]

@@ -63,7 +63,10 @@
         "session_id": "ds-mac-ipad-1",
         "destination_id": "tv-branch",
         "transport_profile_id": "mock-airplay-v1",
-        "backend_status": {"code": 0, "label": "acked"}
+        "backend_status": {
+          "code": 0,
+          "label": "acked"
+        }
       }
     },
     {
@@ -87,7 +90,9 @@
         "binding_id": "bind-infer",
         "execution_host_id": "node-x",
         "runtime_id": "mock-infer-v1",
-        "output_artifact_refs": ["artifact://7a-infer/out-1"]
+        "output_artifact_refs": [
+          "artifact://7a-infer/out-1"
+        ]
       }
     },
     {
@@ -208,6 +213,53 @@
         "claim": "rendered_frame",
         "method": "screen-capture-observer",
         "observer_principal_id": "principal-observer-3"
+      }
+    },
+    {
+      "fixture_id": "rc-valid-cleanup-unknown-camera-unplug",
+      "kind": "receipt",
+      "expect": "valid",
+      "mock": true,
+      "reason": "Camera unplug mid-view: cleanup outcome stays unknown; uncertainty is preserved, never reported as released (CT24/CT26)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "receipt_id": "rc-cleanup-unknown-1",
+        "kind": "cleanup",
+        "status": "unknown",
+        "entity_id": "node-x.cam",
+        "observed_generation": "mock-g1",
+        "producer_entity_id": "node-x.enforcer",
+        "observed_at_ms": 1757000170000,
+        "received_at_ms": 1757000170100,
+        "session_id": "ss-cam-view-1",
+        "binding_id": "bind-cam-source",
+        "residual_effect": "unknown",
+        "authority_term": 1,
+        "resource_epoch": 1
+      }
+    },
+    {
+      "fixture_id": "rc-valid-cleanup-stopped-camera-close",
+      "kind": "receipt",
+      "expect": "valid",
+      "mock": true,
+      "reason": "Session close produces a truthful cleanup receipt: stop confirmed with cleared residual effect before release (CT24)",
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "receipt_id": "rc-cleanup-stopped-1",
+        "kind": "cleanup",
+        "status": "stopped",
+        "entity_id": "node-x.cam",
+        "observed_generation": "mock-g1",
+        "producer_entity_id": "node-x.enforcer",
+        "observed_at_ms": 1757000180000,
+        "received_at_ms": 1757000180100,
+        "session_id": "ss-cam-view-1",
+        "binding_id": "bind-cam-source",
+        "stopped_at_ms": 1757000179500,
+        "residual_effect": "cleared",
+        "authority_term": 1,
+        "resource_epoch": 1
       }
     }
   ]

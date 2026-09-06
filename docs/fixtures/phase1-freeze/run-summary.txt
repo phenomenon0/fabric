@@ -1,11 +1,13 @@
-Phase-1 freeze fixture pack: executable acceptance check - run evidence (wave-2/FND-03 scenario wave)
+Phase-1 freeze fixture pack: executable acceptance check - run evidence (wave-3/Phase-6 camera + stream sessions)
 Command: python3 scripts/phase1_freeze_fixture_check.py
 
 Scope notes for this run:
- - mock:true / measured:false discipline enforced across all 93 fixtures; node profiles and transport routes carry measured:false; QoS objects carry measured:false.
- - Wave-2 CT additions now encoded: CT22 expiry-during-partition (valid cl-valid-ct22-expiry-during-partition + invalid cl-invalid-ct22-resume-without-regrant) with declared stop bound max_stop_ms <= 5000 (operator D8, deployment-limits.md) enforced on state_after stop_elapsed_ms and buffered_media accounted metadata; CT19 whole-surface-exclusive (D5) via peer holds (valid cl-valid-ct19-sequential-owner + invalid cl-invalid-ct19-second-owner-during-lease); CT11 crash/renewal reconciliation (cl-valid-ct11-activation-crash-reconcile, cl-valid-ct11-renewal-crash-partial); CT14 locality-vs-remote-capacity negative (job-invalid-ct14-remote-capacity-locality: remote host advertises runtime+capacity, hard source_host locality forbids); CT03 two-vendor profiles (vendor_id/model on every profile, family-level check requires both vendor labels, cross-vendor relationships fixture fp-valid-cross-vendor-relations).
- - New reason codes raised by fixtures: resume-after-partition-without-grant, second-owner-during-active-lease (both mapped in ct-mapping.md; 44 codes mapped total).
- - Reason-code to CT/F-gate mapping incl. wave-2 rows and appendix honesty notes: docs/fixtures/phase1-freeze/ct-mapping.md.
+ - mock:true / measured:false discipline across all 107 fixtures; checker remains pure-stdlib, deterministic, no network.
+ - Phase-6 additions: stream-sessions.json grew 2 -> 14 fixtures and receipts.json 7 -> 9.
+   Camera/stream lifecycle (CT24/CT25): view-without-record valid; record-without-persist-grant invalid (persist-without-grant); bounded recording with duration+storage limits and an enforcer-owned stop watchdog independent of the requester valid; command expiry as a stop timer invalid (expiry-as-stop-timer); pooled request/reply lane invalid (pooled-lane-stream); bounded buffering/backpressure and slow-consumer cleanup valid; consumer failure leaking holds or inventing observation invalid (consumer-failure-unsafe); camera unplug mid-view -> unknown cleanup outcome preserved and session close -> truthful cleanup receipt (valid).
+   Generation replacement mid-stream invalidates the session (stale-source-generation). On-node inference consumer bound to source node/generation + compute reservation valid (journey 7A seed); inference grant implying raw export/persist invalid (inference-implies-export). Recording finalization: stop observed + finalized artifact + delete-after-finalize valid; stop without finalized-artifact evidence invalid (missing-finalized-artifact-evidence).
+ - New checker fields/rules: transport.lane (dedicated default), granted_operations, requester_principal_id, recording_watchdog (owner != requester), command_expiry_ms/command_expiry_is_stop_timer, finalization, current_source_generation, source_host_id, per-consumer execution_host_id/compute_reservation_ref/implied_rights/failure_policy; vocab updated in stream-sessions.json; watchdog-not-independent stays a validated-but-unused code (noted in ct-mapping appendix).
+ - ct-mapping.md updated: 50 reason codes mapped (6 new rows -> CT24/CT25/CT05/F05/F07) plus wave-3 valid-coverage table; appendix updated.
 
 Checker output:
 PASS actions.json             act-valid-mic-b-capture              kind=action           expect=valid reason='Digest covers the whole body; endpoint/method authorized; expiry still open at admission'
@@ -99,8 +101,22 @@ PASS receipts.json            rc-valid-observation-unknown         kind=receipt 
 PASS receipts.json            rc-valid-cleanup-released            kind=receipt          expect=valid reason='Cleanup receipt confirms fenced stop and release with residual effect; release evidence enables safe reuse'
 PASS receipts.json            rc-invalid-transport-ack-as-observation kind=receipt          expect=invalid reason='A transport ACK cannot serve as the method of an observed-output claim (CT26)'
 PASS receipts.json            rc-invalid-observation-without-provenance kind=receipt          expect=invalid reason='An observed claim requires a named observation provenance; otherwise the outcome stays unknown (F07/CT26)'
+PASS receipts.json            rc-valid-cleanup-unknown-camera-unplug kind=receipt          expect=valid reason='Camera unplug mid-view: cleanup outcome stays unknown; uncertainty is preserved, never reported as released (CT24/CT26)'
+PASS receipts.json            rc-valid-cleanup-stopped-camera-close kind=receipt          expect=valid reason='Session close produces a truthful cleanup receipt: stop confirmed with cleared residual effect before release (CT24)'
 PASS stream-sessions.json     ss-valid-mic-b-fanout                kind=stream-session   expect=valid reason='Exclusive mic-B capture fanned out to two independently authorized non-persist consumers with bounded buffers'
 PASS stream-sessions.json     ss-invalid-persist-without-storage-binding kind=stream-session   expect=invalid reason='A persistence consumer has no storage binding; recording/archival is a separate grant with its own storage contract (CT25)'
-summary: 93 fixtures checked; 93 PASS, 0 FAIL (valid=44 invalid=49); files=10
+PASS stream-sessions.json     ss-valid-camera-view-no-record       kind=stream-session   expect=valid reason='Opening and viewing a camera stream never records; no persist consumer or storage binding exists (CT25)'
+PASS stream-sessions.json     ss-valid-camera-bounded-recording    kind=stream-session   expect=valid reason='Bounded recording: persist grant, duration+storage limits, an enforcer-owned stop watchdog independent of the requester, start-only command expiry, and finalized-artifact evidence with delete-after-finalize (CT25/F05)'
+PASS stream-sessions.json     ss-invalid-record-without-persist-grant kind=stream-session   expect=invalid reason='Recording requested while the session grant set lacks the persist operation: opening/viewing/inference never records (CT25)'
+PASS stream-sessions.json     ss-invalid-command-expiry-as-stop-timer kind=stream-session   expect=invalid reason='Command expiry limits when recording may start; treating it as the recording stop timer is invalid (CT25)'
+PASS stream-sessions.json     ss-valid-camera-dedicated-backpressure kind=stream-session   expect=valid reason='Dedicated data-plane lane with bounded buffers and reject_consumer backpressure; no pooled request/reply lane (CT24)'
+PASS stream-sessions.json     ss-valid-camera-slow-consumer-bounded kind=stream-session   expect=valid reason='A slow consumer is bounded by buffering policy and, on failure, releases holds and reports no invented observation (CT24/CT23/F07)'
+PASS stream-sessions.json     ss-invalid-consumer-failure-unsafe   kind=stream-session   expect=invalid reason='A consumer failure that leaks its holds and reports an invented observation is unsafe cleanup (CT23/CT24/F07)'
+PASS stream-sessions.json     ss-invalid-stream-on-pooled-lane     kind=stream-session   expect=invalid reason='A media stream must never ride a pooled request/reply lane; it needs a dedicated session transport (CT24)'
+PASS stream-sessions.json     ss-invalid-source-generation-replaced kind=stream-session   expect=invalid reason="The camera generation was replaced mid-stream; the session's source generation is stale and access is refused (CT24/CT02)"
+PASS stream-sessions.json     ss-valid-inference-on-source-node    kind=stream-session   expect=valid reason='Journey-7A seed: the camera feed is consumed by an on-node inference job bound to the source node/generation with its compute reservation; no extra rights implied (CT25)'
+PASS stream-sessions.json     ss-invalid-inference-implies-export  kind=stream-session   expect=invalid reason='A local inference grant alone must not imply raw-feed export or storage; those are separate graph edges and grants (CT05/CT25)'
+PASS stream-sessions.json     ss-invalid-recording-no-finalized-evidence kind=stream-session   expect=invalid reason='The recording reports a stop but produces no finalized artifact evidence; stopped state without finalized output stays unproven (CT25/F07)'
+summary: 107 fixtures checked; 107 PASS, 0 FAIL (valid=51 invalid=56); files=10
 Exit code: 0
-Timestamp (UTC): 2026-09-05T04:40:29Z
+Timestamp (UTC): 2026-09-06T09:28:25Z

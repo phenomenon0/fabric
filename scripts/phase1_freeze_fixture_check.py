@@ -194,16 +194,35 @@ display-session:
 
 stream-session:
   schema_version session_id source_binding_id source_entity_id
-  source_generation capture_lease_id format transport consumers[] buffering
-  expires_at_ms state
+  source_generation current_source_generation? source_host_id?
+  capture_lease_id format transport consumers[] buffering granted_operations[]?
+  requester_principal_id? recording_watchdog? command_expiry_ms?
+  command_expiry_is_stop_timer? finalization? expires_at_ms state
   format {media encoding channels? sample_rate_hz?}
+  transport {profile_id endpoint_ref credential_ref lane?} - lane defaults to
+            dedicated; "pooled" is invalid (pooled-lane-stream, CT24)
   consumer {consumer_id binding_id principal_id purpose grant_ids[]?
-            lease_id? storage_binding_id? persist_limits?}
+            lease_id? storage_binding_id? persist_limits? execution_host_id?
+            compute_reservation_ref? implied_rights[]? failure_policy?}
   purpose in view|infer|broadcast|persist; buffering {max_frames max_bytes
   max_age_ms overflow} overflow in drop_oldest|reject_consumer|stop_session
-  rules: persist consumer requires storage_binding_id and persist_limits
-         (persist-without-storage-binding, persist-without-limits); overflow
-         token check.
+  recording_watchdog {watchdog_id owner_principal_id} independent of requester
+  finalization {stop_observed artifact_ref? artifact_digest?
+                deleted_after_finalize?}
+  rules: persist consumer requires storage_binding_id, persist_limits and a
+         declared 'persist' in granted_operations when that list is present
+         (persist-without-storage-binding, persist-without-limits,
+         persist-without-grant); media streams require a dedicated lane
+         (pooled-lane-stream); infer consumers on a declared source_host_id
+         must run on that host with a compute reservation and must not imply
+         extra rights (wrong-node-execution, inference-implies-export);
+         consumer failure_policy must release holds and invent no observation
+         (consumer-failure-unsafe); recording_watchdog owner must differ from
+         the requester (watchdog-not-independent); command expiry is never a
+         stop timer (expiry-as-stop-timer); a stopped recording needs
+         finalized-artifact evidence (missing-finalized-artifact-evidence);
+         source generation replacement mid-session is refused
+         (stale-source-generation); overflow token check.
 
 action:
   schema_version action_id task_id attempt_id principal_id
@@ -470,6 +489,9 @@ REASON_CODES = (
     "region-invalid", "missing-graph-node",
     # stream-session
     "persist-without-storage-binding", "persist-without-limits",
+    "persist-without-grant", "expiry-as-stop-timer", "pooled-lane-stream",
+    "consumer-failure-unsafe", "inference-implies-export",
+    "missing-finalized-artifact-evidence", "watchdog-not-independent",
     "invalid-overflow-token", "unknown-consumer-purpose",
     # action
     "digest-body-mismatch", "action-expired", "wrong-endpoint-method",
@@ -541,7 +563,10 @@ DOC_FIELDS = {
         "state"),
     "stream-session": COMMON_DOC + (
         "session_id", "source_binding_id", "source_entity_id", "source_generation",
-        "capture_lease_id", "format", "transport", "consumers", "buffering",
+        "current_source_generation", "source_host_id", "capture_lease_id",
+        "format", "transport", "consumers", "buffering",
+        "granted_operations", "requester_principal_id", "recording_watchdog",
+        "command_expiry_ms", "command_expiry_is_stop_timer", "finalization",
         "expires_at_ms", "state"),
     "action": COMMON_DOC + (
         "action_id", "task_id", "attempt_id", "principal_id",
@@ -1250,6 +1275,23 @@ def validate_stream_session(doc):
                   "source_generation", "capture_lease_id"):
         guard("invalid-field", is_id(doc.get(field)), field)
     _check_media_format(doc.get("format"))
+    # Phase-6: a media stream never rides a pooled request/reply lane
+    # (contracts-v0.1 §6; CT24). lane defaults to "dedicated" when absent.
+    transport = doc.get("transport") or {}
+    guard("invalid-field", isinstance(transport, dict), "transport")
+    if "lane" in transport:
+        guard("invalid-field", transport["lane"] in ("dedicated", "pooled"),
+              "transport.lane")
+        guard("pooled-lane-stream", transport["lane"] != "pooled",
+              "streams require a dedicated data-plane lane")
+    # Session-scoped granted operations (consume/persist/... declared for this
+    # session) used to check recording/permission separation (CT25).
+    granted_operations = doc.get("granted_operations")
+    if granted_operations is not None:
+        guard("invalid-field", isinstance(granted_operations, list)
+              and granted_operations
+              and all(o in OPERATIONS for o in granted_operations)
+              and unique_strings(granted_operations), "granted_operations")
     buffering = doc.get("buffering") or {}
     guard("missing-field", "max_frames" in buffering and "max_bytes" in buffering
           and "max_age_ms" in buffering and "overflow" in buffering, "buffering")
@@ -1275,6 +1317,86 @@ def validate_stream_session(doc):
                   and is_duration_ms(consumer["persist_limits"].get("retention_ms"))
                   and is_id(consumer["persist_limits"].get("storage_resource_id")),
                   "persist needs limits and storage resource")
+            if granted_operations is not None:
+                guard("persist-without-grant", "persist" in granted_operations,
+                      "recording requires a persist grant (CT25)")
+        elif purpose == "infer":
+            # Journey-7A seed: an on-node inference consumer (declared by the
+            # presence of source_host_id) binds to the source node and
+            # generation with its compute reservation. Fan-out inference
+            # consumers without a source_host_id (mic fan-out, remote jobs) are
+            # not bound by node locality here.
+            if doc.get("source_host_id") is not None:
+                guard("invalid-field", is_id(doc.get("source_host_id")),
+                      "source_host_id")
+                guard("invalid-field",
+                      is_id(consumer.get("execution_host_id"))
+                      and is_id(consumer.get("compute_reservation_ref")),
+                      "infer consumer needs execution host + compute reservation")
+                guard("wrong-node-execution",
+                      consumer.get("execution_host_id") == doc.get("source_host_id"),
+                      "inference must run on the source node (journey 7A)")
+            implied = consumer.get("implied_rights") or []
+            guard("inference-implies-export", not implied,
+                  "inference alone implies no raw export/broadcast/persist")
+            guard("invalid-field",
+                  isinstance(implied, list)
+                  and all(o in OPERATIONS for o in implied), "implied_rights")
+        # Bounded slow-consumer behavior with truthful failure cleanup
+        # (contracts-v0.1 §6; CT24/CT23/F07).
+        failure_policy = consumer.get("failure_policy")
+        if failure_policy is not None:
+            guard("invalid-field", isinstance(failure_policy, dict)
+                  and isinstance(failure_policy.get("release_holds"), bool)
+                  and isinstance(failure_policy.get("claim_observation"), bool),
+                  "consumer failure_policy")
+            guard("consumer-failure-unsafe",
+                  failure_policy.get("release_holds") is True
+                  and failure_policy.get("claim_observation") is not True,
+                  "consumer failure must release holds and invent no observation")
+    # Recording watchdog independence (CT25/F05): the stop watchdog is owned by
+    # an enforcer, never by the requesting agent.
+    if doc.get("recording_watchdog") is not None:
+        watchdog = doc["recording_watchdog"]
+        guard("invalid-field", isinstance(watchdog, dict)
+              and is_id(watchdog.get("watchdog_id"))
+              and is_id(watchdog.get("owner_principal_id")),
+              "recording_watchdog")
+        guard("missing-field", is_id(doc.get("requester_principal_id")),
+              "requester_principal_id needed with a watchdog")
+        guard("watchdog-not-independent",
+              watchdog.get("owner_principal_id") != doc.get("requester_principal_id"),
+              "stop watchdog must not be owned by the requesting agent")
+    # Command expiry limits when recording may START; it is never a stop timer.
+    if doc.get("command_expiry_ms") is not None:
+        guard("invalid-field", is_time_ms(doc.get("command_expiry_ms")),
+              "command_expiry_ms")
+    guard("expiry-as-stop-timer",
+          doc.get("command_expiry_is_stop_timer") is not True,
+          "command expiry is not a stop timer (CT25)")
+    if doc.get("command_expiry_is_stop_timer") is not None:
+        guard("invalid-field", is_bool(doc.get("command_expiry_is_stop_timer")),
+              "command_expiry_is_stop_timer")
+    # Recording finalization: a stopped recording needs finalized-artifact
+    # evidence and deletion-after-finalize policy (CT25/F07).
+    finalization = doc.get("finalization")
+    if finalization is not None:
+        guard("invalid-field", isinstance(finalization, dict)
+              and isinstance(finalization.get("stop_observed"), bool),
+              "finalization")
+        if finalization.get("stop_observed") is True:
+            guard("missing-finalized-artifact-evidence",
+                  is_id(finalization.get("artifact_ref"))
+                  and is_digest(finalization.get("artifact_digest"))
+                  and isinstance(finalization.get("deleted_after_finalize"), bool),
+                  "stopped recording needs finalized artifact evidence")
+    # Generation replacement mid-stream invalidates the session (CT24/CT02).
+    if doc.get("current_source_generation") is not None:
+        guard("invalid-field", is_id(doc.get("current_source_generation")),
+              "current_source_generation")
+        guard("stale-source-generation",
+              doc.get("current_source_generation") == doc.get("source_generation"),
+              "source generation replaced mid-stream")
 
 
 def validate_action(doc):

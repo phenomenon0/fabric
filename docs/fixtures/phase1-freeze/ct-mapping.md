@@ -1,11 +1,10 @@
 # Phase-1 freeze pack — reason_code → CT/F-gate mapping
 
-Date: 2026-09-05 (wave-2/FND-03 additions: CT11/CT19/CT22 scenarios, CT14
-locality-vs-remote-capacity negative, CT03 two-vendor profiles). Scope:
+Date: 2026-09-05 (wave-3/Phase-6 camera+stream session scenarios added). Scope:
 executable acceptance fixture pack under
 `docs/fixtures/phase1-freeze/` and its checker
 `scripts/phase1_freeze_fixture_check.py`. This file maps **every `reason_code`
-used by an `expect: invalid` fixture in the pack** (44 codes as of wave-2) to
+used by an `expect: invalid` fixture in the pack** (50 codes as of wave-3) to
 the freeze-test obligations (CT01–CT30, contracts-v0.1.md §10) and open gates
 (F01–F10, contracts-v0.1.md §10; matrix [freeze-compliance-matrix.md]
 (../../phase1-freeze/freeze-compliance-matrix.md) §I) it exercises.
@@ -105,6 +104,28 @@ Wave-2 valid scenario fixtures (no reason code) add positive coverage:
 | fp-valid-cross-vendor-relations | CT03: relationship graph passes across vendor labels (vendor-A entity hosted/attached to vendor-B objects); family-level check requires both `mock-vendor-A` and `mock-vendor-B` labels |
 | job-invalid-ct14-remote-capacity-locality (invalid) | CT14 negative as mapped above |
 
+## Wave-3 additions (Phase-6 camera/stream session scenarios, 2026-09-05)
+
+| reason_code (fixtures exercising it) | CT obligation | Linkage |
+|---|---|---|
+| `persist-without-grant` (ss-invalid-record-without-persist-grant) | CT25 | direct: recording requested without a persist grant; opening/viewing/inference never records (grand-plan Phase 6; contracts-v0.1 §6) |
+| `expiry-as-stop-timer` (ss-invalid-command-expiry-as-stop-timer) | CT25 | direct: command expiry limits when recording may START and is never a stop timer |
+| `pooled-lane-stream` (ss-invalid-stream-on-pooled-lane) | CT24 | direct: media streams require a dedicated session/data-plane transport, never pooled request/reply lanes (contracts-v0.1 §6) |
+| `consumer-failure-unsafe` (ss-invalid-consumer-failure-unsafe) | CT24, CT23 | direct: consumer failure must release holds and invent no observation; supports F07 (observation claims) |
+| `stale-source-generation` stream variant (ss-invalid-source-generation-replaced) | CT24, CT02 | direct: source generation replaced mid-stream invalidates the session (see display-session row for the shared code) |
+| `inference-implies-export` (ss-invalid-inference-implies-export) | CT05, CT25 | direct: a local inference grant alone implies no raw-feed export/broadcast/storage; those are separate graph edges and grants |
+| `missing-finalized-artifact-evidence` (ss-invalid-recording-no-finalized-evidence) | CT25 | direct: a stopped recording without finalized-artifact evidence stays unproven; supports F07 (finalization evidence) |
+
+Wave-3 valid session fixtures (no reason code):
+
+| Valid fixture | CT obligations exercised |
+|---|---|
+| ss-valid-camera-view-no-record | CT25: open/view without recording |
+| ss-valid-camera-bounded-recording | CT25/F05: bounded recording with duration+storage limits, enforcer-owned stop watchdog independent of the requester, start-only command expiry, finalized artifact + delete-after-finalize |
+| ss-valid-camera-dedicated-backpressure, ss-valid-camera-slow-consumer-bounded | CT24/CT23/F07: dedicated lane, bounded buffers/backpressure, bounded slow consumer with truthful failure cleanup |
+| ss-valid-inference-on-source-node | CT25/journey 7A seed: camera feed consumed by an on-node inference job bound to the source node/generation with its compute reservation |
+| rc-valid-cleanup-unknown-camera-unplug, rc-valid-cleanup-stopped-camera-close | CT24/CT26: unplug mid-view preserves unknown cleanup outcome; session close yields a truthful cleanup receipt |
+
 ## Valid-fixture coverage (no reason code; scenario classes exercised)
 
 Valid transcripts/objects exercise CT obligations the invalid codes alone do
@@ -146,7 +167,10 @@ not demonstrate:
 `not-observed-without-negative-evidence`, `persist-without-limits`,
 `receipt-time-inversion`, `runtime-not-advertised`, `state-assertion-mismatch`,
 `terminal-mismatch`, `type-mismatch`, `unknown-consumer-purpose`,
-`unknown-revoked-destination`, `unexpected-reason-code`, `unknown-reason-code`.
+`unknown-revoked-destination`, `unexpected-reason-code`, `unknown-reason-code`,
+`watchdog-not-independent` (wave-3: the independence rule is exercised by the
+valid `ss-valid-camera-bounded-recording` fixture; no invalid fixture raises
+this code yet).
 
 These keep the validator total even when no pack fixture needs them; each maps
 to the same CT rows as its sibling above (e.g., `manifest-graph-cycle` →
