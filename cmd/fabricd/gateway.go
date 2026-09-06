@@ -105,6 +105,10 @@ type Gateway struct {
 	LedgerDir     string
 	EnforcerID    string
 	AuthorityMode string
+	// Sessions is the Phase-6 session manager installed for adapters on this
+	// composition: same authority + registry projection + enforcer, with a
+	// durable cleanup-receipt recorder under the ledger directory.
+	Sessions *halgw.SessionManager
 }
 
 // Enabled reports whether a gateway composition was requested at all.
@@ -246,14 +250,30 @@ func ComposeGateway(ctx context.Context, st *store.Store, cfg GatewayConfig, log
 	if err := os.MkdirAll(cfg.LedgerDir, 0o700); err != nil {
 		return nil, fmt.Errorf("gateway ledger dir: %w", err)
 	}
+	// Phase-6 session layer: cleanup receipts are durably recorded under the
+	// ledger directory and the manager reads the same authority/registry/
+	// enforcer the adapter installs (single projection + enforcer context).
+	record, err := halgw.NewCleanupReceiptRecorder(filepath.Join(cfg.LedgerDir, "sessions"))
+	if err != nil {
+		return nil, fmt.Errorf("gateway session receipt recorder: %w", err)
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	sessions := halgw.NewSessionManager(halgw.SessionManagerConfig{
+		Now: now, Reg: reg, Auth: auth, Record: record, Enforcer: enforcer,
+	})
 	if log != nil {
 		log.Info("fabricd: gateway composition installed",
 			"authority", cfg.AuthorityMode, "grants", cfg.GrantsDir,
-			"ledger", cfg.LedgerDir, "enforcer", enforcer, "roster", cfg.RosterFile)
+			"ledger", cfg.LedgerDir, "enforcer", enforcer, "roster", cfg.RosterFile,
+			"sessions", true)
 	}
 	return &Gateway{
 		Authority: auth, Registry: reg, Roster: roster,
 		LedgerDir: cfg.LedgerDir, EnforcerID: enforcer, AuthorityMode: cfg.AuthorityMode,
+		Sessions: sessions,
 	}, nil
 }
 

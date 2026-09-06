@@ -103,6 +103,9 @@ type workerGateway struct {
 	EnforcerID     string
 	LedgerDir      string
 	LedgerIdentity string
+	// Sessions is the Phase-6 session manager (authority + registry + enforcer
+	// from this composition, receipts recorded under the ledger directory).
+	Sessions *halgw.SessionManager
 }
 
 // composeWorkerGateway installs the composition from cfg (nil,nil when no
@@ -150,14 +153,27 @@ func composeWorkerGateway(ctx context.Context, cfg workerGatewayConfig, log *slo
 	if err := os.MkdirAll(cfg.LedgerDir, 0o700); err != nil {
 		return nil, fmt.Errorf("worker gateway ledger dir: %w", err)
 	}
+	record, err := halgw.NewCleanupReceiptRecorder(filepath.Join(cfg.LedgerDir, "sessions"))
+	if err != nil {
+		return nil, fmt.Errorf("worker gateway session receipt recorder: %w", err)
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	sessions := halgw.NewSessionManager(halgw.SessionManagerConfig{
+		Now: now, Reg: reg, Auth: auth, Record: record, Enforcer: enforcer,
+	})
 	if log != nil {
 		log.Info("fabric-worker: gateway composition installed",
 			"authority", cfg.AuthorityMode, "grants", cfg.GrantsDir,
-			"ledger", cfg.LedgerDir, "enforcer", enforcer, "roster", cfg.RosterFile)
+			"ledger", cfg.LedgerDir, "enforcer", enforcer, "roster", cfg.RosterFile,
+			"sessions", true)
 	}
 	return &workerGateway{
 		Authority: auth, Registry: reg, Roster: roster,
 		EnforcerID: enforcer, LedgerDir: cfg.LedgerDir, LedgerIdentity: cfg.LedgerIdentity,
+		Sessions: sessions,
 	}, nil
 }
 

@@ -268,3 +268,70 @@ func errorAs(err error, target **fabric.Error) bool {
 	}
 	return false
 }
+
+// Worker composition installs the Phase-6 SessionManager over the same
+// authority + registry + enforcer the adapter will use, with a durable
+// cleanup-receipt recorder under the ledger directory.
+func TestWorkerGatewayCompositionInstallsSessions(t *testing.T) {
+	dir := t.TempDir()
+	grantsDir := filepath.Join(dir, "grants")
+	nb, ex := grantWindowMS()
+	if err := writeWorkerGrantDoc(grantsDir, "grant-view", &halgw.ScopedGrant{
+		SchemaVersion: "fabric.contracts/v0.1", GrantID: "grant-view",
+		IssuerID: "coordinator-1", IssuerKind: "coordinator-key",
+		Subject: wgPrincipal, Audience: []string{"enforcer-halgw"},
+		EntityID: wgEntity, CapabilityID: wgCapability, Generation: wgGeneration,
+		Operations: []string{"consume"}, NotBeforeMS: nb, ExpiresAtMS: ex,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rosterPath := filepath.Join(dir, "roster.json")
+	if err := writeWorkerObservationFile(rosterPath, []registry.Observation{wgObservation(wgGeneration, true)}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := workerGatewayConfig{
+		AuthorityMode: "dev", GrantsDir: grantsDir,
+		LedgerDir: filepath.Join(dir, "sendledger"), EnforcerID: "enforcer-halgw",
+		RosterFile: rosterPath,
+	}
+	gw, err := composeWorkerGateway(context.Background(), cfg, wgLog())
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	if gw.Sessions == nil {
+		t.Fatal("worker composition did not install a SessionManager")
+	}
+	if gw.Sessions.Registry() != gw.Registry {
+		t.Fatal("session manager and adapter registry are not one projection")
+	}
+
+	// The manager opens a granted session against the composed authority and
+	// records cleanup receipts durably.
+	spec := halgw.SessionSpec{
+		SessionID: "wg-session-1", SourceBindingID: "bind-view",
+		SourceEntityID: wgEntity, SourceGeneration: wgGeneration, CaptureLeaseID: "lease-view",
+		Format:      halgw.MediaFormat{Media: "audio", Encoding: "opus-mock"},
+		Transport:   halgw.SessionTransport{ProfileID: "mock-transport", EndpointRef: wgEP, CredentialRef: "cred"},
+		Buffering:   halgw.SessionBuffering{MaxFrames: 64, MaxBytes: 1048576, MaxAgeMS: 1000, Overflow: "drop_oldest"},
+		ExpiresAtMS: ex, State: halgw.SessionStateActive, GrantedOperations: []string{"consume"},
+		Consumers: []halgw.SessionConsumer{{ConsumerID: "job-meter", BindingID: "bind-meter",
+			PrincipalID: wgPrincipal, Purpose: "view", GrantIDs: []string{"grant-view"}, LeaseID: "lease-meter"}},
+	}
+	if err := gw.Sessions.Open(context.Background(), spec); err != nil {
+		t.Fatalf("session open over composed authority: %v", err)
+	}
+	if _, err := gw.Sessions.Disconnect(spec.SessionID); err != nil {
+		t.Fatalf("disconnect: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(cfg.LedgerDir, "sessions", "receipts.json"))
+	if err != nil {
+		t.Fatalf("cleanup receipt not durably recorded: %v", err)
+	}
+	var receipts map[string]halgw.CleanupReceipt
+	if err := json.Unmarshal(raw, &receipts); err != nil {
+		t.Fatal(err)
+	}
+	if len(receipts) != 1 || receipts["cleanup-wg-session-1-1"].Status != "unknown" {
+		t.Fatalf("receipts = %+v, want the disconnect unknown receipt", receipts)
+	}
+}

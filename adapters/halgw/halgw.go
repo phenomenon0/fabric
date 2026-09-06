@@ -177,6 +177,14 @@ type Config struct {
 	// composition may inject a store shared with placement so both read one
 	// projection.
 	Registry *registry.Store
+
+	// Sessions installs the Phase-6 camera/stream session manager on this
+	// adapter. nil keeps the legacy behaviour exactly: pooled device verbs
+	// unchanged and no session routing. When set, requests that declare a
+	// `session_op` are routed through the session layer; the manager must be
+	// constructed with the same authority/registry/enforcer the composition
+	// installs (single-projection discipline is validated at construction).
+	Sessions *SessionManager
 }
 
 // Register advertises the three lanes for every endpoint halgw can currently
@@ -248,6 +256,9 @@ type adapter struct {
 	reg      *registry.Store
 	roster   registry.Source
 	regState regState
+
+	// sessions is the installed Phase-6 session manager (nil = legacy).
+	sessions *SessionManager
 }
 
 // probeGiveUp is how many consecutive failed roster reads make this adapter
@@ -325,6 +336,16 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 		a.reg = reg
 	}
 	a.roster = cfg.Roster
+	if cfg.Sessions != nil {
+		// The session manager must recheck the same projection the adapter
+		// gates on; a manager built over a different store would read a
+		// different generation world (single-projection discipline).
+		if sm := cfg.Sessions.Registry(); sm != nil && a.reg != nil && sm != a.reg {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+				Message: "fabric/halgw: session manager registry differs from the adapter's projection"}
+		}
+		a.sessions = cfg.Sessions
+	}
 	if a.registryEnabled() {
 		// FNDW7-02: when the adapter gates on a registry projection, an
 		// authority that declares a projection must read the same store —
@@ -511,6 +532,14 @@ func (a *adapter) provide() error {
 func (a *adapter) handler(lane string) func(context.Context, *structpb.Struct) (*structpb.Struct, error) {
 	return func(ctx context.Context, in *structpb.Struct) (*structpb.Struct, error) {
 		fields := in.GetFields()
+		// Session intents (session-shaped requests) never ride pooled device
+		// verbs: when a session manager is installed and the request declares
+		// a session_op, route it to the session layer before any lane/verb
+		// classification.
+		if a.sessions != nil && fields["session_op"] != nil &&
+			fields["session_op"].GetStringValue() != "" {
+			return a.sessionRequest(ctx, fields)
+		}
 		method := fields["method"].GetStringValue()
 		if method == "" {
 			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code, Field: "method",

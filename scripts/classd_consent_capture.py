@@ -20,8 +20,8 @@ portal = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None,
 ml = GLib.MainLoop()
 results = {}
 
-def call(method, *args):
-    return portal.call_sync(method, GLib.Variant("(a{sv})", args),
+def call(method, sig, *args):
+    return portal.call_sync(method, GLib.Variant(sig, args),
                             Gio.DBusCallFlags.NONE, 30000, None)
 
 def wait_request(reqpath, label):
@@ -29,7 +29,7 @@ def wait_request(reqpath, label):
     done = {}
     proxy = Gio.DBusProxy.new_sync(bus, Gio.DBusProxyFlags.NONE, None,
         "org.freedesktop.portal.Desktop", reqpath, "org.freedesktop.portal.Request", None)
-    def on_sig(_p, _s, params):
+    def on_sig(_proxy, _sender, _sig, params):
         code, res = params.unpack()
         done["code"], done["res"] = code, res
         ml.quit()
@@ -57,8 +57,8 @@ print(f"=== consent flow {TS} ===")
 # CreateSession (async via request)
 session_tok = "sess1"
 handle_tok = "creat1"
-ret = call("CreateSession", {"handle_token": GLib.Variant("s", handle_tok),
-                             "session_handle_token": GLib.Variant("s", session_tok)})
+ret = call("CreateSession", "(a{sv})", {"handle_token": GLib.Variant("s", handle_tok),
+                                        "session_handle_token": GLib.Variant("s", session_tok)})
 reqpath = ret[0]
 print(f"create request: {reqpath} (picker 1 may appear now)")
 res = wait_request(reqpath, "create")
@@ -71,14 +71,16 @@ print(f"session: {sess}")
 
 # SelectSources (monitor, single) - picker 2
 sel_tok = "sel1"
-ret = call("SelectSources", sess, {"types": GLib.Variant("u", 1),
-                                   "multiple": GLib.Variant("b", False)})
+ret = call("SelectSources", "(oa{sv})", sess,
+           {"types": GLib.Variant("u", 1),
+            "multiple": GLib.Variant("b", False)})
 reqpath = ret[0]
 print(f"select request: {reqpath} (choose a screen, click Share)")
 wait_request(reqpath, "select")
 
 # Start - returns streams a{sv} with 'streams'
-ret = call("Start", sess, {"handle_token": GLib.Variant("s", "start1")})
+ret = call("Start", "(osa{sv})", sess, "",
+           {"handle_token": GLib.Variant("s", "start1")})
 reqpath = ret[0]
 res = wait_request(reqpath, "start")
 streams = res.get("streams", [])
@@ -88,13 +90,13 @@ if not streams:
 node_id = streams[0][0]
 print(f"pipewire node: {node_id}")
 
-out = os.path.join(E, f"consent-capture-{TS}.mp4")
+out = os.path.join(E, f"consent-capture-{TS}.mkv")
 print(f"capturing 6s to {out} ...")
-r = subprocess.run(["timeout", "9", "gst-launch-1.0", "-q",
+r = subprocess.run(["timeout", "-s", "INT", "12", "gst-launch-1.0", "-q", "-e",
     "pipewiresrc", f"path={node_id}", "!",
     "videoconvert", "!", "video/x-raw,format=I420", "!", "videorate", "!",
     "video/x-raw,framerate=15/1", "!", "x264enc", "tune=zerolatency",
-    "speed-preset=ultrafast", "!", "mp4mux", "!",
+    "speed-preset=ultrafast", "!", "matroskamux", "!",
     "filesink", f"location={out}"], capture_output=True, text=True)
 print(f"capture exit: {r.returncode}")
 if os.path.exists(out):

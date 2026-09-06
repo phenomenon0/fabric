@@ -165,6 +165,7 @@ var adapters = map[string]adapter{
 				cfg.LedgerIdentity = o.gw.LedgerIdentity
 				cfg.Registry = o.gw.Registry
 				cfg.Roster = o.gw.Roster
+				cfg.Sessions = o.gw.Sessions
 			}
 			return halgw.Register(ctx, f, cfg)
 		}},

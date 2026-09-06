@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/phenomenon0/fabric"
 	"github.com/phenomenon0/fabric/registry"
 )
 
@@ -55,17 +56,62 @@ const (
 	SessionReasonUnknownConsumer        = "unknown-consumer"
 	SessionReasonNotOpen                = "session-not-open"
 	SessionReasonConsumerInactive       = "consumer-inactive"
+	SessionReasonExpired                = "session-expired"
+	SessionReasonGrantSourceMismatch    = "grant-source-mismatch"
+	SessionReasonSessionLimit           = "session-limit-reached"
 )
 
 // SessionDenial is a fail-closed session refusal carrying the fixture reason.
 type SessionDenial struct {
-	Reason  string
-	Message string
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
 }
 
 func (d *SessionDenial) Error() string {
 	return "fabric/halgw session: " + d.Message + " (" + d.Reason + ")"
 }
+
+// sessionErrorCode maps a session denial reason onto §4.2 vocabulary for the
+// adapter boundary: structural/schema failures are SCHEMA_MISMATCH, authority
+// failures (grants, watchdog, persist) are UNAUTHORIZED, and fence/state
+// failures (stale generation, expiry, not-open, unknown consumer) are
+// LEASE_LOST.
+func sessionErrorCode(reason string) string {
+	switch reason {
+	case SessionReasonPooledLane, SessionReasonExpiryAsStopTimer, SessionReasonInvalidBuffering:
+		return fabric.ErrSchemaMismatch.Code
+	case SessionReasonGrantSourceMismatch, SessionReasonPersistNoStorage,
+		SessionReasonPersistNoGrant, SessionReasonConsumerFailureUnsafe,
+		SessionReasonInferenceImpliesExp, SessionReasonNoFinalizedArtifact,
+		SessionReasonWatchdogNotIndependent, SessionReasonMissingWatchdog,
+		SessionReasonMissingPersistLimits, SessionReasonSessionLimit:
+		return fabric.ErrUnauthorized.Code
+	default:
+		return fabric.ErrLeaseLost.Code
+	}
+}
+
+// fabricError converts a session denial into a fabric.Error the composed
+// adapter surface returns to callers.
+func (d *SessionDenial) fabricError() *fabric.Error {
+	return &fabric.Error{Code: sessionErrorCode(d.Reason),
+		Message: "fabric/halgw session: " + d.Message + " (" + d.Reason + ")",
+		Hint:    "session reason: " + d.Reason, Retryable: false}
+}
+
+// sessionFabricError maps a session manager error onto fabric.Error when it is
+// a SessionDenial; other errors pass through unchanged.
+func sessionFabricError(err error) error {
+	if d, ok := err.(*SessionDenial); ok {
+		return d.fabricError()
+	}
+	return err
+}
+
+// Registry returns the projection the manager rechecks source generations
+// against (nil when probe-only). Compositions assert it is the adapter's own
+// store (single-projection discipline).
+func (m *SessionManager) Registry() *registry.Store { return m.reg }
 
 func sessionDenial(reason, format string, args ...any) *SessionDenial {
 	return &SessionDenial{Reason: reason, Message: fmt.Sprintf(format, args...)}
@@ -92,111 +138,111 @@ var sessionStates = []SessionState{
 
 // MediaFormat is the minimal format subset the fixtures carry.
 type MediaFormat struct {
-	Media    string // audio | video | image | inference_result
-	Encoding string
-	Channels int
-	WidthPX  int
-	HeightPX int
+	Media    string `json:"media"` // audio | video | image | inference_result
+	Encoding string `json:"encoding"`
+	Channels int    `json:"channels"`
+	WidthPX  int    `json:"widthPX"`
+	HeightPX int    `json:"heightPX"`
 }
 
 // SessionTransport is the dedicated data-plane transport descriptor. lane
 // defaults to "dedicated"; "pooled" is invalid (CT24).
 type SessionTransport struct {
-	ProfileID     string
-	EndpointRef   string
-	CredentialRef string
-	Lane          string // "" / "dedicated" valid; "pooled" invalid
+	ProfileID     string `json:"profileID"`
+	EndpointRef   string `json:"endpointRef"`
+	CredentialRef string `json:"credentialRef"`
+	Lane          string `json:"lane"` // "" / "dedicated" valid; "pooled" invalid
 }
 
 // SessionBuffering is the bounded-buffer policy (CT24).
 type SessionBuffering struct {
-	MaxFrames int
-	MaxBytes  int
-	MaxAgeMS  int64
-	Overflow  string // drop_oldest | reject_consumer
+	MaxFrames int    `json:"maxFrames"`
+	MaxBytes  int    `json:"maxBytes"`
+	MaxAgeMS  int64  `json:"maxAgeMS"`
+	Overflow  string `json:"overflow"` // drop_oldest | reject_consumer
 }
 
 // PersistLimits bound recording/persistence (CT25).
 type PersistLimits struct {
-	MaxDurationMS     int64
-	RetentionMS       int64
-	StorageResourceID string
+	MaxDurationMS     int64  `json:"maxDurationMS"`
+	RetentionMS       int64  `json:"retentionMS"`
+	StorageResourceID string `json:"storageResourceID"`
 }
 
 // FailurePolicy declares consumer-failure cleanup; the unsafe combination
 // (leak holds or claim an observation) is refused (CT23/F07).
 type FailurePolicy struct {
-	ReleaseHolds     bool
-	ClaimObservation bool
+	ReleaseHolds     bool `json:"releaseHolds"`
+	ClaimObservation bool `json:"claimObservation"`
 }
 
 // SessionConsumer is one authorized consumer of the session.
 type SessionConsumer struct {
-	ConsumerID         string
-	BindingID          string
-	PrincipalID        string
-	Purpose            string // view | infer | persist | broadcast
-	GrantIDs           []string
-	LeaseID            string
-	StorageBindingID   string
-	PersistLimits      *PersistLimits
-	ExecutionHostID    string
-	ComputeReservation string
-	FailurePolicy      *FailurePolicy
-	ImpliedRights      []string // raw_export/persist etc. — never implied by inference
+	ConsumerID         string         `json:"consumerID"`
+	BindingID          string         `json:"bindingID"`
+	PrincipalID        string         `json:"principalID"`
+	Purpose            string         `json:"purpose"` // view | infer | persist | broadcast
+	GrantIDs           []string       `json:"grantIDs"`
+	LeaseID            string         `json:"leaseID"`
+	StorageBindingID   string         `json:"storageBindingID"`
+	PersistLimits      *PersistLimits `json:"persistLimits"`
+	ExecutionHostID    string         `json:"executionHostID"`
+	ComputeReservation string         `json:"computeReservation"`
+	FailurePolicy      *FailurePolicy `json:"failurePolicy"`
+	ImpliedRights      []string       `json:"impliedRights"` // raw_export/persist etc. — never implied by inference
 }
 
 // Watchdog is the enforcer-owned stop watchdog (CT25/F05): its owner must
 // differ from the requesting principal.
 type Watchdog struct {
-	WatchdogID       string
-	OwnerPrincipalID string
+	WatchdogID       string `json:"watchdogID"`
+	OwnerPrincipalID string `json:"ownerPrincipalID"`
 }
 
 // Finalization is the completed-output evidence a stop-observed claim needs.
 type Finalization struct {
-	StopObserved         bool
-	ArtifactRef          string
-	ArtifactDigest       string
-	DeletedAfterFinalize bool
+	StopObserved         bool   `json:"stopObserved"`
+	ArtifactRef          string `json:"artifactRef"`
+	ArtifactDigest       string `json:"artifactDigest"`
+	DeletedAfterFinalize bool   `json:"deletedAfterFinalize"`
 }
 
 // SessionSpec is the validated description of one camera/stream session.
 // Fields mirror the fixture doc vocabulary (subset needed by the semantics).
 type SessionSpec struct {
-	SessionID                string
-	SourceBindingID          string
-	SourceEntityID           string
-	SourceGeneration         string
-	CaptureLeaseID           string
-	Format                   MediaFormat
-	Transport                SessionTransport
-	Buffering                SessionBuffering
-	ExpiresAtMS              int64
-	State                    SessionState
-	CurrentSourceGeneration  string // registry recheck; must equal SourceGeneration
-	SourceHostID             string
-	GrantedOperations        []string
-	RequesterPrincipalID     string
-	RecordingWatchdog        *Watchdog
-	CommandExpiryMS          int64
-	CommandExpiryIsStopTimer bool
-	Finalization             *Finalization
-	Consumers                []SessionConsumer
+	SessionID                string            `json:"sessionID"`
+	SourceBindingID          string            `json:"sourceBindingID"`
+	SourceEntityID           string            `json:"sourceEntityID"`
+	SourceGeneration         string            `json:"sourceGeneration"`
+	CaptureLeaseID           string            `json:"captureLeaseID"`
+	Format                   MediaFormat       `json:"format"`
+	Transport                SessionTransport  `json:"transport"`
+	Buffering                SessionBuffering  `json:"buffering"`
+	ExpiresAtMS              int64             `json:"expiresAtMS"`
+	State                    SessionState      `json:"state"`
+	CurrentSourceGeneration  string            `json:"currentSourceGeneration"` // registry recheck; must equal SourceGeneration
+	SourceHostID             string            `json:"sourceHostID"`
+	GrantedOperations        []string          `json:"grantedOperations"`
+	RequesterPrincipalID     string            `json:"requesterPrincipalID"`
+	RecordingWatchdog        *Watchdog         `json:"recordingWatchdog"`
+	CommandExpiryMS          int64             `json:"commandExpiryMS"`
+	CommandExpiryIsStopTimer bool              `json:"commandExpiryIsStopTimer"`
+	Finalization             *Finalization     `json:"finalization"`
+	Consumers                []SessionConsumer `json:"consumers"`
 }
 
 // CleanupReceipt is the recorded outcome of a session/consumer cleanup
 // (receipts.json kind=cleanup vocabulary): only observed stopped/released
 // claims with evidence; unknown outcomes stay unknown.
 type CleanupReceipt struct {
-	ReceiptID    string
-	SessionID    string
-	Kind         string // cleanup
-	Status       string // stop_requested | stopped | released | quarantined | unknown
-	Reason       string
-	AtMS         int64
-	StopObserved bool
-	Finalization *Finalization
+	ReceiptID    string        `json:"receiptID"`
+	SessionID    string        `json:"sessionID"`
+	Kind         string        `json:"kind"`   // cleanup
+	Status       string        `json:"status"` // stop_requested | stopped | released | quarantined | unknown
+	Reason       string        `json:"reason"`
+	AtMS         int64         `json:"atMS"`
+	StopObserved bool          `json:"stopObserved"`
+	Finalization *Finalization `json:"finalization"`
 }
 
 // SessionManager config: optional registry projection (source-generation
@@ -207,9 +253,14 @@ type SessionManager struct {
 	now      func() time.Time
 	reg      *registry.Store
 	auth     GrantAuthority
+	enforcer string // enforcing principal of this gateway (FNDW10-03)
+	max      int    // live-session cap; 0 = unbounded (FNDW10-04)
 	record   func(CleanupReceipt) error
-	sessions map[string]*streamSession
-	seq      int64
+	// verifyHook is a test seam for the Frame admission critical section
+	// (FNDW10-05); nil means the real registry Verify.
+	verifyHook func(context.Context, SessionSpec) error
+	sessions   map[string]*streamSession
+	seq        int64
 }
 
 // SessionManagerConfig is the manager's constructor input.
@@ -218,6 +269,15 @@ type SessionManagerConfig struct {
 	Reg    *registry.Store
 	Auth   GrantAuthority
 	Record func(CleanupReceipt) error // durable cleanup-receipt sink (e.g. the send ledger)
+	// Enforcer is the enforcing principal of this gateway, taken from the
+	// adapter/authority context — not from any caller-declared field. When
+	// set, the session's recording watchdog must be owned by it and only it
+	// may stop recording (FNDW10-03).
+	Enforcer string
+	// MaxSessions bounds live sessions; when the map would exceed it, Open
+	// refuses new sessions instead of growing without bound (FNDW10-04).
+	// Zero means unbounded (with expiry reclamation the map normally shrinks).
+	MaxSessions int
 }
 
 func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
@@ -225,6 +285,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		cfg.Now = time.Now
 	}
 	return &SessionManager{now: cfg.Now, reg: cfg.Reg, auth: cfg.Auth, record: cfg.Record,
+		enforcer: cfg.Enforcer, max: cfg.MaxSessions,
 		sessions: map[string]*streamSession{}}
 }
 
@@ -428,8 +489,18 @@ func (m *SessionManager) Open(ctx context.Context, spec SessionSpec) error {
 	if err := m.verifySource(ctx, spec); err != nil {
 		return err
 	}
+	if w := spec.RecordingWatchdog; w != nil && m.enforcer != "" && w.OwnerPrincipalID != m.enforcer {
+		return sessionDenial(SessionReasonWatchdogNotIndependent,
+			"watchdog %s owner %s is not the enforcing principal %s; stop must be enforcer-owned",
+			w.WatchdogID, w.OwnerPrincipalID, m.enforcer)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reapLocked(m.now()) // expired/terminal sessions never accumulate (FNDW10-04)
+	if m.max > 0 && len(m.sessions) >= m.max {
+		return sessionDenial(SessionReasonSessionLimit,
+			"live session cap %d reached; refusing new session %s", m.max, spec.SessionID)
+	}
 	if _, exists := m.sessions[spec.SessionID]; exists {
 		return sessionDenial(SessionReasonConsumerInactive,
 			"session %s already exists; duplicate session ids are refused", spec.SessionID)
@@ -468,6 +539,23 @@ func (m *SessionManager) authorizeConsumers(ctx context.Context, spec SessionSpe
 			g, err := m.auth.Grant(ctx, gid)
 			if err != nil {
 				continue
+			}
+			if g.wildcard {
+				ok = true
+				continue
+			}
+			// FNDW10-03: a consumer grant must be bound to the session's
+			// registry-verified source object/generation — a consume/persist
+			// grant for object A never authorizes a consumer on source B.
+			if g.EntityID != "" && g.EntityID != spec.SourceEntityID {
+				return sessionDenial(SessionReasonGrantSourceMismatch,
+					"grant %s covers object %s, not the session source %s",
+					g.GrantID, g.EntityID, spec.SourceEntityID)
+			}
+			if g.Generation != "" && g.Generation != spec.SourceGeneration {
+				return sessionDenial(SessionReasonStaleSourceGeneration,
+					"grant %s is pinned to generation %s, not the session source generation %s",
+					g.GrantID, g.Generation, spec.SourceGeneration)
 			}
 			if slices.Contains(g.Operations, op) {
 				ok = true
@@ -516,10 +604,74 @@ func (m *SessionManager) look(id string) (*streamSession, error) {
 	return s, nil
 }
 
+// expiredLocked reports whether the session's declared lifetime has passed.
+func (m *SessionManager) expiredLocked(s *streamSession, now time.Time) bool {
+	return s.spec.ExpiresAtMS > 0 && !now.Before(time.UnixMilli(s.spec.ExpiresAtMS))
+}
+
+// expireLocked ends an expired session: recording stops (bounded stop — the
+// session bound, not a caller timer), state becomes closed, and the row is
+// reclaimed so the map cannot grow without bound (FNDW10-04). The cleanup
+// receipt is returned for recording after the lock is released.
+func (m *SessionManager) expireLocked(id string, s *streamSession) CleanupReceipt {
+	s.recording = false
+	s.state = SessionStateClosed
+	delete(m.sessions, id)
+	return CleanupReceipt{
+		ReceiptID: fmt.Sprintf("cleanup-%s-%d", id, m.nextSeq()),
+		SessionID: id, Kind: "cleanup", Status: "stopped",
+		Reason: "session expiry reached; bounded stop enforced (observation not claimed)",
+		AtMS:   m.now().UnixMilli(),
+	}
+}
+
+// reapLocked removes expired and terminal sessions (closed/disconnected/
+// uncertain rows) so the live map returns to baseline after expiry-driven
+// cleanup. Callers hold m.mu; receipts for sessions expired by the sweep are
+// recorded after the lock is released.
+func (m *SessionManager) reapLocked(now time.Time) (removed int, receipts []CleanupReceipt) {
+	for id, s := range m.sessions {
+		switch {
+		case m.expiredLocked(s, now):
+			receipts = append(receipts, m.expireLocked(id, s))
+			removed++
+		case s.state == SessionStateClosed || s.state == SessionStateDisconnected || s.state == SessionStateUncertain:
+			delete(m.sessions, id)
+			removed++
+		}
+	}
+	return removed, receipts
+}
+
+// Reap removes expired and terminal sessions, returning how many were
+// reclaimed. Open also sweeps, so an idle manager stays bounded.
+func (m *SessionManager) Reap() (int, error) {
+	m.mu.Lock()
+	removed, receipts := m.reapLocked(m.now())
+	m.mu.Unlock()
+	for _, r := range receipts {
+		m.recordReceipt(r)
+	}
+	return removed, nil
+}
+
+// Len returns the number of live sessions (tests/observability).
+func (m *SessionManager) Len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
 // Frame delivers one frame to a consumer under the bounded-buffer policy. The
 // source generation is rechecked per send (registry Verify); a stale source
-// invalidates the session and later frames are refused.
+// invalidates the session and later frames are refused. Admission is atomic
+// with the stop decision (FNDW10-05): after the registry recheck the frame is
+// admitted only under the manager lock while the session is still active, so a
+// WatchdogStop observed before admission can never leave a frame queued or
+// delivered after it — a frame arriving on a stopping/stopped session is
+// refused and dropped.
 func (m *SessionManager) Frame(ctx context.Context, sessionID, consumerID string, size int) error {
+	now := m.now()
 	m.mu.Lock()
 	s, err := m.look(sessionID)
 	if err != nil {
@@ -530,18 +682,64 @@ func (m *SessionManager) Frame(ctx context.Context, sessionID, consumerID string
 		m.mu.Unlock()
 		return sessionDenial(SessionReasonNotOpen, "session %s is %s", sessionID, s.state)
 	}
-	q, ok := s.consumers[consumerID]
+	if m.expiredLocked(s, now) {
+		// The session outlived its declared bound: stop and reclaim it now —
+		// no frame is queued past expiry (FNDW10-04).
+		r := m.expireLocked(sessionID, s)
+		m.mu.Unlock()
+		m.recordReceipt(r)
+		return sessionDenial(SessionReasonExpired,
+			"session %s expired at %d; frames are refused", sessionID, s.spec.ExpiresAtMS)
+	}
+	if _, ok := s.consumers[consumerID]; !ok {
+		m.mu.Unlock()
+		return sessionDenial(SessionReasonUnknownConsumer, "consumer %q is not on session %s", consumerID, sessionID)
+	}
+	spec := s.spec
+	m.mu.Unlock()
+
+	if err := m.verify(ctx, spec); err != nil {
+		m.invalidate(sessionID, SessionReasonStaleSourceGeneration, "source generation replaced mid-session")
+		return err
+	}
+
+	// FNDW10-05: re-check under the lock and push there — the stop decision
+	// and frame admission share one critical section, so a stop observed
+	// before this point refuses the frame and nothing is queued past stop.
+	m.mu.Lock()
+	live, err := m.look(sessionID)
+	if err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if live.state != SessionStateActive {
+		m.mu.Unlock()
+		return sessionDenial(SessionReasonNotOpen,
+			"session %s is %s; frame dropped (no delivery past stop)", sessionID, live.state)
+	}
+	if m.expiredLocked(live, now) {
+		r := m.expireLocked(sessionID, live)
+		m.mu.Unlock()
+		m.recordReceipt(r)
+		return sessionDenial(SessionReasonExpired,
+			"session %s expired at %d; frames are refused", sessionID, live.spec.ExpiresAtMS)
+	}
+	q, ok := live.consumers[consumerID]
 	if !ok {
 		m.mu.Unlock()
 		return sessionDenial(SessionReasonUnknownConsumer, "consumer %q is not on session %s", consumerID, sessionID)
 	}
+	err = q.push(queuedFrame{size: size, at: now})
 	m.mu.Unlock()
+	return err
+}
 
-	if err := m.verifySource(ctx, s.spec); err != nil {
-		m.invalidate(sessionID, SessionReasonStaleSourceGeneration, "source generation replaced mid-session")
-		return err
+// verify runs the source-generation recheck, or a test seam when installed.
+func (m *SessionManager) verify(ctx context.Context, spec SessionSpec) error {
+	if m.verifyHook != nil {
+		return m.verifyHook(ctx, spec)
 	}
-	return q.push(queuedFrame{size: size, at: m.now()})
+	return m.verifySource(ctx, spec)
 }
 
 // invalidate marks a session invalid (stale source generation, disconnect) and
@@ -584,6 +782,15 @@ func (m *SessionManager) StartRecording(ctx context.Context, sessionID, principa
 		m.mu.Unlock()
 		return err
 	}
+	if m.expiredLocked(s, now) {
+		// The session outlived its declared bound: stop and reclaim it; a
+		// recording may never start on an expired session (FNDW10-04).
+		r := m.expireLocked(sessionID, s)
+		m.mu.Unlock()
+		m.recordReceipt(r)
+		return sessionDenial(SessionReasonExpired,
+			"session %s expired at %d; recording may not start", sessionID, s.spec.ExpiresAtMS)
+	}
 	if s.state != SessionStateActive || s.recording {
 		m.mu.Unlock()
 		return sessionDenial(SessionReasonNotRecording, "session %s cannot start recording in state %s", sessionID, s.state)
@@ -595,7 +802,7 @@ func (m *SessionManager) StartRecording(ctx context.Context, sessionID, principa
 	}
 	m.mu.Unlock()
 
-	// Expiry is a start deadline only.
+	// Command expiry is a start deadline only.
 	if s.spec.CommandExpiryMS > 0 && !now.Before(time.UnixMilli(s.spec.CommandExpiryMS)) {
 		return sessionDenial(SessionReasonStartWindowClosed,
 			"recording on %s may no longer start (command expiry %d passed)", sessionID, s.spec.CommandExpiryMS)
@@ -613,20 +820,30 @@ func (m *SessionManager) StartRecording(ctx context.Context, sessionID, principa
 	return nil
 }
 
-// WatchdogStop stops recording on the enforcer-owned watchdog's authority. The
-// caller must be the watchdog owner (independent of the requester); without
-// finalized-artifact evidence the session only reaches stopping — the stop
-// is not observed.
-func (m *SessionManager) WatchdogStop(sessionID, ownerID string) error {
+// WatchdogStop stops recording on the enforcer-owned watchdog's authority.
+// The stopping identity comes from the enforcing principal configured on the
+// manager (the adapter/authority context) — never from a caller-declared
+// owner field — so a caller that merely names the owner string cannot stop
+// recording (FNDW10-03). Without finalized-artifact evidence the session only
+// reaches stopping — the stop is not observed.
+func (m *SessionManager) WatchdogStop(sessionID, callerID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, err := m.look(sessionID)
 	if err != nil {
 		return err
 	}
-	if s.watchdog == nil || s.watchdog.OwnerPrincipalID != ownerID {
+	enforcer := m.enforcer
+	if enforcer == "" {
+		// No enforcing principal configured: fall back to the watchdog the
+		// composition declared at open (documented legacy/test path).
+		if s.watchdog != nil {
+			enforcer = s.watchdog.OwnerPrincipalID
+		}
+	}
+	if s.watchdog == nil || enforcer == "" || enforcer != callerID {
 		return sessionDenial(SessionReasonWatchdogNotIndependent,
-			"stop refused: %q is not the enforcer-owned watchdog of %s", ownerID, sessionID)
+			"stop refused: %q is not the enforcing principal of %s", callerID, sessionID)
 	}
 	if !s.recording {
 		return sessionDenial(SessionReasonNotRecording, "session %s is not recording", sessionID)

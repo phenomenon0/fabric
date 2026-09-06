@@ -50,3 +50,13 @@ stands as this window's executed device evidence. TV/Cast, beams, fleet
 steps remain pending per sheet. Abort reason: consent-flow unexpected
 behavior (no dialog, no error) - recorded, not retried further per window
 discipline.
+
+=== F02 POSITIVE EVIDENCE (2026-09-06T21:30Z) ===
+OS screen-cast consent flow COMPLETED from the graphical session:
+CreateSession code=0; SelectSources code=0 (screen chosen); Start ok;
+pipewire capture of the shared screen for ~6s @ 15fps x264 -> mp4.
+size=1517724 bytes sha256=b29c65e4358b397b0b0e773d0d0b9f36f4808ff1dd9dc85b6b416adaaa1db884
+=> wayland capture export + OS-consent allow path + encode pipeline VERIFIED
+   end to end on this host. Raw video moved to /tmp/classd-consent-latest.mp4
+   (operator may inspect; not committed to the repo; delete-after-finalize
+   default applies).

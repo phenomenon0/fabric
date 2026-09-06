@@ -188,7 +188,8 @@ func gwOpenInstall(t *testing.T, compose func(*GatewayConfig)) *gwInstall {
 		URL: fake.URL, Token: "tok", Log: gwLog(),
 		Authority: gw.Authority, EnforcerID: gw.EnforcerID,
 		Ledger: gw.LedgerDir, Registry: gw.Registry, Roster: gw.Roster,
-		Now: func() time.Time { return gwFixtureNow }, Refresh: time.Hour,
+		Sessions: gw.Sessions,
+		Now:      func() time.Time { return gwFixtureNow }, Refresh: time.Hour,
 	}); err != nil {
 		t.Fatalf("register gateway adapter: %v", err)
 	}
