@@ -1,2 +1,3 @@
-command: GOTOOLCHAIN=auto go vet ./cmd/fabricd/
+commands:
+  GOTOOLCHAIN=auto go vet ./cmd/fabricd/ ./cmd/fabric-worker/
 exit: 0

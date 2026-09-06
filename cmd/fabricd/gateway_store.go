@@ -13,7 +13,12 @@
 //     through the store methods (the coordinator issuance surface; workers can
 //     never reach them), so the mapping pins IssuerKind to "coordinator-key",
 //     which is exactly what halgw.VerifyEffect accepts and what "worker keys
-//     never mint" structurally guarantees;
+//     never mint" structurally guarantees. This is a STRUCTURAL ASSUMPTION,
+//     not a stored fact (FNDW9-03): any future non-coordinator writer of
+//     store.IssueGrant would silently present as coordinator-key. Required
+//     store change: an issuer_kind column on grants (default coordinator-key,
+//     validated at issuance) mapped through here, or issuance gated behind a
+//     coordinator-only caller proof;
 //   - the store row has no schema-version column; the mapping pins the frozen
 //     fixture schema id.
 //
@@ -95,7 +100,7 @@ func (a *StoreAuthority) Grant(_ context.Context, grantID string) (*halgw.Scoped
 		SchemaVersion:   storeGrantSchema,
 		GrantID:         g.GrantID,
 		IssuerID:        g.IssuerID,
-		IssuerKind:      "coordinator-key", // no kind column; issuance is coordinator-surface-only
+		IssuerKind:      "coordinator-key", // structural assumption (FNDW9-03): no issuer_kind column yet; issuance is coordinator-surface-only today
 		Subject:         g.Subject,
 		Audience:        g.Audience,
 		ParentGrantID:   g.ParentGrantID,
@@ -159,5 +164,15 @@ func (a *StoreAuthority) Lease(_ context.Context, leaseID string) (term, epoch u
 	return a.st.ResolveLease(a.now(), leaseID)
 }
 
+// LeaseEntity implements halgw.LeaseBound (FNDW9-01): the object entity the
+// lease record covers, so VerifyEffect's cross-object lease check runs against
+// the real journaled leases instead of being skipped. The lease row's
+// entity_id is authoritative — a live lease on object B can never satisfy a
+// lease-scoped fence for object A.
+func (a *StoreAuthority) LeaseEntity(_ context.Context, leaseID string) (string, error) {
+	return a.st.ResolveLeaseEntity(leaseID)
+}
+
 var _ halgw.GrantAuthority = (*StoreAuthority)(nil)
 var _ halgw.ProjectionBacked = (*StoreAuthority)(nil)
+var _ halgw.LeaseBound = (*StoreAuthority)(nil)

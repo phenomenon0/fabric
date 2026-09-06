@@ -73,7 +73,7 @@ func (c workerGatewayConfig) Validate() error {
 			}
 		}
 		return fmt.Errorf("%s set without -gateway-authority: a gateway composition requires an authority mode "+
-			"(-gateway-authority dev; store-backed is refused until the store-backed authority adapter lands)",
+			"(-gateway-authority dev; store-backed runs on the coordinator, where the protected store lives)",
 			strings.Join(set, ", "))
 	}
 	switch c.AuthorityMode {
@@ -85,10 +85,11 @@ func (c workerGatewayConfig) Validate() error {
 			return errors.New("-gateway-authority dev requires -gateway-ledger-dir (effects fail closed without a durable send ledger)")
 		}
 	case "store-backed":
-		return errors.New("-gateway-authority store-backed is refused on the worker: the store-backed GrantAuthority adapter " +
-			"is not implemented yet (wave-9c); use -gateway-authority dev")
+		return errors.New("-gateway-authority store-backed is refused on the worker: store-backed resolves grants from the " +
+			"coordinator's journaled store, which this worker cannot reach; run the gateway composition on the coordinator " +
+			"(fabricd -gateway-authority store-backed) or use -gateway-authority dev")
 	default:
-		return fmt.Errorf("unknown -gateway-authority %q (dev; store-backed pending wave-9c)", c.AuthorityMode)
+		return fmt.Errorf("unknown -gateway-authority %q (dev; store-backed runs on the coordinator)", c.AuthorityMode)
 	}
 	return nil
 }

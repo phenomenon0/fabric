@@ -137,7 +137,7 @@ func run() error {
 		// composition (grants resolvable, ledger dir prepared, roster synced)
 		// so the pieces are ready to hand to the gateway adapter on a node
 		// that runs it.
-		gatewayAuthority = flag.String("gateway-authority", "", "grant authority for the gateway effect path: dev (operator grant directory); store-backed is refused until durable grant rows exist in the store (F10)")
+		gatewayAuthority = flag.String("gateway-authority", "", "grant authority for the gateway effect path: dev (operator grant directory) or store-backed (journaled store grants/leases via the coordinator's protected store)")
 		gatewayGrants    = flag.String("gateway-grants-dir", "", "directory of coordinator-written grant documents (dev authority): grants/<id>.json, revocations/<id>")
 		gatewayLedger    = flag.String("gateway-ledger-dir", "", "directory for the durable send ledger; effects fail closed without one")
 		gatewayLedgerID  = flag.String("gateway-ledger-identity", "", "pinned send-ledger installation identity (empty self-mints on first open)")

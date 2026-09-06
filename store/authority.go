@@ -593,6 +593,23 @@ func (s *Store) RevokeLease(now time.Time, leaseID, reason string) error {
 	return tx.Commit()
 }
 
+// ResolveLeaseEntity returns the object entity a lease record covers — the
+// GrantAuthority.LeaseBound read half (FNDW9-01). The halgw send boundary uses
+// it to refuse a lease-scoped fence whose lease covers a different object than
+// the grant (cross-object lease claims). ErrLeaseNotFound when the lease id is
+// not recorded; the column is NOT NULL so a row always has an entity.
+func (s *Store) ResolveLeaseEntity(leaseID string) (string, error) {
+	var entity string
+	err := s.r.QueryRow(`SELECT entity_id FROM leases WHERE lease_id=?`, leaseID).Scan(&entity)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrLeaseNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return entity, nil
+}
+
 // ResolveLease reports the current fenced term/epoch of a lease and whether it
 // is held at `now` — held means state == active and now < expiry. This is the
 // GrantAuthority.Lease shape the halgw send boundary consumes; a lease whose

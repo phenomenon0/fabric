@@ -54,8 +54,8 @@ Run from `/home/omen/Documents/Project/fabric` with `GOTOOLCHAIN=auto`
 
 | Command | Result | Log |
 |---|---|---|
-| `GOTOOLCHAIN=auto go test -count=1 -timeout=500s ./cmd/fabricd/...` | exit 0 — 41/41 PASS (31 pre-existing + 7 F10 + 3 store-backed; Wave-9 re-run) | `fabricd-suite.log` |
-| `GOTOOLCHAIN=auto go vet ./cmd/fabricd/` | exit 0, no findings | `fabricd-vet.log` |
+| `GOTOOLCHAIN=auto go test -count=1 -timeout=600s ./cmd/fabricd/... ./cmd/fabric-worker/...` | exit 0 — fabricd 46/46 PASS (45 + FNDW9 lease-bound), fabric-worker PASS (FNDW9 re-run) | `fabricd-suite.log` |
+| `GOTOOLCHAIN=auto go vet ./cmd/fabricd/ ./cmd/fabric-worker/` | exit 0, no findings | `fabricd-vet.log` |
 | `GOTOOLCHAIN=auto go test -race -count=1 -timeout=300s -run 'TestGatewayStoreBacked' ./cmd/fabricd/` | exit 0 — no races | `gateway-store-race.log` |
 | `GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run 'TestGatewayStoreBacked' -v ./cmd/fabricd/` | exit 0 — 3/3 PASS | `gateway-store-verbose.log` |
 
@@ -150,3 +150,34 @@ read-only here). `-gateway-authority store-backed` is now a real mode:
     StoreAuthority enforces identically (live grant verifies, revoked grant
     stays refused, re-issuance works);
   - FNDW8-01/FNDW8-02 gates unchanged (config matrix + single projection).
+
+## FNDW9 repair section (findings-wave9-2026-09-05.md)
+
+- **FNDW9-01 (fixed).** `StoreAuthority` now implements `halgw.LeaseBound`:
+  `LeaseEntity` resolves the lease row's object `entity_id` via the new
+  minimal store read `store.Store.ResolveLeaseEntity` (additive helper added
+  to the stable store/authority.go, which this repair required and which no
+  concurrent agent was editing). With `var _ halgw.LeaseBound` in place,
+  `halgw.VerifyEffect`'s cross-object lease refusal now runs against the real
+  journaled leases of the store-backed authority — the FNDW8-03 fix is live
+  exactly where it matters. Test
+  `TestGatewayStoreBackedLeaseBoundCrossObject`: a lease-scoped renderer grant
+  with its matching store lease sends; presenting a live lease for a different
+  object (correct term/epoch) is refused LEASE_LOST `lease-object-mismatch`
+  with zero wire calls.
+- **FNDW9-02 (fixed).** fabricd `-gateway-authority` flag help now lists both
+  modes ("dev (operator grant directory) or store-backed (journaled store
+  grants/leases via the coordinator's protected store)"); fabric-worker's
+  gateway help no longer references the nonexistent "wave-9c" — it states
+  precisely that store-backed needs the coordinator's journaled store (which
+  the worker cannot reach), points at `fabricd -gateway-authority
+  store-backed`, and its validate test asserts the new wording.
+- **FNDW9-03 (documented).** The `IssuerKind: "coordinator-key"` pinning on
+  the store mapping is now documented in code as a structural assumption
+  (issuance is coordinator-surface-only today because only the store issuance
+  methods can write rows and workers cannot reach the store) with the required
+  store change recorded: an `issuer_kind` column on `grants` (default
+  `coordinator-key`, validated at issuance) mapped through, or issuance gated
+  behind a coordinator-only caller proof.
+- Re-verification logs: `fabricd-suite.log` (see commands), `fabricd-vet.log`,
+  `fabric-worker-suite.log`, `fabric-worker-vet.log`, `leasebound-race.log`.

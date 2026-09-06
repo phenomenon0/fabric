@@ -1,0 +1,6 @@
+=== RUN   TestFNDW9Rev2ShapeRefusalNamesMissingRev3Tables
+--- PASS: TestFNDW9Rev2ShapeRefusalNamesMissingRev3Tables (0.00s)
+=== RUN   TestFNDW9Rev1ShapeRefusalNamesBothGroups
+--- PASS: TestFNDW9Rev1ShapeRefusalNamesBothGroups (0.01s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.012s

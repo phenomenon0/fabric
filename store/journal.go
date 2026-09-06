@@ -294,10 +294,14 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	// table/column presence on the live database — it must run before
 	// journalTables introspection, which itself would fail on the missing
 	// tables.
-	if ok, err := journalShapeIsCurrentSchema(s.w); err != nil {
+	gaps, err := journalSchemaShapeGaps(s.w)
+	if err != nil {
 		return err
-	} else if !ok {
-		return ErrSchemaMigrationRequired
+	}
+	if len(gaps) > 0 {
+		// FNDW9-04: name exactly which rev-2 columns / rev-3 tables are
+		// missing so the operator knows what joint tooling would have to add.
+		return fmt.Errorf("%w: %s", ErrSchemaMigrationRequired, strings.Join(gaps, "; "))
 	}
 	for _, name := range journalTables {
 		rows, err := s.w.Query("PRAGMA table_info(" + quoteIdentifier(name) + ")")
@@ -525,18 +529,27 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	return nil
 }
 
-// journalShapeIsCurrentSchema reports whether the live database carries the
-// full current schema-revision shape: the revision-2 columns on tasks /
-// task_dependencies and the revision-3 grants/leases tables. It queries only
+// journalSchemaShapeGaps reports which pieces of the current schema-revision
+// shape are missing from a live database: the revision-3 grants/leases tables
+// and the revision-2 columns on tasks / task_dependencies. It queries only
 // sqlite_master / table_info directly, so it is safe to run before the
-// journalTables introspection (which assumes the tables exist).
-func journalShapeIsCurrentSchema(db *sql.DB) (bool, error) {
-	var tables int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('grants','leases')`).Scan(&tables); err != nil {
-		return false, err
+// journalTables introspection (which assumes the tables exist). The returned
+// strings name the exact missing elements so the migration-required refusal
+// tells the operator what joint tooling would have to add (FNDW9-04).
+func journalSchemaShapeGaps(db *sql.DB) ([]string, error) {
+	var gaps []string
+	var missingTables []string
+	for _, name := range []string{"grants", "leases"} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			missingTables = append(missingTables, name)
+		}
 	}
-	if tables != 2 {
-		return false, nil
+	if len(missingTables) > 0 {
+		gaps = append(gaps, "missing revision-3 tables: "+strings.Join(missingTables, ", "))
 	}
 	hasColumn := func(table, column string) (bool, error) {
 		var n int
@@ -545,6 +558,7 @@ func journalShapeIsCurrentSchema(db *sql.DB) (bool, error) {
 		}
 		return n == 1, nil
 	}
+	var missingColumns []string
 	for _, want := range [][2]string{
 		{"tasks", "cancellation_policy"},
 		{"task_dependencies", "ownership"},
@@ -552,13 +566,16 @@ func journalShapeIsCurrentSchema(db *sql.DB) (bool, error) {
 	} {
 		ok, err := hasColumn(want[0], want[1])
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if !ok {
-			return false, nil
+			missingColumns = append(missingColumns, want[0]+"."+want[1])
 		}
 	}
-	return true, nil
+	if len(missingColumns) > 0 {
+		gaps = append(gaps, "missing revision-2 columns: "+strings.Join(missingColumns, ", "))
+	}
+	return gaps, nil
 }
 
 func quoteIdentifier(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }

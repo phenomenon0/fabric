@@ -396,3 +396,66 @@ func TestGatewayStoreBackedAuthorityRestart(t *testing.T) {
 		t.Fatal("unknown grant verified")
 	}
 }
+
+// TestGatewayStoreBackedLeaseBoundCrossObject (FNDW9-01): StoreAuthority
+// implements halgw.LeaseBound, so VerifyEffect's cross-object lease check runs
+// against real journaled leases. A live lease on object B can never satisfy a
+// lease-scoped fence for object A, even with correct term/epoch; the matching
+// lease sends.
+func TestGatewayStoreBackedLeaseBoundCrossObject(t *testing.T) {
+	in := sbOpenInstall(t)
+	// Lease A covers the renderer object; grant GA is lease-scoped on it.
+	if err := in.st.IssueLease(gwFixtureNow, store.Lease{
+		LeaseID: "ls-a-render", EntityID: "ipad-b.panel", CapabilityID: "panel.render",
+		HolderPrincipalID: gwPrincipal, AuthorityTerm: 1, ResourceEpoch: 1,
+		ExpiresAtMS: gwGrantWindow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.st.IssueGrant(gwFixtureNow, store.Grant{
+		GrantID: "ga-render", IssuerID: "coordinator-1", Subject: gwPrincipal,
+		Audience: []string{gwEnforcer}, EntityID: "ipad-b.panel", CapabilityID: "panel.render",
+		Generation: "mock-g1", Operations: []string{"render"},
+		NotBeforeMS: 1757000000000, ExpiresAtMS: gwGrantWindow,
+		LeaseID: "ls-a-render", LeaseTerm: 1, LeaseEpoch: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An attacker's live lease on the HAL object B (same term/epoch shape).
+	if err := in.st.IssueLease(gwFixtureNow, store.Lease{
+		LeaseID: "ls-b-hal", EntityID: "ipad-b.hal", CapabilityID: "ipad-b.hal.control",
+		HolderPrincipalID: gwPrincipal, AuthorityTerm: 1, ResourceEpoch: 1,
+		ExpiresAtMS: gwGrantWindow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(actionID, leaseID string) map[string]any {
+		c := map[string]any{
+			"endpoint": sbEPRender, "method": "scene.present",
+			"action_id": actionID, "request_digest": "sha256:" + strings.Repeat("f", 64),
+			"expires_at_ms": gwGrantWindow - 600000, "grant_id": "ga-render",
+			"principal_id": gwPrincipal, "entity_id": "ipad-b.panel",
+			"capability_id": "panel.render", "observed_generation": "mock-g1",
+		}
+		if leaseID != "" {
+			c["lease_id"] = leaseID
+			c["authority_term"] = float64(1)
+			c["resource_epoch"] = float64(1)
+		}
+		return c
+	}
+	// Matching lease: sent.
+	if code, msg := sbCall(t, in, claim("sb-bound-1", "ls-a-render")); code != "" {
+		t.Fatalf("matching lease-scoped effect refused: %s %s", code, msg)
+	}
+	if len(in.fake.calls) != 1 || in.fake.calls[0] != "scene.present" {
+		t.Fatalf("wire calls = %v, want exactly scene.present", in.fake.calls)
+	}
+	// Cross-object lease (B against grant for A): refused LEASE_LOST, zero wire.
+	if code, msg := sbCall(t, in, claim("sb-cross-1", "ls-b-hal")); code != fabric.ErrLeaseLost.Code {
+		t.Fatalf("cross-object lease = %q (%s), want LEASE_LOST", code, msg)
+	}
+	if len(in.fake.calls) != 1 {
+		t.Fatalf("cross-object lease reached the wire: calls=%d", len(in.fake.calls))
+	}
+}

@@ -131,8 +131,8 @@ func TestWorkerGatewayValidateIsTheSingleGate(t *testing.T) {
 		})
 	}
 	if err := (workerGatewayConfig{AuthorityMode: "store-backed", GrantsDir: "g", LedgerDir: "l"}).Validate(); err == nil ||
-		!strings.Contains(err.Error(), "wave-9c") {
-		t.Fatalf("store-backed refusal = %v, want a precise wave-9c reason", err)
+		!strings.Contains(err.Error(), "coordinator") {
+		t.Fatalf("store-backed refusal = %v, want a precise reason pointing at the coordinator's store", err)
 	}
 }
 

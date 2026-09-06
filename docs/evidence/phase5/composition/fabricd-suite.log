@@ -1,3 +1,4 @@
-command: GOTOOLCHAIN=auto go test -count=1 -timeout=500s ./cmd/fabricd/...
-ok  	github.com/phenomenon0/fabric/cmd/fabricd	15.234s
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=600s ./cmd/fabricd/... ./cmd/fabric-worker/...
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	21.904s
+ok  	github.com/phenomenon0/fabric/cmd/fabric-worker	0.016s
 exit: 0

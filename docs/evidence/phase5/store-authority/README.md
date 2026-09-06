@@ -104,3 +104,30 @@ Run from `/home/omen/Documents/Project/fabric` with `GOTOOLCHAIN=auto`.
 - Joint schema-migration tooling (journaled DDL + revision advance) is still
   required to open pre-rev-3 projections; until it ships the shape gate fails
   closed (FNDW4-01 pattern extended to rev 3).
+
+## FNDW9-04 repairs — shape-gate refusal names the missing elements
+
+The protected-open shape gate (schema rev 3) now reports precisely which
+schema elements a pre-rev-3 projection is missing instead of a bare sentinel:
+`journalSchemaShapeGaps` (store/journal.go) enumerates "missing revision-3
+tables: grants, leases" and/or "missing revision-2 columns:
+tasks.cancellation_policy, task_dependencies.ownership,
+task_dependencies.cancel_policy", and `EnableJournal` returns
+`ErrSchemaMigrationRequired: <gaps>` (sentinel unchanged, so `errors.Is` and
+message checks for the joint-migration-tool wording still hold) before any
+introspection, replay or write.
+
+Tests (store/fndw9_gate_test.go): a canonical rev-2-shape DB (rev-2 columns
+present, no grants/leases tables) refuses with a message naming exactly the
+missing rev-3 tables and never mentioning rev-2 columns; journal head,
+projection marker and task rows unchanged (nothing replayed/written). A
+rev-1-shape DB (rev-2 fixture minus the three columns) refuses naming both
+groups and each exact column. Rev-3 clean opens and same-shape legacy
+adoption are unchanged (full suite).
+
+| Command | Exit | Log |
+|---|---|---|
+| `GOTOOLCHAIN=auto go test -count=1 ./store/...` | 0 | store-authority-fndw9-full-test.* |
+| `GOTOOLCHAIN=auto go vet ./store/` | 0 | store-authority-fndw9-vet.* |
+| `go test -count=1 -v -run 'TestFNDW9' ./store/` | 0 (2/2) | store-authority-fndw9-new-tests.* |
+| `go test -race -count=1 -run 'TestFNDW9' ./store/` | 0 | store-authority-fndw9-race.* |

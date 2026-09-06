@@ -71,13 +71,45 @@ assertions)
 - `go test -race` scoped to the new issuance/carrier/gateway tests → exit 0.
 - gofmt clean.
 
+## FNDW9-05 repair (this working tree): coordinator-only issuance by construction
+
+Wave-9 review finding FNDW9-05 (docs/evidence/phase9-review/findings-wave9-2026-09-05.md):
+root issuance was exported package functions over a bare `*store.Store`, so any
+code holding a store handle could mint. Repair, `effectgrant.go`:
+
+- **`fabric.Issuer` replaces the bare-store mint functions.** `Issue`/`Revoke`
+  are methods on `Issuer`, and the only way to obtain an `Issuer` is
+  `(*Fabric).Issuer()`, which yields a usable value only on a coordinator-bound
+  Fabric — a store AND a coordinator bound (the shapes `Open` with
+  `Config.Store` and fabricd's `Attach` build). The zero `Issuer` and any
+  Fabric without the coordinator binding refuse every mint/revoke with
+  `fabric.ErrNotCoordinator`. No exported function mints from a store handle
+  anymore.
+- Reads stay open: `fabric.Grant(st, id)` still resolves a durable row on any
+  journaled projection — a grant row is public evidence, not an authority the
+  reader holds (matches store.ResolveGrant being open).
+- `grant_test.go` now routes issuance through the coordinator surface
+  (journal store + `sched.New` coordinator + `fabric.Attach`, the fabricd
+  shape) and adds `TestNonCoordinatorCallerCannotMint`: the zero Issuer and a
+  coordinator-less attached Fabric both refuse Issue/Revoke with
+  `ErrNotCoordinator`, and no forged row is journaled. Parent-narrowing and
+  replay tests are unchanged in behavior but mint through the Issuer.
+
+### FNDW9-05 verification (fndw9-*.exit/stdout)
+- `GOTOOLCHAIN=auto go test -count=1 . ./store/...` → exit 0.
+- `GOTOOLCHAIN=auto go vet .` → exit 0.
+- `go test -race` scoped to the non-coordinator + coordinator issuance tests →
+  exit 0. gofmt clean.
+
 ## Required changes elsewhere (precise)
 1. Wave-9c: the store-backed GrantAuthority adapter (cmd/fabricd or halgw)
    implementing halgw.GrantAuthority over store.ResolveGrant/ResolveLease,
    consuming `scopedFromStoreGrant`; store-backed `-gateway-authority` is
    refused until then (both daemon and worker).
-2. The coordinator approval flow owner should call `fabric.IssueGrant`/
-   `RevokeGrant` at the approve/cancel edges to make issuance-on-approval and
-   revocation-on-cancel end to end (the seam + persistence are proven here).
+2. The coordinator approval flow owner should call `Issuer.Issue`/`Revoke` on
+   the coordinator-bound Fabric at the approve/cancel edges to make
+   issuance-on-approval and revocation-on-cancel end to end (the seam +
+   persistence are proven here; minting is now coordinator-only by
+   construction rather than by caller discipline).
 3. A lease authority for lease-scoped renderer verbs remains F10 OPEN (the dev
    authority fails closed on any lease claim).
