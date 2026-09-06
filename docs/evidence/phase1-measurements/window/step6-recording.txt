@@ -1,0 +1,8 @@
+=== Class D step 6 retry: bounded recording 20:42:58Z ===
+device: /dev/video3 (ConferenceCam CC3000e; operator confirmed non-sensitive)
+record_exit=0
+-rw-r--r--. 1 omen omen 1624608 Sep  6 15:43 /tmp/classd-record-20260906T204258Z.mp4
+size_bytes=1624608
+e8481658cd1c9912e662615e38c5cd2dcb4c06a57cf3608a7811d203756260fa  /tmp/classd-record-20260906T204258Z.mp4
+duration_s=10.000000
+finalized artifact (deleted after finalize per CT25 policy): /tmp/classd-record-20260906T204258Z.mp4

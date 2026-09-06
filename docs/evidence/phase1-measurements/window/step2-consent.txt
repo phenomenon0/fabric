@@ -1,0 +1,52 @@
+=== Class D step 2: OS-consent flow 2026-09-06T20:36:26Z ===
+--- capture tooling present? ---
+gst-launch-1.0 yes
+ffmpeg yes
+pw-record yes
+gnome-screenshot no
+Factory Details:
+--- portal CreateSession (consent dialog should appear) ---
+Error parsing parameter 1 of type “a{sv}”: unable to infer type:
+  {'handle_token': <'dsh-window1'>, 'session_handle_token': <'dsh-sess1'>, 'options': <{}>}
+                                                                                       ^^  
+
+=== retry CreateSession 20:36:35Z ===
+Error: GDBus.Error:org.freedesktop.DBus.Error.NoReply: Remote peer disconnected
+
+=== FINDING (recorded 2026-09-06T20:40Z) ===
+ScreenCast consent flow NOT drivable from this agent context:
+- agent runs in session 1 (systemd manager session, ptyxis terminal scope);
+  graphical desktop is session 3 (wayland, seat0, active).
+- Portal v5 present; org.gnome.Mutter.ScreenCast + RemoteDesktop backends
+  reachable; gnome-shell /org/gnome/Shell/ScreenCast is an empty node
+  (normal for this GNOME where portal uses Mutter).
+- ScreenCast.CreateSession from session 1 consistently returns
+  NoReply/remote-peer-disconnected; no consent dialog appears; portal
+  restart did not change this. No portal-side error logged.
+=> F02 capture-consent path needs an interactive session-3 caller.
+   Next: operator runs the trigger from a desktop terminal, or the DSH
+   host is started inside the graphical session.
+Class D status after step 0/2: devices re-confirmed (Mac Studio + iPhone
+AirPlay/RAOP/VNC; NO Cast/TV advertisement -> TV steps pending); local
+consent-flow test deferred to session-3 execution; camera-recording step
+(pending operator nod) does NOT require the portal.
+
+=== Consent-flow run (session 3, operator-executed) 2026-09-06T20:45Z ===
+Result: DENIED (operator report). Pickers appeared; denial path returned
+cleanly with no capture and no fallback.
+=> F02 NEGATIVE EVIDENCE: OS capture-consent dialog presence + refusal path
+   verified on the graphical session; denial rejects with no fallback
+   (CT17-style negative). Positive capture path (Allow) still pending.
+
+=== Window close-out 2026-09-06T20:50Z ===
+Positive consent/capture path NOT established in this attempt: from the
+agent session (session 1) portal calls fail (NoReply); from the graphical
+session the async Request/Response flow did not visibly complete - no
+picker observed in the final python run and no capture file produced.
+Earlier operator report of "denied" remains unclassified (dialog vs abort
+text). => F02 positive capture evidence PENDING (environment/caller-context
+limited); the camera-recording step (step6, CT25 positive on real hardware)
+stands as this window's executed device evidence. TV/Cast, beams, fleet
+steps remain pending per sheet. Abort reason: consent-flow unexpected
+behavior (no dialog, no error) - recorded, not retried further per window
+discipline.

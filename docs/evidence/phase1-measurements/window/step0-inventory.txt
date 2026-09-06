@@ -1,0 +1,37 @@
+=== Class D window step 0/1 2026-09-06T20:36:03Z ===
+--- mdns browse (25s) ---
++ wlp6s0 IPv4 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
+= wlp6s0 IPv4 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
++ wlp6s0 IPv4 CEA789C55B61@HUD910349                        _raop._tcp           local
+= wlp6s0 IPv4 CEA789C55B61@HUD910349                        _raop._tcp           local
++ wlp6s0 IPv4 Depth___s Mac Studio                          _airplay._tcp        local
+= wlp6s0 IPv4 Depth___s Mac Studio                          _airplay._tcp        local
++ wlp6s0 IPv4 Depth___s Mac Studio                          _rfb._tcp            local
+= wlp6s0 IPv4 Depth___s Mac Studio                          _rfb._tcp            local
++ wlp6s0 IPv4 HUD910349                                     _airplay._tcp        local
+= wlp6s0 IPv4 HUD910349                                     _airplay._tcp        local
++ wlp6s0 IPv6 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
+= wlp6s0 IPv6 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
++ wlp6s0 IPv6 Depth___s Mac Studio                          _airplay._tcp        local
+= wlp6s0 IPv6 Depth___s Mac Studio                          _airplay._tcp        local
++ wlp6s0 IPv6 Depth___s Mac Studio                          _rfb._tcp            local
+= wlp6s0 IPv6 Depth___s Mac Studio                          _rfb._tcp            local
+--- cameras ---
+/dev/video0
+/dev/video10
+/dev/video3
+/dev/video4
+--- portal dbus ---
+(<uint32 5>,)
+--- tools ---
+/usr/bin/gnome-network-displays
+/usr/bin/ffmpeg
+--- neighbors ---
+10.0.0.1 dev wlp6s0 lladdr ac:4c:a5:54:21:57 REACHABLE 
+10.0.0.141 dev wlp6s0 lladdr 68:e5:80:9a:17:57 REACHABLE 
+10.0.0.172 dev wlp6s0 lladdr 98:28:a6:bd:5b:56 REACHABLE 
+fe80::ae4c:a5ff:fe54:2157 dev wlp6s0 lladdr ac:4c:a5:54:21:57 router REACHABLE 
+2601:249:8882:b790:49c5:92f5:ec1:6170 dev wlp6s0 lladdr 68:e5:80:9a:17:57 REACHABLE 
+2601:249:8882:b790:10b7:271:ddf6:b0e0 dev wlp6s0 lladdr 68:e5:80:9a:17:57 REACHABLE 
+fe80::890:ea6a:75d0:9c20 dev wlp6s0 lladdr 68:e5:80:9a:17:57 REACHABLE 
+2601:249:8882:b790:706b:4b9a:7bd6:9351 dev wlp6s0 lladdr 68:e5:80:9a:17:57 REACHABLE 
