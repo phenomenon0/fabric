@@ -1,0 +1,50 @@
+{
+  "command": [
+    "env",
+    "GOTOOLCHAIN=auto",
+    "go",
+    "test",
+    "-json",
+    "-count=1",
+    "-timeout=600s",
+    "./cmd/fabricd/...",
+    "-run",
+    "Test(E2E|GatewayF10|GatewayStoreBacked|Phase6|Phase8Restart)"
+  ],
+  "cwd": ".",
+  "started_at": "2026-09-06T10:22:46.965783+00:00",
+  "duration_seconds": 20.316,
+  "exit_code": 0,
+  "counts": {
+    "test.pass": 24,
+    "subtest.pass": 13
+  },
+  "scenarios_run": [
+    "TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart",
+    "TestE2ECheckpointRecoveryAtTheFabricdBoundary",
+    "TestE2EFailClosedOnWrongJournalSchemaMismatchAndLostArtifacts",
+    "TestE2EMigCoordinatorRestartRebindsUnclaimedChild",
+    "TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce",
+    "TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover",
+    "TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters",
+    "TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes",
+    "TestGatewayF10ComposeValidateIsTheSingleGate",
+    "TestGatewayF10DevAuthoritySingleProjectionWiring",
+    "TestGatewayF10EffectWithoutGrantFailsClosed",
+    "TestGatewayF10GrantedEffectSendsAndLedgerRecords",
+    "TestGatewayF10LeaseScopedRendererEffectFailsClosed",
+    "TestGatewayF10RevocationFailsClosed",
+    "TestGatewayF10WithdrawnAndStaleGenerationRefuse",
+    "TestGatewayStoreBackedAuthorityRestart",
+    "TestGatewayStoreBackedControlEffectPath",
+    "TestGatewayStoreBackedLeaseBoundCrossObject",
+    "TestGatewayStoreBackedLeaseScopedRenderer",
+    "TestPhase6CameraDisconnectMidEffect",
+    "TestPhase6CameraGenerationAdvanceInvalidates",
+    "TestPhase6CameraViewAndRecordAuthority",
+    "TestPhase6ExpiryLimitsStartOnly",
+    "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+  ],
+  "stdout_sha256": "56d25231d7a9112e24b7d3f70e978417edeff8dccdb6d7df19e54bc69a814a5f",
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

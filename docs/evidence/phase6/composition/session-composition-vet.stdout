@@ -1,0 +1,2 @@
+$ GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./cmd/fabricd/ ./cmd/fabric-worker/
+exit=0

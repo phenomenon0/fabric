@@ -1,0 +1,7 @@
+$ time GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=180s -run TestSSFrame ./adapters/halgw/
+ok  	github.com/phenomenon0/fabric/adapters/halgw	1.015s
+
+real	0m1.545s
+user	0m0.721s
+sys	0m0.230s
+exit=0

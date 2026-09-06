@@ -117,11 +117,48 @@ func onNodeManifest(f *onNodeFx, over ...func(*OnNodeManifest)) OnNodeManifest {
 // start drives the coordinator's fenced Start handler as the leased worker.
 func (f *onNodeFx) start() error {
 	f.t.Helper()
-	b, err := proto.Marshal(&fabricv0.Start{TaskId: f.jobID, Epoch: f.epoch, WorkerId: f.worker})
+	return startOn(f.c, f.jobID, f.epoch, f.worker)
+}
+
+// startOn drives the fenced Start handler of an arbitrary coordinator (used to
+// Start through a coordinator that replaced f.c, simulating a restart).
+func startOn(c *Coordinator, task string, epoch uint64, worker string) error {
+	b, err := proto.Marshal(&fabricv0.Start{TaskId: task, Epoch: epoch, WorkerId: worker})
+	if err != nil {
+		return err
+	}
+	return c.onStart(bus.Msg{Subject: bus.SubjStart("home", worker), Data: b})
+}
+
+// restart returns a fresh coordinator over the same journal-backed store — the
+// shape of a coordinator process restart: the ledger (tasks, leases, run
+// journal rows) survives, the in-memory on-node session registry starts empty.
+func (f *onNodeFx) restart() *Coordinator {
+	f.t.Helper()
+	return New(Config{Store: f.s, Bus: inproc.New(), Cell: "home",
+		Now: func() time.Time { return onNodeNow }, Log: onNodeQuiet()})
+}
+
+// leaseAnotherJob submits and leases a second task on the same store, for
+// cross-session collision tests.
+func (f *onNodeFx) leaseAnotherJob(key, worker string) (string, uint64) {
+	f.t.Helper()
+	id, _, err := f.s.Submit(onNodeNow, store.Submission{
+		Queue: "batch", Capability: "onnode.infer", Request: []byte("job"),
+		Requires: map[string]int64{"cpu_milli": 1}, RequestFP: []byte("fp"),
+		Idempotent: true, IdempotencyKey: key,
+	})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return f.c.onStart(bus.Msg{Subject: bus.SubjStart("home", f.worker), Data: b})
+	if moved, err := f.s.Admit(onNodeNow, id); err != nil || !moved {
+		f.t.Fatalf("admit second job: %v %v", moved, err)
+	}
+	epoch, err := f.s.Lease(onNodeNow, id, worker, onNodeNow.Add(time.Hour), map[string]int64{"cpu_milli": 1})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id, epoch
 }
 
 func (f *onNodeFx) events() []store.Event {
@@ -402,5 +439,331 @@ func TestOnNodeTeardownIsExactlyOnceAndJournalReplaysRelease(t *testing.T) {
 	}
 	if !manifest || !teardown {
 		t.Fatalf("journal replay lost session rows: manifest=%v teardown=%v", manifest, teardown)
+	}
+}
+
+// --- FNDW10-01: the on-Start binding gate survives a coordinator restart ---
+//
+// A crash between BindOnNodeSession (leases issued, manifest journaled) and
+// Start used to leave the new coordinator's session registry empty, so the
+// gate silently no-oped and a job could start with a binding lease that was
+// released/revoked/expired in the interim. The registry is now rebuilt from
+// the journaled ONNODE.MANIFEST rows on demand at the first session lookup
+// (sessionFor, the exact seam onStart's gate uses), so a restarted coordinator
+// refuses exactly what the pre-crash coordinator would have refused.
+
+// countEventsOfType counts run-journal rows of one type on one task.
+func countEventsOfType(t *testing.T, s *store.Store, task, typ string) int {
+	t.Helper()
+	evs, err := s.Events(task, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range evs {
+		if e.Type == typ {
+			n++
+		}
+	}
+	return n
+}
+
+// TestOnNodeRestartGateRefusesReleasedBinding: bind, restart the coordinator
+// (fresh registry over the same store), the restore keeps the session while
+// both binding leases hold, then one binding lease is released before the
+// worker starts — the rebuilt session flows through the existing on-Start gate
+// and the Start is refused, exactly as it would have been without a restart.
+func TestOnNodeRestartGateRefusesReleasedBinding(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	c2 := f.restart()
+	// First lookup restores the session from the journaled manifest; both
+	// binding leases still hold, so the session is kept whole.
+	sess, ok := c2.sessionFor(f.jobID)
+	if !ok || sess.manifest.SessionID != m.SessionID {
+		t.Fatalf("restarted coordinator did not restore the bound session (ok=%v)", ok)
+	}
+	if _, ok := c2.onnode.get(m.SessionID); !ok {
+		t.Fatal("restored session is not registered")
+	}
+	// The consumer fence is released after the restart, before the worker
+	// starts ("released meanwhile").
+	if err := f.s.ReleaseLease(onNodeNow, "lease-infer-7a"); err != nil {
+		t.Fatalf("release consumer lease: %v", err)
+	}
+	if err := startOn(c2, f.jobID, f.epoch, f.worker); !errors.Is(err, ErrOnNodeIncomplete) {
+		t.Fatalf("start after restart with a released binding = %v, want ErrOnNodeIncomplete", err)
+	}
+	if got := f.state(); got == "running" {
+		t.Fatal("partial activation after restart: job started without its full binding set")
+	} else if got != "leased" {
+		t.Fatalf("job state after refused start = %q, want leased (never running)", got)
+	}
+	if !f.hasEvent(OnNodeRejectedEvent) {
+		t.Fatal("no ONNODE.REJECTED row was journaled for the refused start after restart")
+	}
+	// The session was restored whole (no incomplete-binding note at restore);
+	// the gate alone refused once the lease was released.
+	if f.hasEvent(OnNodeRestoreEvent) {
+		t.Fatal("unexpected ONNODE.RESTORE note: the binding set held at restore")
+	}
+}
+
+// TestOnNodeRestartAllowsStartWhenBindingsHeld: after a restart with every
+// required binding lease still held, the rebuilt session flows through the
+// gate and the job starts normally.
+func TestOnNodeRestartAllowsStartWhenBindingsHeld(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	c2 := f.restart()
+	if err := startOn(c2, f.jobID, f.epoch, f.worker); err != nil {
+		t.Fatalf("start after restart with all bindings held refused: %v", err)
+	}
+	if got := f.state(); got != "running" {
+		t.Fatalf("job state after start = %q, want running", got)
+	}
+	if _, ok := c2.onnode.get(m.SessionID); !ok {
+		t.Fatal("restored session is not registered on the restarted coordinator")
+	}
+	if countEventsOfType(t, f.s, f.jobID, OnNodeManifestEvent) != 1 {
+		t.Fatal("restart duplicated the journaled manifest row")
+	}
+}
+
+// TestOnNodeRestartWithoutManifestsIsUnchanged: a restarted coordinator over a
+// store with no ONNODE rows starts plain jobs exactly as before — the gate
+// must not regress tasks that were never bound.
+func TestOnNodeRestartWithoutManifestsIsUnchanged(t *testing.T) {
+	f := newOnNodeFx(t) // job leased, never bound
+	c2 := f.restart()
+	if err := startOn(c2, f.jobID, f.epoch, f.worker); err != nil {
+		t.Fatalf("plain start through a restarted coordinator refused: %v", err)
+	}
+	if got := f.state(); got != "running" {
+		t.Fatalf("job state = %q, want running (no gate regression)", got)
+	}
+}
+
+// TestOnNodeRestartDoesNotRestoreTornDownSessions: a session whose journal
+// carries ONNODE.TEARDOWN was closed and stays forgotten across a restart —
+// exactly as if the same process had torn it down (its Start is ungated in
+// both worlds).
+func TestOnNodeRestartDoesNotRestoreTornDownSessions(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, err := f.c.TeardownOnNodeSession(onNodeNow, m.SessionID); err != nil {
+		t.Fatalf("teardown: %v", err)
+	}
+	c2 := f.restart()
+	if sess, ok := c2.sessionFor(f.jobID); ok {
+		t.Fatalf("torn-down session was restored: %+v", sess)
+	}
+	if _, ok := c2.onnode.get(m.SessionID); ok {
+		t.Fatal("torn-down session registered on the restarted coordinator")
+	}
+	if err := startOn(c2, f.jobID, f.epoch, f.worker); err != nil {
+		t.Fatalf("start after restart of a torn-down session refused: %v", err)
+	}
+}
+
+// TestOnNodeRestartRestoresDegradedSessionWithNote: a session whose binding
+// lease was revoked before the restart is still restored (so its Start is
+// refused and teardown can release what remains held), and the restore is
+// journaled as a best-effort ONNODE.RESTORE note.
+func TestOnNodeRestartRestoresDegradedSessionWithNote(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	// The capture fence is revoked while the coordinator is "down".
+	if err := f.s.RevokeLease(onNodeNow, "lease-cam-inf1", "revoked-before-restart"); err != nil {
+		t.Fatalf("revoke capture lease: %v", err)
+	}
+	c2 := f.restart()
+	sess, ok := c2.sessionFor(f.jobID)
+	if !ok || sess.manifest.SessionID != m.SessionID {
+		t.Fatalf("degraded session was not restored (ok=%v)", ok)
+	}
+	if countEventsOfType(t, f.s, f.jobID, OnNodeRestoreEvent) != 1 {
+		t.Fatal("no ONNODE.RESTORE note was journaled for the degraded restore")
+	}
+	// Start is refused: the durable manifest says the job was bound and one of
+	// its bindings no longer holds — partial activation never happens, with or
+	// without a restart in between.
+	if err := startOn(c2, f.jobID, f.epoch, f.worker); !errors.Is(err, ErrOnNodeIncomplete) {
+		t.Fatalf("start after restart with a revoked binding = %v, want ErrOnNodeIncomplete", err)
+	}
+	// Teardown through the restarted coordinator still releases the hold that
+	// survived (the consumer lease), exactly once.
+	released, err := c2.TeardownOnNodeSession(onNodeNow, m.SessionID)
+	if err != nil {
+		t.Fatalf("teardown through the restarted coordinator: %v", err)
+	}
+	if released != 1 {
+		t.Fatalf("released %d leases, want 1 (the revoked capture is not re-released)", released)
+	}
+	if f.leaseHeld("lease-infer-7a") {
+		t.Fatal("consumer lease still held after teardown through the restarted coordinator")
+	}
+}
+
+// TestOnNodeRestartIdempotentRebindTolerates: re-binding the identical
+// manifest after a restart (the registry was restored from the journal) is the
+// idempotent re-bind — it re-verifies, journals nothing new, and does not
+// double any lease.
+func TestOnNodeRestartIdempotentRebindTolerates(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	c2 := f.restart()
+	if err := c2.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("idempotent re-bind through a restarted coordinator refused: %v", err)
+	}
+	if countEventsOfType(t, f.s, f.jobID, OnNodeManifestEvent) != 1 {
+		t.Fatal("idempotent re-bind duplicated the journaled manifest row")
+	}
+	if !f.leaseHeld("lease-cam-inf1") || !f.leaseHeld("lease-infer-7a") {
+		t.Fatal("a binding lease was lost by the idempotent re-bind")
+	}
+}
+
+// --- FNDW10-02: BindOnNodeSession's ErrLeaseConflict tolerance is conditional ---
+
+// TestOnNodeIdempotentRebindToleratesAndReVerifies: re-binding the identical
+// manifest in-process (the normal idempotent re-bind) tolerates the lease
+// collisions, re-verifies every binding still holds, journals nothing new, and
+// refuses once a binding was revoked in between.
+func TestOnNodeIdempotentRebindToleratesAndReVerifies(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("idempotent re-bind refused: %v", err)
+	}
+	if countEventsOfType(t, f.s, f.jobID, OnNodeManifestEvent) != 1 {
+		t.Fatal("idempotent re-bind duplicated the journaled manifest row")
+	}
+	if !f.leaseHeld("lease-cam-inf1") || !f.leaseHeld("lease-infer-7a") {
+		t.Fatal("a binding lease was lost by the idempotent re-bind")
+	}
+	// The re-bind re-verifies, it does not paper over a revoked fence.
+	if err := f.s.RevokeLease(onNodeNow, "lease-infer-7a", "revoked-between-rebinds"); err != nil {
+		t.Fatalf("revoke consumer lease: %v", err)
+	}
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); !errors.Is(err, ErrOnNodeIncomplete) {
+		t.Fatalf("re-bind with a revoked binding = %v, want ErrOnNodeIncomplete", err)
+	}
+}
+
+// TestOnNodeConflictDifferentObjectRefused: a manifest whose binding names a
+// lease id already held by ANOTHER session for a DIFFERENT object is refused
+// with ErrOnNodeBindingConflict — nothing is bound, the foreign lease keeps
+// its holder, and the first session is untouched.
+func TestOnNodeConflictDifferentObjectRefused(t *testing.T) {
+	f := newOnNodeFx(t)
+	m1 := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m1, true); err != nil {
+		t.Fatalf("bind session 1: %v", err)
+	}
+	jobB, _ := f.leaseAnotherJob("onnode-job-b", "node-y.boot")
+	m2 := OnNodeManifest{
+		SessionID: "ss-cam-infer-2", JobID: jobB,
+		SourceNode: "node-y", SourceEntity: "node-y.cam", SourceGeneration: "mock-g1",
+		ExpiresAtMS: onNodeNow.Add(2 * time.Hour).UnixMilli(),
+		Ops:         []string{"consume"},
+		Bindings: []OnNodeBinding{
+			// Collides with session 1's capture lease, but for node-y.cam —
+			// a DIFFERENT object under the same lease id.
+			{BindingID: "bind-cam-source", Role: OnNodeRoleCapture, EntityID: "node-y.cam",
+				CapabilityID: "node-y.camera", LeaseID: "lease-cam-inf1", Required: true},
+			{BindingID: "bind-infer-consumer", Role: OnNodeRoleConsumer, EntityID: "node-y.infer",
+				CapabilityID: "node-y.compute", LeaseID: "lease-infer-2b", Required: true},
+		},
+	}
+	if err := f.c.BindOnNodeSession(onNodeNow, m2, true); !errors.Is(err, ErrOnNodeBindingConflict) {
+		t.Fatalf("bind of a different object under session 1's lease = %v, want ErrOnNodeBindingConflict", err)
+	}
+	// Nothing bound: no manifest row for session 2, no registration, session
+	// 1's lease still held by session 1.
+	if countEventsOfType(t, f.s, jobB, OnNodeManifestEvent) != 0 {
+		t.Fatal("the refused session 2 still journaled a manifest")
+	}
+	if _, ok := f.c.onnode.get(m2.SessionID); ok {
+		t.Fatal("the refused session 2 is registered")
+	}
+	if _, ok := f.c.onnode.get(m1.SessionID); !ok {
+		t.Fatal("session 1 was disturbed by the refused bind")
+	}
+	if _, _, held, err := f.s.ResolveLease(onNodeNow, "lease-cam-inf1"); err != nil || !held {
+		t.Fatalf("session 1's lease after the refused bind: held=%v err=%v", held, err)
+	}
+}
+
+// TestOnNodeConflictDifferentHolderSameObjectRefused: a DIFFERENT session
+// reusing a held lease id for the SAME object is still a foreign-holder
+// collision — lease ids are exclusive per session — and is refused.
+func TestOnNodeConflictDifferentHolderSameObjectRefused(t *testing.T) {
+	f := newOnNodeFx(t)
+	m1 := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m1, true); err != nil {
+		t.Fatalf("bind session 1: %v", err)
+	}
+	jobB, _ := f.leaseAnotherJob("onnode-job-c", "node-y.boot")
+	m2 := OnNodeManifest{
+		SessionID: "ss-cam-infer-3", JobID: jobB,
+		SourceNode: "node-x", SourceEntity: "node-x.cam", SourceGeneration: "mock-g1",
+		ExpiresAtMS: onNodeNow.Add(2 * time.Hour).UnixMilli(),
+		Ops:         []string{"consume"},
+		Bindings: []OnNodeBinding{
+			// Same object as session 1's capture, but a different session,
+			// capability and holder under the same lease id.
+			{BindingID: "bind-cam-source", Role: OnNodeRoleCapture, EntityID: "node-x.cam",
+				CapabilityID: "node-x.camera-b", LeaseID: "lease-cam-inf1", Required: true},
+		},
+	}
+	if err := f.c.BindOnNodeSession(onNodeNow, m2, true); !errors.Is(err, ErrOnNodeBindingConflict) {
+		t.Fatalf("bind of a different holder under session 1's lease = %v, want ErrOnNodeBindingConflict", err)
+	}
+	if _, ok := f.c.onnode.get(m2.SessionID); ok {
+		t.Fatal("the refused session is registered")
+	}
+	if countEventsOfType(t, f.s, jobB, OnNodeManifestEvent) != 0 {
+		t.Fatal("the refused session journaled a manifest")
+	}
+}
+
+// TestOnNodeRebindDifferentManifestRefused: the same session id may never be
+// re-bound with a different manifest than the one journaled — that would
+// silently diverge the in-memory gate from the durable record.
+func TestOnNodeRebindDifferentManifestRefused(t *testing.T) {
+	f := newOnNodeFx(t)
+	m := onNodeManifest(f)
+	if err := f.c.BindOnNodeSession(onNodeNow, m, true); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	changed := onNodeManifest(f, func(mm *OnNodeManifest) { mm.SourceGeneration = "mock-g2" })
+	if err := f.c.BindOnNodeSession(onNodeNow, changed, true); !errors.Is(err, ErrOnNodeBindingConflict) {
+		t.Fatalf("re-bind with a different manifest = %v, want ErrOnNodeBindingConflict", err)
+	}
+	sess, ok := f.c.onnode.get(m.SessionID)
+	if !ok || sess.manifest.SourceGeneration != "mock-g1" {
+		t.Fatalf("registered manifest changed by the refused re-bind: %+v", sess)
+	}
+	if countEventsOfType(t, f.s, f.jobID, OnNodeManifestEvent) != 1 {
+		t.Fatal("the refused re-bind duplicated the journaled manifest row")
 	}
 }

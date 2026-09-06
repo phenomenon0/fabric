@@ -124,3 +124,89 @@ in this directory. `./registry/` also re-verified green alongside (exit 0).
 - `SessionManager` is package-local state keyed by session id; cross-process
   session durability (beyond ledger-recorded cleanup receipts) is out of scope
   for this adapter-side wave.
+
+---
+
+## Wave-11 repairs — FNDW10-03/-04 (phase10-review findings)
+
+Date: work-packet at repo HEAD `7bf8cca`. Owner scope: `adapters/halgw/`
+(session.go) + this evidence directory. FNDW10-05 is owned by the sched agent
+(per packet) and skipped here. No git ops. Sources:
+docs/evidence/phase10-review/findings-wave10-2026-09-05.md.
+
+### Finding → fix (file:func)
+
+| Finding | Fix | file:func |
+|---|---|---|
+| FNDW10-03 (MINOR) consumer-grant authorization and `WatchdogStop` rely on caller-declared identities without object binding | (a) `authorizeConsumers` now binds every resolved consumer grant to the session's registry-verified source: a grant whose `EntityID` ≠ the session's `SourceEntityID` refuses Open (`grant-source-mismatch`), and a grant pinned to a generation ≠ `SourceGeneration` refuses (`stale-source-generation`) — a consume/persist grant for object A never authorizes a consumer on source B. (b) `SessionManagerConfig.Enforcer` carries the enforcing principal from the adapter/authority context; a spec whose recording watchdog is owned by anyone else is refused at Open, and `WatchdogStop` accepts only the enforcer (with the declared owner string used only as a documented fallback when no enforcer is configured) — naming the owner string is no longer enough to stop recording | `session.go:authorizeConsumers/Open/WatchdogStop` |
+| FNDW10-04 (MINOR) no in-session expiry enforcement or reclamation; the session map grows without bound | Expiry is now enforced on every access: `Frame` and `StartRecording` stop an expired session's frames/recording (bounded stop at the declared `ExpiresAtMS`, never a caller timer), transition it to `closed`, record a cleanup receipt (`stopped`, observation not claimed), and reclaim the row immediately. `Reap` sweeps expired and terminal (`closed`/`disconnected`/`uncertain`) sessions so the map returns to baseline, `Open` sweeps first, and an optional `SessionManagerConfig.MaxSessions` cap refuses growth under churn (`session-limit-reached`) | `session.go:expiredLocked/expireLocked/reapLocked/Reap/Len/Frame/StartRecording/Open` |
+
+### Tests (4 new, `session_fndw10_test.go`)
+
+| Test | Asserts |
+|---|---|
+| `TestSSGrantMustBindToSessionSourceAtOpen` | consume grant on mic-B refused for a node-x.cam session (`grant-source-mismatch`); source-bound grant opens; stale-generation grant refused |
+| `TestSSStopRequiresEnforcerContext` | watchdog not owned by the configured enforcer refused at Open; a caller that merely names the owner string cannot stop; the enforcer can |
+| `TestSSExpiryStopsFramesAndRecordingAndReclaims` | past `ExpiresAtMS`: frames refused, running recording stopped, rows reclaimed (Len drops to baseline), expiry cleanup receipts recorded, id re-openable inside the bound |
+| `TestSSSessionChurnStaysBounded` | 10-session burst reclaimed by `Reap` (Len 0); `MaxSessions` cap refuses the excess session |
+
+### Test commands and exit codes (recorded)
+
+| Check | Command | Exit |
+|---|---|---|
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/...` | 0 (87 top-level tests; 4 new) |
+| Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/` | 0 |
+| Race (session tests) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=300s -run TestSS ./adapters/halgw/` | 0 (≈1.0 s) |
+| Format / whitespace | `gofmt -l adapters/halgw/`; `git diff --check` | clean |
+
+Raw outputs: `fndw10-tests.stdout`, `fndw10-vet.stdout`, `fndw10-race.stdout`
+in this directory.
+
+### Files changed
+
+- `adapters/halgw/session.go` (edited), `adapters/halgw/session_fndw10_test.go`
+  (new). No other files touched.
+
+### Residual notes
+
+- FNDW10-01/-02 (sched onnode binding gate across restart; lease-conflict scope
+  comparison) and FNDW10-05 (Frame-vs-stop race) belong to other owners /
+  remain tracked per the packet; FNDW10-06..-10 are NOTE/verified items.
+
+---
+
+## Wave-11b repair — FNDW10-05 (corrected routing; adapters/halgw/session.go)
+
+Date: follow-on work-packet at repo HEAD `7bf8cca`. The phase10-review note
+(FNDW10-05) was first routed to the sched agent, then corrected: this repair
+belongs to `adapters/halgw/session.go`. Evidence and logs appended here.
+
+### Finding → fix
+
+| Finding | Fix | file:func |
+|---|---|---|
+| FNDW10-05 (MINOR) a narrow Frame-vs-WatchdogStop race could queue one frame on a stopping session: Frame checked `state == active` under the lock, released it, ran the registry recheck, then pushed into the consumer queue without re-checking state | Frame now admits a frame in a second critical section: after the source recheck it re-acquires the manager lock, re-checks that the session is still live/active/not expired, and pushes under the same lock — so a stop observed before admission can never leave a frame queued or delivered past it. A frame arriving on a stopping/stopped/expired session is refused (`session-not-open` / `session-expired`) and dropped. A `verifyHook` test seam parks a frame between the two sections for deterministic interleaving | `session.go:Frame/verify` |
+
+### Tests (2 new, `session_fndw10_test.go`)
+
+| Test | Asserts |
+|---|---|
+| `TestSSFrameVsWatchdogStopRace` | deterministic interleave: a frame parked in the source-recheck seam while the enforcer watchdog stops the session is refused (`session-not-open`) when released — nothing delivered past stop; a later frame is also refused |
+| `TestSSFrameStopConcurrency` | 64 frame goroutines racing two `WatchdogStop`s (run under `-race`): no panic/race; after the stop completes every later frame is refused |
+
+### Test commands and exit codes (recorded)
+
+| Check | Command | Exit |
+|---|---|---|
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/...` | 0 (89 top-level tests; 2 new) |
+| Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/` | 0 |
+| Race (new tests) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=180s -run TestSSFrame ./adapters/halgw/` | 0 (≈1.0 s) |
+| Format / whitespace | `gofmt -l adapters/halgw/`; `git diff --check` | clean |
+
+Raw outputs: `fndw10-05-tests.stdout`, `fndw10-05-vet.stdout`,
+`fndw10-05-race.stdout` in this directory.
+
+### Files changed
+
+- `adapters/halgw/session.go` (edited), `adapters/halgw/session_fndw10_test.go`
+  (extended). No other files touched.

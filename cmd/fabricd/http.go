@@ -103,6 +103,13 @@ func routes(f *fabric.Fabric, st *store.Store, log *slog.Logger) http.Handler {
 		reply(w, v, err)
 	})
 
+	// Phase-8 ops control surface (ops.go): coordinator-truthful drain/status
+	// rows over the attached coordinator Fabric. These must never run on a
+	// worker-only Fabric; ops.go refuses with a precise no-coordinator error.
+	mux.HandleFunc("GET /ops", opsStatusHandler(f))
+	mux.HandleFunc("POST /ops/nodes/{node}/drain", opsDrainHandler(f))
+	mux.HandleFunc("POST /ops/nodes/{node}/rejoin", opsRejoinHandler(f))
+
 	mux.HandleFunc("POST /call", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Capability     string            `json:"capability"`

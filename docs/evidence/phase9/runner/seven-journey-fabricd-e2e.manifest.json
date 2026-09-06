@@ -1,0 +1,161 @@
+{
+  "label": "seven-journey-fabricd-e2e",
+  "started_at": "2026-09-06T10:22:46.965783+00:00",
+  "journeys": {
+    "J1": {
+      "title": "A durable agent run survives restart and resumes its delegated work",
+      "evidence_scenarios_run": [
+        "TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart",
+        "TestE2ECheckpointRecoveryAtTheFabricdBoundary",
+        "TestE2EMigCoordinatorRestartRebindsUnclaimedChild",
+        "TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce",
+        "TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover",
+        "TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters",
+        "TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes"
+      ],
+      "obligations_executed": [
+        "coordinator restart keeps acknowledged work intact",
+        "crash windows reconcile by command identity without duplication",
+        "recovery onto a fresh projection (checkpoint + journal suffix)",
+        "cross-worker migration resumes durable work exactly once"
+      ],
+      "pending": "agentd-level continuation (adapters/agentd, worker suites) and live multi-host recovery"
+    },
+    "J2": {
+      "title": "Multiple agents share scarce compute without deadlock or unsafe eviction",
+      "evidence_scenarios_run": [],
+      "obligations_executed": [],
+      "pending": "proven in sched/placement/score suites (concurrent owner), not a fabricd e2e"
+    },
+    "J3": {
+      "title": "An agent requests a physical action and distinguishes delivery from observation",
+      "evidence_scenarios_run": [
+        "TestGatewayF10ComposeValidateIsTheSingleGate",
+        "TestGatewayF10DevAuthoritySingleProjectionWiring",
+        "TestGatewayF10EffectWithoutGrantFailsClosed",
+        "TestGatewayF10GrantedEffectSendsAndLedgerRecords",
+        "TestGatewayF10LeaseScopedRendererEffectFailsClosed",
+        "TestGatewayF10RevocationFailsClosed",
+        "TestGatewayF10WithdrawnAndStaleGenerationRefuse",
+        "TestGatewayStoreBackedAuthorityRestart",
+        "TestGatewayStoreBackedControlEffectPath",
+        "TestGatewayStoreBackedLeaseBoundCrossObject",
+        "TestGatewayStoreBackedLeaseScopedRenderer",
+        "TestPhase6CameraDisconnectMidEffect",
+        "TestPhase6CameraGenerationAdvanceInvalidates",
+        "TestPhase6CameraViewAndRecordAuthority",
+        "TestPhase6ExpiryLimitsStartOnly"
+      ],
+      "obligations_executed": [
+        "effect without grant fails closed before the wire",
+        "granted effect sends once with a durable send-ledger row",
+        "duplicate action identity returns recorded status, never resends",
+        "revocation and stale/advanced object generations refuse (no blind resend)",
+        "transport loss mid-effect yields a truthful uncertain outcome",
+        "lease-scoped renderer effects require a fenced lease on the granted object"
+      ],
+      "pending": "real device observation/delivery separation is the live window; carrier end-to-end over a real coordinator-issued carrier"
+    },
+    "J4": {
+      "title": "A device disappears and rejoins without stale authority or false availability",
+      "evidence_scenarios_run": [
+        "TestGatewayStoreBackedAuthorityRestart",
+        "TestPhase6CameraDisconnectMidEffect",
+        "TestPhase6CameraGenerationAdvanceInvalidates",
+        "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+      ],
+      "obligations_executed": [
+        "disconnect mid-session: truthful uncertain ledger, no re-dispatch",
+        "source generation advanced past the grant refuses with LEASE_LOST",
+        "fresh worker advert required before rejoin; acknowledged work survives restarts"
+      ],
+      "pending": "live device rejoin / boot-generation observation on real hardware"
+    },
+    "J5": {
+      "title": "Historical evidence improves placement among compatible providers only",
+      "evidence_scenarios_run": [],
+      "obligations_executed": [],
+      "pending": "proven in sched score/evidence suites (concurrent owner), not a fabricd e2e"
+    },
+    "J6": {
+      "title": "Maintenance occurs during active work without losing acknowledged state",
+      "evidence_scenarios_run": [
+        "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+      ],
+      "obligations_executed": [
+        "coordinator restart with forward recovery (journal applied sequence never regresses)",
+        "worker restart during/after active work without losing acknowledged state",
+        "journal/status surfaces truthful after restarts"
+      ],
+      "pending": "coordinator drain (bounded completion, exactly-once lease release, child waits, on-node session teardown) is the concurrent drain packet"
+    },
+    "J7": {
+      "title": "An agent places a job ON a node: on-node inference with fenced leases",
+      "evidence_scenarios_run": [
+        "TestGatewayStoreBackedLeaseScopedRenderer",
+        "TestPhase6CameraViewAndRecordAuthority"
+      ],
+      "obligations_executed": [
+        "lease-scoped on-node renderer effect fenced by a store lease",
+        "camera view/record authority over the composition"
+      ],
+      "pending": "journey-7A on-node inference binding is proven in the session/on-node layer tests (adapters/halgw session layer), not a fabricd e2e"
+    }
+  },
+  "scenarios_run": [
+    "TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart",
+    "TestE2ECheckpointRecoveryAtTheFabricdBoundary",
+    "TestE2EFailClosedOnWrongJournalSchemaMismatchAndLostArtifacts",
+    "TestE2EMigCoordinatorRestartRebindsUnclaimedChild",
+    "TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce",
+    "TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover",
+    "TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters",
+    "TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes",
+    "TestGatewayF10ComposeValidateIsTheSingleGate",
+    "TestGatewayF10DevAuthoritySingleProjectionWiring",
+    "TestGatewayF10EffectWithoutGrantFailsClosed",
+    "TestGatewayF10GrantedEffectSendsAndLedgerRecords",
+    "TestGatewayF10LeaseScopedRendererEffectFailsClosed",
+    "TestGatewayF10RevocationFailsClosed",
+    "TestGatewayF10WithdrawnAndStaleGenerationRefuse",
+    "TestGatewayStoreBackedAuthorityRestart",
+    "TestGatewayStoreBackedControlEffectPath",
+    "TestGatewayStoreBackedLeaseBoundCrossObject",
+    "TestGatewayStoreBackedLeaseScopedRenderer",
+    "TestPhase6CameraDisconnectMidEffect",
+    "TestPhase6CameraGenerationAdvanceInvalidates",
+    "TestPhase6CameraViewAndRecordAuthority",
+    "TestPhase6ExpiryLimitsStartOnly",
+    "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+  ],
+  "ct_obligations_executed": [
+    "camera view/record authority over the composition",
+    "coordinator restart keeps acknowledged work intact",
+    "coordinator restart with forward recovery (journal applied sequence never regresses)",
+    "crash windows reconcile by command identity without duplication",
+    "cross-worker migration resumes durable work exactly once",
+    "disconnect mid-session: truthful uncertain ledger, no re-dispatch",
+    "duplicate action identity returns recorded status, never resends",
+    "effect without grant fails closed before the wire",
+    "fresh worker advert required before rejoin; acknowledged work survives restarts",
+    "granted effect sends once with a durable send-ledger row",
+    "journal/status surfaces truthful after restarts",
+    "lease-scoped on-node renderer effect fenced by a store lease",
+    "lease-scoped renderer effects require a fenced lease on the granted object",
+    "recovery onto a fresh projection (checkpoint + journal suffix)",
+    "revocation and stale/advanced object generations refuse (no blind resend)",
+    "source generation advanced past the grant refuses with LEASE_LOST",
+    "transport loss mid-effect yields a truthful uncertain outcome",
+    "worker restart during/after active work without losing acknowledged state"
+  ],
+  "ct_obligations_pending": [
+    {
+      "journey": "J2",
+      "pending": "proven in sched/placement/score suites (concurrent owner), not a fabricd e2e"
+    },
+    {
+      "journey": "J5",
+      "pending": "proven in sched score/evidence suites (concurrent owner), not a fabricd e2e"
+    }
+  ]
+}

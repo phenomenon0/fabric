@@ -1,0 +1,6 @@
+=== RUN   TestOpsHTTPDrainLifecycle
+--- PASS: TestOpsHTTPDrainLifecycle (0.01s)
+=== RUN   TestOpsHTTPRefusesOnNonCoordinatorFabric
+--- PASS: TestOpsHTTPRefusesOnNonCoordinatorFabric (0.00s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	0.017s
