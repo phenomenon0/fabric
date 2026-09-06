@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,7 +84,11 @@ type journalBatch struct {
 	Changes []journalChange `json:"changes"`
 }
 
-var journalTables = []string{"queues", "schema_meta", "workers", "tasks", "task_events", "run_secrets", "task_dependencies"}
+// journalTables is the set of row-image tables the protected journal captures,
+// replays and checkpoints. Schema rev 3 added the authority tables (grants,
+// leases) so grant/lease rows ride the same journal, checkpoints and
+// StateDigest as every other operational table.
+var journalTables = []string{"queues", "schema_meta", "workers", "tasks", "task_events", "run_secrets", "task_dependencies", "grants", "leases"}
 
 // OpenJournal is the only writable open for an existing protected projection.
 func OpenJournal(ctx context.Context, path string, cfg JournalConfig) (*Store, error) {
@@ -281,6 +284,21 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 		cfg.Timeout = 10 * time.Second
 	}
 	j := &journalState{ctx: ctx, cfg: cfg, tables: map[string]journalTable{}}
+	// Current-shape gate (FNDW4-01, extended to rev 3): a projection whose SQL
+	// shape predates the current schema revision's additions (rev-2 columns on
+	// tasks/task_dependencies; rev-3 grants/leases tables) is refused before
+	// any introspection, replay or write with the migration-required sentinel.
+	// migrate() never runs on protected databases, so such a projection would
+	// otherwise pass the stored-vs-live fingerprint check and then fail
+	// per-call once rev-3 code touches the missing tables/columns. The check is
+	// table/column presence on the live database — it must run before
+	// journalTables introspection, which itself would fail on the missing
+	// tables.
+	if ok, err := journalShapeIsCurrentSchema(s.w); err != nil {
+		return err
+	} else if !ok {
+		return ErrSchemaMigrationRequired
+	}
 	for _, name := range journalTables {
 		rows, err := s.w.Query("PRAGMA table_info(" + quoteIdentifier(name) + ")")
 		if err != nil {
@@ -328,19 +346,6 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	}
 	if storedSchema != "" && storedSchema != j.schema {
 		return errors.New("fabric/store: projection schema differs; explicit migration required")
-	}
-	// Pre-column shape gate (FNDW4-01): a protected projection whose SQL shape
-	// predates revision 2's columns (tasks.cancellation_policy,
-	// task_dependencies.ownership / cancel_policy) can never be served by this
-	// build: rev-2 code writes those columns unconditionally and migrate()
-	// never runs on protected databases, so the projection would open, replay,
-	// and then fail per-call on every Submit/BindDependency/cascade. Refuse it
-	// before any replay or write with a dedicated error that names the missing
-	// joint migration tooling — never open it read-write, never partially
-	// migrate it. Same-shape legacy (columns present, no recorded revision)
-	// still reaches the FNDW3-02 adopt-on-open path below.
-	if protected != 0 && !journalShapeHasRevision2Columns(j) {
-		return ErrSchemaMigrationRequired
 	}
 	// Schema revision ledger (F16/FNDW3-02): a projection recorded under a
 	// newer schema revision than this build understands is refused before any
@@ -520,17 +525,40 @@ func (s *Store) EnableJournal(ctx context.Context, cfg JournalConfig) error {
 	return nil
 }
 
-// journalShapeHasRevision2Columns reports whether the projection's live table
-// shapes carry the revision-2 columns (tasks.cancellation_policy and
-// task_dependencies.ownership / cancel_policy). j.tables is introspected from
-// the database before this gate runs, so no extra queries are needed.
-func journalShapeHasRevision2Columns(j *journalState) bool {
-	tasks := j.tables["tasks"].Columns
-	if !slices.Contains(tasks, "cancellation_policy") {
-		return false
+// journalShapeIsCurrentSchema reports whether the live database carries the
+// full current schema-revision shape: the revision-2 columns on tasks /
+// task_dependencies and the revision-3 grants/leases tables. It queries only
+// sqlite_master / table_info directly, so it is safe to run before the
+// journalTables introspection (which assumes the tables exist).
+func journalShapeIsCurrentSchema(db *sql.DB) (bool, error) {
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('grants','leases')`).Scan(&tables); err != nil {
+		return false, err
 	}
-	deps := j.tables["task_dependencies"].Columns
-	return slices.Contains(deps, "ownership") && slices.Contains(deps, "cancel_policy")
+	if tables != 2 {
+		return false, nil
+	}
+	hasColumn := func(table, column string) (bool, error) {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, column).Scan(&n); err != nil {
+			return false, err
+		}
+		return n == 1, nil
+	}
+	for _, want := range [][2]string{
+		{"tasks", "cancellation_policy"},
+		{"task_dependencies", "ownership"},
+		{"task_dependencies", "cancel_policy"},
+	} {
+		ok, err := hasColumn(want[0], want[1])
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func quoteIdentifier(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }

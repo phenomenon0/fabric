@@ -31,8 +31,9 @@ import (
 // migration produces. It is an ordinal, not a hash: it names this build's
 // canonical schema so that a migration record can say "advanced from revision
 // N to revision N+1" without re-deriving an old fingerprint that the current
-// code can no longer compute.
-const CurrentSchemaRevision = 2
+// code can no longer compute. Revision 2 added the cancellation/ownership
+// columns; revision 3 adds the durable grants and leases authority tables.
+const CurrentSchemaRevision = 3
 
 const (
 	schemaRevisionKey = "schema.revision"

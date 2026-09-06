@@ -144,3 +144,62 @@ CREATE TABLE IF NOT EXISTS run_secrets (
   revoked_at   INTEGER,            -- NULL = live
   PRIMARY KEY (run_id, key_name)
 ) STRICT;
+
+
+-- §5.2 authority (schema rev 3): durable, journaled grants and lease records.
+-- Every row here is a journaled row image through the same protected path as
+-- tasks/run_secrets — no unprotected writes; grant/lease rows ride checkpoints
+-- and StateDigest like the other operational tables. Columns carry the frozen
+-- ScopedGrant / ResourceLease semantics (scoped-grants-v1.md §2, contracts
+-- v0.1 §4) and match the halgw.ScopedGrant consumer shape so a store-backed
+-- GrantAuthority can resolve them without re-mapping.
+CREATE TABLE IF NOT EXISTS grants (
+  grant_id                TEXT PRIMARY KEY,          -- durable identity; issuance conflicts on duplicates
+  issuer_id               TEXT NOT NULL,             -- issuing authority; worker credentials never issue
+  subject_principal_id    TEXT NOT NULL,             -- the principal the grant is issued to
+  audience_json           TEXT NOT NULL,             -- enforcer ids that accept the grant
+  parent_grant_id         TEXT,                      -- delegation: child may only narrow scope/lifetime
+  parent_scope_json       TEXT,                      -- snapshot of the parent's ops/destinations/data-classes/expiry
+  entity_id               TEXT NOT NULL,             -- object the grant is pinned to
+  capability_id           TEXT NOT NULL,
+  generation              TEXT NOT NULL,             -- pinned object incarnation
+  operations_json         TEXT NOT NULL,             -- the only authority the grant confers
+  session_id              TEXT,
+  action_digest           TEXT,
+  destination_entity_ids_json TEXT NOT NULL DEFAULT '[]',
+  data_classes_json       TEXT NOT NULL DEFAULT '[]',
+  not_before_ms           INTEGER NOT NULL DEFAULT 0,
+  expires_at_ms           INTEGER NOT NULL,
+  revocation_epoch        INTEGER NOT NULL DEFAULT 0,
+  revoked_at_ms           INTEGER,                   -- NULL = live
+  revocation_reason       TEXT,
+  lease_id                TEXT,                      -- lease-scoped grants bind to a fenced lease
+  lease_term              INTEGER NOT NULL DEFAULT 0,
+  lease_epoch             INTEGER NOT NULL DEFAULT 0,
+  proof_ref               TEXT,
+  created_at_ms           INTEGER NOT NULL,
+  CHECK (revoked_at_ms IS NULL OR revocation_epoch > 0)
+) STRICT;
+
+-- Fenced lease records for lease-scoped renderer verbs (compound-lease-v1.md
+-- §2 ResourceLease subset: lease id, object, holder, term/epoch, expiry, fence
+-- state, revocation). Expiry is temporal (a lease is held only while active
+-- and not past expires_at_ms); released/revoked are permanent terminal states
+-- and a stale epoch can never be revived.
+CREATE TABLE IF NOT EXISTS leases (
+  lease_id             TEXT PRIMARY KEY,
+  entity_id            TEXT NOT NULL,
+  capability_id        TEXT NOT NULL,
+  holder_principal_id  TEXT NOT NULL,
+  grant_ids_json       TEXT NOT NULL DEFAULT '[]',
+  authority_term       INTEGER NOT NULL,             -- monotonic; renewed leases increase it
+  resource_epoch       INTEGER NOT NULL,             -- pinned observed object epoch
+  expires_at_ms        INTEGER NOT NULL,
+  state                TEXT NOT NULL DEFAULT 'active'
+                       CHECK (state IN ('active','released','revoked')),
+  revocation_epoch     INTEGER NOT NULL DEFAULT 0,
+  created_at_ms        INTEGER NOT NULL,
+  renewed_at_ms        INTEGER,
+  released_at_ms       INTEGER,
+  revocation_reason    TEXT
+) STRICT;

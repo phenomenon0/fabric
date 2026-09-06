@@ -1,0 +1,6 @@
+ok  	github.com/phenomenon0/fabric/store	1.049s [no tests to run]
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	6.640s
+ok  	github.com/phenomenon0/fabric/cmd/fabric-worker	1.082s
+ok  	github.com/phenomenon0/fabric	1.255s
+ok  	github.com/phenomenon0/fabric/adapters/halgw	1.034s [no tests to run]
+ok  	github.com/phenomenon0/fabric/registry	1.022s

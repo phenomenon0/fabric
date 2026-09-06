@@ -75,6 +75,56 @@ var alters = []string{
 	`ALTER TABLE task_dependencies ADD COLUMN ownership TEXT NOT NULL DEFAULT 'owned'`,
 	`ALTER TABLE task_dependencies ADD COLUMN cancel_policy TEXT NOT NULL DEFAULT 'leave_running'`,
 	`CREATE INDEX IF NOT EXISTS task_dependencies_cancel ON task_dependencies(cancel_policy, child_task_id)`,
+	// Schema rev 3 (§5.2 authority): durable grants and lease records. New
+	// tables, so the CREATE is unconditional and IF NOT EXISTS idempotent —
+	// they are journal tables and every row image is journal-protected. On a
+	// protected (journal-backed) database migrate() never runs; projections
+	// without these tables are refused at open by the shape gate until the
+	// joint schema-migration tool ships.
+	`CREATE TABLE IF NOT EXISTS grants (
+	  grant_id                TEXT PRIMARY KEY,
+	  issuer_id               TEXT NOT NULL,
+	  subject_principal_id    TEXT NOT NULL,
+	  audience_json           TEXT NOT NULL,
+	  parent_grant_id         TEXT,
+	  parent_scope_json       TEXT,
+	  entity_id               TEXT NOT NULL,
+	  capability_id           TEXT NOT NULL,
+	  generation              TEXT NOT NULL,
+	  operations_json         TEXT NOT NULL,
+	  session_id              TEXT,
+	  action_digest           TEXT,
+	  destination_entity_ids_json TEXT NOT NULL DEFAULT '[]',
+	  data_classes_json       TEXT NOT NULL DEFAULT '[]',
+	  not_before_ms           INTEGER NOT NULL DEFAULT 0,
+	  expires_at_ms           INTEGER NOT NULL,
+	  revocation_epoch        INTEGER NOT NULL DEFAULT 0,
+	  revoked_at_ms           INTEGER,
+	  revocation_reason       TEXT,
+	  lease_id                TEXT,
+	  lease_term              INTEGER NOT NULL DEFAULT 0,
+	  lease_epoch             INTEGER NOT NULL DEFAULT 0,
+	  proof_ref               TEXT,
+	  created_at_ms           INTEGER NOT NULL,
+	  CHECK (revoked_at_ms IS NULL OR revocation_epoch > 0)
+	) STRICT`,
+	`CREATE TABLE IF NOT EXISTS leases (
+	  lease_id             TEXT PRIMARY KEY,
+	  entity_id            TEXT NOT NULL,
+	  capability_id        TEXT NOT NULL,
+	  holder_principal_id  TEXT NOT NULL,
+	  grant_ids_json       TEXT NOT NULL DEFAULT '[]',
+	  authority_term       INTEGER NOT NULL,
+	  resource_epoch       INTEGER NOT NULL,
+	  expires_at_ms        INTEGER NOT NULL,
+	  state                TEXT NOT NULL DEFAULT 'active'
+	                       CHECK (state IN ('active','released','revoked')),
+	  revocation_epoch     INTEGER NOT NULL DEFAULT 0,
+	  created_at_ms        INTEGER NOT NULL,
+	  renewed_at_ms        INTEGER,
+	  released_at_ms       INTEGER,
+	  revocation_reason    TEXT
+	) STRICT`,
 }
 
 func migrate(db *sql.DB) error {
