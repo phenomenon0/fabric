@@ -61,6 +61,7 @@ func findEndpointInAdvert(t *testing.T, f *fabric.Fabric, ep string) bool {
 func TestRegistryFeedEffectSucceedsWhenIdentityGenerationMatchGrant(t *testing.T) {
 	obj, ep, gen := "obj-ipad-a-render", "hal://fleet/ipad-a/render", "boot-1"
 	m := newMemAuthority()
+	leaseRender(m)                           // scene.present is lease-scoped (FNDW6-02)
 	seedGrant(m, "grant-reg-ok-1", "render") // entity ipad-b.panel by default — rebind below
 	g := m.grants["grant-reg-ok-1"]
 	g.EntityID = obj
@@ -81,8 +82,13 @@ func TestRegistryFeedEffectSucceedsWhenIdentityGenerationMatchGrant(t *testing.T
 	}
 
 	// Identity and generation in the request match the grant and the registry:
-	// the effect is verified against the registry-observed generation.
-	if _, err := call(t, a, CapCommand, regRequest(obj, ep, "scene.present", "reg-ok-1", gen)); err != nil {
+	// the effect is verified against the registry-observed generation, and the
+	// lease-scoped send carries its fenced lease claim.
+	req := regRequest(obj, ep, "scene.present", "reg-ok-1", gen)
+	req["lease_id"] = "lease-render-1"
+	req["authority_term"] = 1
+	req["resource_epoch"] = 7
+	if _, err := call(t, a, CapCommand, req); err != nil {
 		t.Fatalf("registry-verified effect refused: %v", err)
 	}
 	if len(s.calls) != 1 || s.calls[0] != "scene.present" {
@@ -314,4 +320,66 @@ func TestRegistryFeedClockRegressionRefusedLoudly(t *testing.T) {
 	if len(s.calls) != 1 {
 		t.Fatalf("wire calls = %v, want still 1", s.calls)
 	}
+}
+
+// projAuth wraps any GrantAuthority and declares the registry projection it is
+// backed by, for the FNDW7-02 single-projection seam.
+type projAuth struct {
+	GrantAuthority
+	reg *registry.Store
+}
+
+func (p projAuth) RegistryStore() *registry.Store { return p.reg }
+
+// FNDW7-02: an authority that declares a registry projection different from
+// the adapter's is a loud configuration error at construction — never a
+// spurious transient stale-generation refusal at send time.
+func TestRegistryFeedMismatchedProjectionFailsLoudlyAtConstruction(t *testing.T) {
+	f := openFabric(t)
+	other := mustStore(t)
+	shared0 := mustStore(t)
+	src := registry.NewSliceSource(obs("obj-a", "boot-1", "hal://fleet/ipad-a/render", 100, true))
+	m := newMemAuthority()
+
+	_, err := newAdapter(f, Config{
+		Authority:  projAuth{GrantAuthority: m, reg: other}, // declared projection differs
+		EnforcerID: "enforcer-halgw",
+		Roster:     src,
+		Registry:   shared0, // another, different projection
+		Log:        quiet(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "one projection") {
+		t.Fatalf("mismatched projection newAdapter err = %v, want the single-projection error", err)
+	}
+	var fe *fabric.Error
+	if !asFabric(err, &fe) || fe.Code != fabric.ErrSchemaMismatch.Code {
+		t.Fatalf("mismatch err = %v, want SCHEMA_MISMATCH (loud configuration error)", err)
+	}
+
+	// The same store on both sides constructs cleanly.
+	shared := mustStore(t)
+	a, err := newAdapter(f, Config{
+		Authority:  projAuth{GrantAuthority: m, reg: shared},
+		EnforcerID: "enforcer-halgw",
+		Roster:     src,
+		Registry:   shared,
+		Log:        quiet(),
+	})
+	if err != nil {
+		t.Fatalf("matching single projection refused: %v", err)
+	}
+	if a.reg != shared {
+		t.Fatal("adapter did not adopt the shared projection")
+	}
+}
+
+// mustStore opens a fresh in-memory registry store for tests that need a
+// second projection.
+func mustStore(t *testing.T) *registry.Store {
+	t.Helper()
+	st, err := registry.Open("")
+	if err != nil {
+		t.Fatalf("registry open: %v", err)
+	}
+	return st
 }

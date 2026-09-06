@@ -35,13 +35,21 @@ type Store struct {
 	dir  string
 	mu   sync.RWMutex
 	rows map[ObjectID]*row
+	// byAddr indexes the object bound to each non-empty route address so a
+	// dispatch boundary can resolve "which object serves this address" in O(1)
+	// instead of scanning every row per send (FNDW7-06). A row keeps its
+	// address after withdrawal (offline objects retain identity and route
+	// knowledge), so the index covers available AND withdrawn rows; the caller
+	// reads the row's Availability. Two rows claiming one address resolve
+	// last-applied-wins under the write lock (see FNDW7-07).
+	byAddr map[string]ObjectID
 }
 
 // Open returns an empty Store. dir == "" keeps the store in memory only;
 // otherwise dir is created if needed (0700) and any existing snapshot is
 // loaded (see snapshot.go for the format and bounds).
 func Open(dir string) (*Store, error) {
-	s := &Store{dir: dir, rows: map[ObjectID]*row{}}
+	s := &Store{dir: dir, rows: map[ObjectID]*row{}, byAddr: map[string]ObjectID{}}
 	if dir == "" {
 		return s, nil
 	}
@@ -53,6 +61,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	s.rows = rows
+	s.reindexAllLocked()
 	return s, nil
 }
 
@@ -82,6 +91,7 @@ func (s *Store) Apply(ctx context.Context, obs Observation) error {
 		if err := s.applyLocked(s.rows, obs); err != nil {
 			return err
 		}
+		s.reindexObjectLocked(obs.Object)
 		return nil
 	}
 	// Durable stores commit the proposed state to the snapshot *before* the
@@ -94,7 +104,35 @@ func (s *Store) Apply(ctx context.Context, obs Observation) error {
 		return err
 	}
 	s.rows = next
+	s.reindexObjectLocked(obs.Object)
 	return nil
+}
+
+// reindexObjectLocked re-syncs the address index for one object after its row
+// changed. Callers hold the write lock.
+func (s *Store) reindexObjectLocked(id ObjectID) {
+	r := s.rows[id]
+	// Drop the object from any address entry it previously claimed but no
+	// longer serves (address changed or cleared).
+	for addr, o := range s.byAddr {
+		if o == id && (r == nil || r.address == "" || addr != r.address) {
+			delete(s.byAddr, addr)
+		}
+	}
+	if r == nil || r.address == "" {
+		return
+	}
+	s.byAddr[r.address] = id // last-apply-wins if two rows claim one address
+}
+
+// reindexAllLocked rebuilds the index from scratch (Open from snapshot).
+func (s *Store) reindexAllLocked() {
+	clear(s.byAddr)
+	for id, r := range s.rows {
+		if r.address != "" {
+			s.byAddr[r.address] = id
+		}
+	}
 }
 
 // validateObservation checks the structural invariants every observation must

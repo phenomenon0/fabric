@@ -182,3 +182,24 @@ func availableCapsLocked(r *row) []Capability {
 	sortCaps(out)
 	return out
 }
+
+// ByAddress resolves the object currently bound to a route address in O(1)
+// (FNDW7-06: dispatch gates must not scan the whole projection per send). The
+// index covers every row with a non-empty address — Available and withdrawn
+// alike, because offline objects keep their identity and route knowledge — so
+// a caller can tell "unknown address" from "known object, currently
+// unavailable" and read the row's Availability. ok is false when no row is
+// bound to the address (never observed, or the route was cleared).
+func (s *Store) ByAddress(ctx context.Context, address string) (ObjectView, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.byAddr[address]
+	if !ok {
+		return ObjectView{}, false
+	}
+	r := s.rows[id]
+	if r == nil {
+		return ObjectView{}, false
+	}
+	return s.viewLocked(id, r), true
+}

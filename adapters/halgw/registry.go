@@ -77,6 +77,8 @@ func (a *adapter) syncRoster(ctx context.Context) (bool, error) {
 
 // offerDigest snapshots which endpoint addresses the projection currently
 // offers (available rows only), deterministically: address -> generation.
+// It runs once per roster sync/advert rebuild, not per send; per-send gates
+// resolve by address in O(1) through the registry index (FNDW7-06).
 func (a *adapter) offerDigest() map[string]string {
 	out := map[string]string{}
 	if a.reg == nil {
@@ -131,23 +133,28 @@ func (a *adapter) filterOffered(eps []endpoint) []endpoint {
 	return out
 }
 
-// rowForAddress returns the projection view whose route equals ep.
+// rowForAddress returns the projection view whose route equals ep, in O(1)
+// via the registry's by-address index (FNDW7-06: the per-send gate must not
+// scan the whole projection). Available and withdrawn rows both resolve; the
+// caller reads Availability to distinguish an offered object from a known but
+// withdrawn one, and ok=false means the address is bound to nothing.
 func (a *adapter) rowForAddress(ep string) (registry.ObjectView, bool) {
 	if a.reg == nil {
 		return registry.ObjectView{}, false
 	}
-	for _, v := range a.reg.List(context.Background()) {
-		if v.Address == ep {
-			return v, true
-		}
-	}
-	return registry.ObjectView{}, false
+	return a.reg.ByAddress(context.Background(), ep)
 }
 
 // registryGate refuses a send to an endpoint whose registry row is unknown or
 // unavailable (withdrawn). It runs for every lane after the raw-probe roster
 // check, so "offer nothing, send nothing" holds even while the raw probe still
 // reports the door reachable.
+//
+// The gate reads the projection only: between the object's withdrawal at the
+// registry.Source and the next syncRoster tick the projection still shows the
+// object available, so the gate cannot refuse a send planned under that
+// pre-withdrawal generation (the per-send gate closes the projection→send
+// window, not the source→projection pull latency — FNDW7-03).
 func (a *adapter) registryGate(ctx context.Context, ep string) error {
 	if !a.registryEnabled() {
 		return nil

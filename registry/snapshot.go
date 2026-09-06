@@ -91,6 +91,12 @@ func writeSnapshot(dir string, rows map[ObjectID]*row) error {
 	if err != nil {
 		return err
 	}
+	if len(b) > maxSnapshotBytes {
+		// FNDW6-03: refuse to persist a snapshot the package's own Open refuses
+		// to load. Without this bound a live store could brick itself on
+		// restart with ErrSnapshotTooLarge and no recovery path.
+		return fmt.Errorf("%w: %d bytes exceed the %d-byte write bound", ErrSnapshotTooLarge, len(b), maxSnapshotBytes)
+	}
 	tmp, err := os.CreateTemp(dir, ".objects-*.json.tmp")
 	if err != nil {
 		return fmt.Errorf("fabric/registry: create snapshot temp: %w", err)
@@ -115,7 +121,24 @@ func writeSnapshot(dir string, rows map[ObjectID]*row) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("fabric/registry: commit snapshot: %w", err)
 	}
+	// FNDW6-05: fsync the containing directory so the rename itself is durable
+	// (same discipline as store's atomicWrite and halgw's send ledger).
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("fabric/registry: sync snapshot dir: %w", err)
+	}
 	return nil
+}
+
+// syncDir is the directory-fsync seam: writeSnapshot calls this variable, and
+// tests override it to prove the writer fails closed when the directory sync
+// cannot be confirmed (FNDW6-05).
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // encodeRows renders the snapshot deterministically: objects sorted by ID,

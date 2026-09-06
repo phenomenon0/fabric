@@ -115,18 +115,21 @@ type surfaceEntry struct {
 
 // surfaceGuard holds the adapter's quarantine state. Admission requires BOTH a
 // completed quarantine window (>= max(measured stop, MinQuarantineWindow) from
-// the receipt timestamp) AND an independent observed stopped/released report —
-// renderer expiry alone never admits a replacement (G3).
+// the receipt timestamp) AND an independently observed stopped/released report
+// whose evidence passes the G4 rules (provenance, method, freshness) —
+// renderer expiry alone, a bare bool, a transport ack or an unvalidated source
+// never admits a replacement (G3/G4, FNDW6-04).
 type surfaceGuard struct {
 	mu sync.Mutex
 
 	window   time.Duration // floored to MinQuarantineWindow
 	now      func() time.Time
-	observed func(endpoint string) bool // independent observation hook; nil = never observed
+	observed func(endpoint string) (StopEvidence, bool) // independent observation hook; nil = never observed
 	entries  map[string]surfaceEntry
 }
 
-func newSurfaceGuard(window time.Duration, now func() time.Time, observed func(endpoint string) bool) *surfaceGuard {
+func newSurfaceGuard(window time.Duration, now func() time.Time,
+	observed func(endpoint string) (StopEvidence, bool)) *surfaceGuard {
 	if window < MinQuarantineWindow {
 		window = MinQuarantineWindow
 	}
@@ -160,8 +163,10 @@ func (g *surfaceGuard) Quarantined(endpoint string, at time.Time) (bool, string)
 }
 
 // Admit reports whether a replacement may be admitted to the endpoint surface
-// now. Quarantined surfaces need the window AND observed stop evidence; an
-// endpoint that was never quarantined is freely admitted.
+// now. Quarantined surfaces need the window AND observed stop evidence that
+// passes ValidStopEvidence and is fresh enough (not older than the quarantine
+// window, never before the quarantine receipt); an endpoint that was never
+// quarantined is freely admitted.
 func (g *surfaceGuard) Admit(endpoint string, at time.Time) (bool, string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -173,9 +178,22 @@ func (g *surfaceGuard) Admit(endpoint string, at time.Time) (bool, string) {
 		return false, "surface quarantined: " + e.reason +
 			" (window " + g.window.String() + " from " + e.quarantinedAt.Format(time.RFC3339Nano) + " not yet elapsed)"
 	}
-	if g.observed == nil || !g.observed(endpoint) {
+	if g.observed == nil {
 		return false, "surface quarantined: " + e.reason +
-			" (window elapsed but no observed stopped/released evidence; renderer expiry alone never admits)"
+			" (window elapsed but no observer is installed; unvalidated sources never admit)"
+	}
+	ev, have := g.observed(endpoint)
+	if !have {
+		return false, "surface quarantined: " + e.reason +
+			" (window elapsed but no observed stopped/released record; renderer expiry alone never admits)"
+	}
+	if err := ValidStopEvidence(ev, at, g.window); err != nil {
+		return false, "surface quarantined: " + e.reason +
+			" (observation rejected: " + err.Error() + ")"
+	}
+	if ev.ObservedAt.Before(e.quarantinedAt) {
+		return false, "surface quarantined: " + e.reason +
+			" (observation predates the quarantine receipt " + e.quarantinedAt.Format(time.RFC3339Nano) + ")"
 	}
 	delete(g.entries, endpoint)
 	return true, ""
@@ -197,6 +215,10 @@ var (
 	// ErrTTLNotStopProfile is G4: the renderer's passive 60 s TTL is never a
 	// revocation-stop profile and cannot certify a stop.
 	ErrTTLNotStopProfile = errors.New("fabric/halgw: a passive renderer TTL is never a revocation-stop profile")
+	// ErrObservationStale is G4: observed-stop evidence whose observation time
+	// is absent, in the future, or older than the quarantine window has no
+	// standing at admission time.
+	ErrObservationStale = errors.New("fabric/halgw: observed-stop evidence is stale or untimed (observation-is-stale)")
 )
 
 // ValidateObservation enforces the receipts contract (receipts.json): an
@@ -214,20 +236,23 @@ func ValidateObservation(status, method, provenance string) error {
 }
 
 // StopEvidence is what a quarantined surface needs for G3/G4 admission: an
-// independently observed stopped/released report with provenance. A passive
-// 60 s renderer TTL is never such evidence and must never be mapped to a
-// revocation-stop profile (G4).
+// independently observed stopped/released report with a named source,
+// provenance and observation time. A passive 60 s renderer TTL is never such
+// evidence and must never be mapped to a revocation-stop profile (G4).
 type StopEvidence struct {
-	ObservedStopped bool   // independent observation (e.g. blank/capture-stopped claim)
-	Provenance      string // named observation provenance (F07)
-	Method          string // e.g. "screen-capture-observer", never "transport_ack"
-	TTLExpiredOnly  bool   // true when the only evidence is the renderer TTL elapsing
+	ObservedStopped bool      // independent observation (e.g. blank/capture-stopped claim)
+	Provenance      string    // named observation provenance (F07)
+	Method          string    // e.g. "screen-capture-observer", never "transport_ack"
+	TTLExpiredOnly  bool      // true when the only evidence is the renderer TTL elapsing
+	ObservedAt      time.Time // when the observation was taken (freshness/TTL)
 }
 
 // ValidStopEvidence implements the G4 admission rule: real stop/blank/
-// revocation + observation is required before reuse; the 60 s TTL is never a
-// stop profile.
-func ValidStopEvidence(ev StopEvidence) error {
+// revocation + observation is required before reuse, the observation must come
+// from a validated method/provenance, must not be older than the quarantine
+// window at admission time (TTL within the window) and must not claim the
+// future. The 60 s TTL is never a stop profile.
+func ValidStopEvidence(ev StopEvidence, now time.Time, window time.Duration) error {
 	if ev.TTLExpiredOnly {
 		return ErrTTLNotStopProfile
 	}
@@ -236,6 +261,9 @@ func ValidStopEvidence(ev StopEvidence) error {
 	}
 	if !ev.ObservedStopped {
 		return ErrInvalidObservation
+	}
+	if ev.ObservedAt.IsZero() || ev.ObservedAt.After(now) || now.Sub(ev.ObservedAt) > window {
+		return ErrObservationStale // stale/future evidence has no standing at admission time
 	}
 	return nil
 }

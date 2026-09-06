@@ -78,13 +78,28 @@ func TestG2StaleForStealRequiresVerifiedStaleness(t *testing.T) {
 	}
 }
 
+// validStop is one validated observation record the guard hook may return.
+func validStop(at time.Time) (StopEvidence, bool) {
+	return StopEvidence{
+		ObservedStopped: true,
+		Provenance:      "cap://obs/1",
+		Method:          "screen-capture-observer",
+		ObservedAt:      at,
+	}, true
+}
+
 // G3 — quarantine window measured from the receipt, floored at 5000 ms;
-// admission only on observed stopped/released state, never on renderer expiry.
+// admission only on validated observed stopped/released evidence (FNDW6-04:
+// a bare bool, an unvalidated source or a stale record never admits), never
+// on renderer expiry alone.
 func TestG3QuarantineWindowAndObservedStopAdmission(t *testing.T) {
 	clock := nowFixture
-	observed := map[string]bool{}
-	guard := newSurfaceGuard(100*time.Millisecond, func() time.Time { return clock },
-		func(ep string) bool { return observed[ep] })
+	observed := map[string]StopEvidence{}
+	have := func(ep string) (StopEvidence, bool) {
+		ev, ok := observed[ep]
+		return ev, ok
+	}
+	guard := newSurfaceGuard(100*time.Millisecond, func() time.Time { return clock }, have)
 
 	if guard.window != MinQuarantineWindow {
 		t.Fatalf("window = %v, want the 5000ms floor even when configured smaller", guard.window)
@@ -99,27 +114,51 @@ func TestG3QuarantineWindowAndObservedStopAdmission(t *testing.T) {
 	receiptAt := clock
 	guard.Quarantine(ep, "uncertain stop", receiptAt)
 
-	// Inside the window admission is refused even with observed-stop evidence.
-	observed[ep] = true
+	// Inside the window admission is refused even with validated stop evidence.
+	observed[ep], _ = validStop(receiptAt.Add(MinQuarantineWindow))
 	clock = receiptAt.Add(MinQuarantineWindow - time.Millisecond)
 	if ok, _ := guard.Admit(ep, clock); ok {
 		t.Fatal("admitted inside the quarantine window")
 	}
 
-	// Window elapsed but no observed stopped/released state: refuse — a
-	// renderer whose lease merely elapsed (or a reply that was merely lost)
-	// never admits a replacement on its own.
+	// Window elapsed but no observation record exists: refuse — a renderer
+	// whose lease merely elapsed (or a reply that was merely lost) never
+	// admits a replacement on its own.
 	clock = receiptAt.Add(MinQuarantineWindow)
-	observed[ep] = false
+	delete(observed, ep)
 	if ok, why := guard.Admit(ep, clock); ok {
-		t.Fatal("admitted on window alone without observed stop")
-	} else if !strings.Contains(why, "no observed stopped/released evidence") {
+		t.Fatal("admitted on window alone without an observation record")
+	} else if !strings.Contains(why, "no observed stopped/released record") {
 		t.Fatalf("refusal = %q", why)
 	}
 
-	// Observed stopped/released evidence after the window: admitted once, and
+	// Window elapsed with a record that fails G4 (transport ack as the
+	// method): never admitted — unvalidated sources do not clear quarantine.
+	observed[ep] = StopEvidence{ObservedStopped: true, Method: "transport_ack",
+		Provenance: "p", ObservedAt: clock}
+	if ok, why := guard.Admit(ep, clock); ok {
+		t.Fatal("a transport-ack observation admitted the surface")
+	} else if !strings.Contains(why, "observation rejected") {
+		t.Fatalf("unvalidated-evidence refusal = %q", why)
+	}
+
+	// Window elapsed with evidence older than the quarantine window: refused
+	// (TTL within the window, FNDW6-04).
+	observed[ep] = StopEvidence{ObservedStopped: true, Provenance: "cap://obs/1",
+		Method: "screen-capture-observer", ObservedAt: receiptAt.Add(-time.Hour)}
+	if ok, _ := guard.Admit(ep, clock); ok {
+		t.Fatal("stale evidence admitted the surface")
+	}
+	// Evidence that predates the quarantine receipt: refused.
+	observed[ep] = StopEvidence{ObservedStopped: true, Provenance: "cap://obs/1",
+		Method: "screen-capture-observer", ObservedAt: receiptAt.Add(-time.Millisecond)}
+	if ok, _ := guard.Admit(ep, clock); ok {
+		t.Fatal("evidence predating the quarantine receipt admitted the surface")
+	}
+
+	// Validated stopped/released evidence after the window: admitted once, and
 	// the quarantine clears.
-	observed[ep] = true
+	observed[ep], _ = validStop(clock)
 	if ok, why := guard.Admit(ep, clock); !ok {
 		t.Fatalf("observed-stop admission refused: %s", why)
 	}
@@ -129,7 +168,10 @@ func TestG3QuarantineWindowAndObservedStopAdmission(t *testing.T) {
 
 	// A configured window above the floor is honoured from the receipt.
 	guard = newSurfaceGuard(10*time.Second, func() time.Time { return clock },
-		func(string) bool { return true })
+		func(string) (StopEvidence, bool) {
+			ev, _ := validStop(receiptAt.Add(10 * time.Second))
+			return ev, true
+		})
 	guard.Quarantine(ep, "test", receiptAt)
 	if ok, _ := guard.Admit(ep, receiptAt.Add(6*time.Second)); ok {
 		t.Fatal("admitted 6s into a 10s quarantine window")
@@ -155,14 +197,24 @@ func TestG4ObservationEvidenceRules(t *testing.T) {
 		t.Fatalf("unknown status refused: %v", err)
 	}
 
+	now := nowFixture
+	valid := StopEvidence{ObservedStopped: true, Method: "screen-capture-observer",
+		Provenance: "cap://obs/1", ObservedAt: now}
 	// The 60 s renderer TTL is never a revocation-stop profile (G4).
-	if err := ValidStopEvidence(StopEvidence{TTLExpiredOnly: true}); !errors.Is(err, ErrTTLNotStopProfile) {
+	if err := ValidStopEvidence(StopEvidence{TTLExpiredOnly: true, ObservedAt: now}, now, MinQuarantineWindow); !errors.Is(err, ErrTTLNotStopProfile) {
 		t.Fatalf("TTL-as-stop err = %v, want ErrTTLNotStopProfile", err)
 	}
-	if err := ValidStopEvidence(StopEvidence{ObservedStopped: true, Method: "screen-capture-observer", Provenance: "cap://obs/1"}); err != nil {
+	if err := ValidStopEvidence(valid, now, MinQuarantineWindow); err != nil {
 		t.Fatalf("valid stop evidence refused: %v", err)
 	}
-	if err := ValidStopEvidence(StopEvidence{ObservedStopped: false, Method: "screen-capture-observer", Provenance: "cap://obs/1"}); !errors.Is(err, ErrInvalidObservation) {
+	// Untimed / future / older-than-window evidence is refused (FNDW6-04).
+	if err := ValidStopEvidence(StopEvidence{ObservedStopped: true, Method: "screen-capture-observer", Provenance: "cap://obs/1"}, now, MinQuarantineWindow); !errors.Is(err, ErrObservationStale) {
+		t.Fatalf("untimed evidence err = %v, want ErrObservationStale", err)
+	}
+	if err := ValidStopEvidence(StopEvidence{ObservedStopped: true, Method: "screen-capture-observer", Provenance: "cap://obs/1", ObservedAt: now.Add(-time.Hour)}, now, MinQuarantineWindow); !errors.Is(err, ErrObservationStale) {
+		t.Fatalf("stale evidence err = %v, want ErrObservationStale", err)
+	}
+	if err := ValidStopEvidence(StopEvidence{ObservedStopped: false, Method: "screen-capture-observer", Provenance: "cap://obs/1", ObservedAt: now}, now, MinQuarantineWindow); !errors.Is(err, ErrInvalidObservation) {
 		t.Fatalf("stop evidence without a stop observation err = %v", err)
 	}
 }

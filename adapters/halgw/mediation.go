@@ -64,21 +64,16 @@ func denialError(d *Denial) *fabric.Error {
 //   - an error: the send must not happen (fail closed).
 //
 // Order matters: proofs and authority first (an unverifiable effect never
-// touches the ledger or the wire), then the surface guard (a quarantined
-// surface is refused before any intent is written), then the durable ledger
-// (intent persisted before dispatch).
+// touches the ledger or the wire). For surface-affecting sends the ledger is
+// consulted for already-known action ids BEFORE the surface guard (FNDW6-06):
+// a duplicate of an action whose outcome is recorded is answered from the
+// ledger even while the surface is quarantined, and a *new* action refused by
+// the guard is refused without consuming its action id (a retry after
+// observation clears is still a first send). Intent is persisted before
+// dispatch for everything that reaches the wire.
 func (a *adapter) mediate(ctx context.Context, lane, ep, method, kind string,
 	fields map[string]*structpb.Value) (ready bool, reply map[string]any, err error) {
 	now := a.now()
-	if method == "lease.steal" {
-		// G2/G5: this gateway never steals a lease (halgw.go doc; "halgw never
-		// steals"). There is deliberately no mediated path that sends it; the
-		// staleness predicate StaleForSteal exists for the legacy ensemble's
-		// replacement, not as a wire verb here.
-		return false, nil, &fabric.Error{Code: fabric.ErrUnauthorized.Code,
-			Message: "fabric/halgw: lease.steal is never sent by this gateway",
-			Hint:    "verified staleness is StaleForSteal's job at the ensemble boundary, not a wire steal"}
-	}
 	claim := claimFromFields(ep, method, fields)
 	// Registry half of the seam: the object must still hold the generation the
 	// dispatch was planned under (a returned address never proves the same
@@ -91,6 +86,8 @@ func (a *adapter) mediate(ctx context.Context, lane, ep, method, kind string,
 	if regGen != "" {
 		claim.ObservedGeneration = regGen
 	}
+	// VerifyEffect refuses lease.steal before any grant is consulted
+	// (FNDW6-01): never-steal holds at every entry, not only here.
 	if err := VerifyEffect(ctx, a.auth, a.enforcer, claim, now); err != nil {
 		var d *Denial
 		if errors.As(err, &d) {
@@ -98,16 +95,33 @@ func (a *adapter) mediate(ctx context.Context, lane, ep, method, kind string,
 		}
 		return false, nil, err
 	}
-	if SurfaceAffected(method, kind) {
-		if ok, why := a.guard.Admit(ep, now); !ok {
-			return false, nil, denialError(newDenial(ReasonSurfaceQuarantined,
-				"%s %s refused: %s", ep, method, why))
-		}
-	}
 	if a.ledger == nil {
 		return false, nil, &fabric.Error{Code: fabric.ErrUnauthorized.Code,
 			Message: "fabric/halgw: effect send needs a durable send ledger (Config.Ledger)",
 			Hint:    "an effect may not leave this process unless its action identity/digest is durable first (CT28)"}
+	}
+	if SurfaceAffected(method, kind) {
+		// A known action id is answered from the ledger even under quarantine:
+		// the ledger, not the guard, is authoritative for whether this action
+		// was already sent (FNDW6-06).
+		if prev, ok, err := a.ledger.Lookup(claim.ActionID); err != nil {
+			return false, nil, &fabric.Error{Code: fabric.ErrUnauthorized.Code,
+				Message: "fabric/halgw: " + err.Error(),
+				Hint:    "reason: " + ReasonLedgerUnavailable}
+		} else if ok {
+			if prev.RequestDigest != claim.RequestDigest {
+				return false, nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+					Message: "fabric/halgw: action " + claim.ActionID + " was already recorded with digest " +
+						prev.RequestDigest + "; " + claim.RequestDigest + " conflicts (changed-digest)",
+					Hint: "reason: " + ReasonChangedDigest, Retryable: false}
+			}
+			return false, recordedReply(prev), nil
+		}
+		// New action: the guard may refuse, without consuming the action id.
+		if ok, why := a.guard.Admit(ep, now); !ok {
+			return false, nil, denialError(newDenial(ReasonSurfaceQuarantined,
+				"%s %s refused: %s", ep, method, why))
+		}
 	}
 	out, err := a.ledger.Begin(LedgerEntry{
 		ActionID:      claim.ActionID,

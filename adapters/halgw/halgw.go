@@ -152,11 +152,13 @@ type Config struct {
 	// QuarantineWindow is G3's hold window from a stop/revocation receipt. It
 	// is floored at MinQuarantineWindow (5000 ms); zero uses the floor.
 	QuarantineWindow time.Duration
-	// ObservedStopped reports whether an independent observation has certified
-	// stopped/released state for an endpoint surface (G4). nil means a
-	// quarantined surface can never be admitted by observation and stays
-	// refused (fail closed).
-	ObservedStopped func(endpoint string) bool
+	// ObservedStopped reports an independent observation of stopped/released
+	// state for an endpoint surface (G4, FNDW6-04). The second result says
+	// whether an observation exists at all; admission runs ValidStopEvidence
+	// on the returned record (source/provenance + freshness), so a bare bool
+	// or an unvalidated source can never admit. nil means a quarantined
+	// surface can never be admitted by observation and stays refused.
+	ObservedStopped func(endpoint string) (StopEvidence, bool)
 	// Now overrides the clock. Tests set it; nothing else should.
 	Now func() time.Time
 
@@ -323,6 +325,17 @@ func newAdapter(f *fabric.Fabric, cfg Config) (*adapter, error) {
 		a.reg = reg
 	}
 	a.roster = cfg.Roster
+	if a.registryEnabled() {
+		// FNDW7-02: when the adapter gates on a registry projection, an
+		// authority that declares a projection must read the same store —
+		// mismatched generation sources would refuse sends transiently and
+		// spuriously. Authorities without a declared projection are
+		// document-closed (see RequireSingleProjection).
+		if err := RequireSingleProjection(a.reg, cfg.Authority); err != nil {
+			return nil, &fabric.Error{Code: fabric.ErrSchemaMismatch.Code,
+				Message: err.Error()}
+		}
+	}
 	return a, nil
 }
 

@@ -307,3 +307,74 @@ func TestVerifyEffectIdentityAndExpiryGates(t *testing.T) {
 	// No authority installed: fail closed.
 	expectReason(t, nil, "enforcer-halgw", fixtureClaim("grant-1"), ReasonAuthorityUnavailable)
 }
+
+// FNDW6-01: the grant-op table is total over the reviewed effect verbs (one
+// explicit row each), lease.steal has no row, and an unlisted verb is refused
+// by VerifyEffect instead of inheriting the broadest operation.
+func TestGrantOpsTableCoversEveryEffectVerb(t *testing.T) {
+	for _, m := range EffectMethods() {
+		if m == "lease.steal" {
+			continue // refused inside VerifyEffect; never mapped
+		}
+		ops, ok := grantOpsFor(m)
+		if !ok || len(ops) == 0 {
+			t.Errorf("effect verb %q has no explicit grant operation row (FNDW6-01)", m)
+		}
+		for _, o := range ops {
+			if !validOperation(o) {
+				t.Errorf("verb %q maps to non-vocabulary operation %q", m, o)
+			}
+		}
+	}
+	if _, ok := grantOpsFor("lease.steal"); ok {
+		t.Error("lease.steal has a grant-op row; it must be refused, never mapped")
+	}
+	if ops, ok := grantOpsFor("totally.new.verb"); ok || ops != nil {
+		t.Errorf("grantOpsFor(unknown) = %v,%v; want no fallback row", ops, ok)
+	}
+}
+
+func TestVerifyEffectRefusesUnmappedVerb(t *testing.T) {
+	m := seed(newMemAuthority(), fixtureGrant("grant-unmapped-1", "principal-ops-1", "control"))
+	c := fixtureClaim("grant-unmapped-1")
+	c.Method = "totally.new.verb"
+	expectReason(t, m, "enforcer-halgw", c, ReasonVerbUnmapped)
+}
+
+func TestVerifyEffectRefusesLeaseSteal(t *testing.T) {
+	m := seed(newMemAuthority(), fixtureGrant("grant-steal-1", "principal-ops-1", "control"))
+	c := fixtureClaim("grant-steal-1")
+	c.Method = "lease.steal"
+	expectReason(t, m, "enforcer-halgw", c, ReasonNeverSteals)
+}
+
+// FNDW6-02: lease-scoped verbs (scene/render/wallconfig/asset.put) require a
+// fenced lease claim with term/epoch; the fence is validated against the
+// authority-resolved lease, and un-scoped verbs stay un-fenced.
+func TestLeaseScopedEffectsRequireAFence(t *testing.T) {
+	// render grant on mic-B object, scene.present claim without a lease: refused.
+	m := seed(newMemAuthority(), fixtureGrant("grant-scene-1", "principal-ops-1", "render"))
+	m.grants["grant-scene-1"].Operations = []string{"render"}
+	c := fixtureClaim("grant-scene-1")
+	c.Method = "scene.present"
+	expectReason(t, m, "enforcer-halgw", c, ReasonLeaseRequired)
+
+	// With a complete fence claim and an authority-recorded lease: passes.
+	m.leases["lease-render-1"] = memLease{term: 1, epoch: 7, held: true}
+	c.LeaseID = "lease-render-1"
+	c.AuthorityTerm, c.ResourceEpoch = 1, 7
+	expectReason(t, m, "enforcer-halgw", c, "")
+
+	// A fence claim naming a lease the authority does not hold is refused even
+	// though the fields are present (the fence is authority-resolved, not
+	// caller-supplied).
+	c2 := c
+	m.leases["lease-render-1"] = memLease{held: false}
+	c2.LeaseID = "lease-render-1"
+	c2.AuthorityTerm, c2.ResourceEpoch = 1, 7
+	expectReason(t, m, "enforcer-halgw", c2, ReasonLeaseNotHeld)
+
+	// A non-lease-scoped control verb needs no fence.
+	m3 := seed(newMemAuthority(), fixtureGrant("grant-ctrl-1", "principal-ops-1", "control"))
+	expectReason(t, m3, "enforcer-halgw", fixtureClaim("grant-ctrl-1"), "")
+}

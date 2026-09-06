@@ -211,3 +211,22 @@ func TestLedgerPinnedIdentityMismatchRefusesRestoredState(t *testing.T) {
 		t.Fatalf("identity err = %v, want it to name the identity mismatch", err)
 	}
 }
+
+// FNDW6-05: a directory-fsync failure after the atomic rename fails the write
+// closed — a just-Begun send intent must never be reported durable when the
+// rename itself cannot be confirmed durable.
+func TestLedgerFailsClosedWhenDirectorySyncFails(t *testing.T) {
+	l, dir, now := testLedger(t)
+	_ = dir
+	old := syncDir
+	syncDir = func(string) error { return errors.New("injected directory fsync failure") }
+	t.Cleanup(func() { syncDir = old })
+
+	_, err := l.Begin(entry("act-fsync", "sha256:"+strings.Repeat("a", 64), 1757003600000), now())
+	if !errors.Is(err, ErrLedgerUnavailable) {
+		t.Fatalf("Begin with failing dir fsync = %v, want ErrLedgerUnavailable", err)
+	}
+	if got := len(l.Entries()); got != 0 {
+		t.Fatalf("a failed-durability Begin recorded %d rows; nothing may be durable", got)
+	}
+}

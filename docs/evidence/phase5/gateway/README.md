@@ -152,7 +152,7 @@ are visible and untouched).
 | Thread registry-observed generation into the grant checks (never a caller-supplied one) | NEW | `registry.go:registryVerifyClaim` returns the projection's current generation; `mediation.go` substitutes it into `claim.ObservedGeneration` before `VerifyEffect` |
 | Withdrawal (empty capability set): refuse effect sends immediately, offer nothing, even while the raw probe answers; List-side offline identity preserved | NEW | `registry.go:registryGate/filterOffered/offerDigest`; `provide()` advertises only Available rows; refusal + advert-drop + offline-identity assertions in tests |
 | Tests: success on match; stale-generation refusal with byte-identical address; withdrawn-object refusal with live probe; rejoin after fresh observation; roster sync clock regression refuses loudly | NEW | `registry_feed_test.go` (5 tests) |
-| Keep all 53 existing halgw tests green | VERIFIED | suite now 58 top-level tests, 0 failures |
+| Keep all 53 existing halgw tests green | VERIFIED | suite now 58 top-level tests, 0 failures *(count superseded — see FNDW7-08 basis below)* |
 
 ### Wiring shape
 
@@ -183,7 +183,7 @@ are visible and untouched).
 
 | Check | Command | Exit |
 |---|---|---|
-| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...` | 0 (halgw 58 tests incl. 5 new; registry 20) |
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...` | 0 (halgw 58 tests incl. 5 new; registry 20) *(ad-hoc total — see FNDW7-08 basis below)* |
 | Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./registry/` | 0 |
 | Race (scoped, new tests incl.) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=300s ./adapters/halgw/ ./registry/` | 0 (≈3 s wall) |
 | Format | `gofmt -l adapters/halgw/ registry/` | clean |
@@ -227,3 +227,100 @@ Raw outputs: `registry-feed-tests.stdout`, `registry-feed-vet.stdout`,
 - Whole-roster withdrawal still relies on the `Config.Withdraw` seam when a
   parent installs it (ProvideAll cannot publish an empty set); refusal is
   always enforced at the handler regardless.
+
+---
+
+## Wave-8 repairs — FNDW6-01..-06 (review findings)
+
+Date: work-packet at repo HEAD `1d712da` (wave-6 findings recorded). Owner
+scope: `adapters/halgw/` + `registry/` + this evidence directory. No git ops;
+`worker/`, `sched/`, `proto/`, `fabric.go`, `cmd/fabricd`, `store/` read-only
+(untouched). Sources: docs/evidence/phase6-review/findings-wave6-2026-09-05.md.
+
+### Finding → fix (file:func)
+
+| Finding | Fix | file:func |
+|---|---|---|
+| FNDW6-01 (MINOR) grantOpsFor defaults unknown verbs and `lease.steal` to `control`; never-steal only in mediate | Every reviewed effect verb now has an explicit row (`render` set, `persist` for record, an explicit control list for the rest); `lease.steal` has NO row; `VerifyEffect` refuses `lease.steal` first and refuses unlisted verbs with a SCHEMA_MISMATCH-style denial naming the verb; mediate's separate steal block removed so the property lives in the grant-validating layer itself | `authority.go:grantOpsTable/grantOpsFor/VerifyEffect`; totality test `authority_test.go:TestGrantOpsTableCoversEveryEffectVerb` |
+| FNDW6-02 (MINOR) lease fencing optional; caller can skip the fence by omission | Declared the lease-scoped verb set (scene/scene.prepare/scene.present/wallconfig/asset.put); `VerifyEffect` REQUIRES a lease claim with authority term + resource epoch for lease-scoped sends (`lease-required`) and validates the fence against the authority-resolved lease (never caller-supplied truth); control/persist verbs stay un-fenced | `authority.go:leaseScopedVerbs/VerifyEffect`; `authority_test.go:TestLeaseScopedEffectsRequireAFence`; strict scene.present tests updated to carry fence claims |
+| FNDW6-03 (MINOR) registry snapshot writes unbounded vs 4 MiB read bound | `writeSnapshot` refuses encoded output above `maxSnapshotBytes` with `ErrSnapshotTooLarge` before the temp file/rename, so a store can never persist a snapshot its own Open refuses; durable Apply leaves memory unchanged on refusal | `registry/snapshot.go:writeSnapshot`; `registry/fndw6_test.go:TestDurableApplyRefusesSnapshotAboveWriteBound` |
+| FNDW6-04 (MINOR) surfaceGuard.Admit trusts a bare observed bool; G4 rules not enforced at the guard | Observation hook contract is now `func(endpoint) (StopEvidence, bool)`; `Admit` runs `ValidStopEvidence(ev, now, window)` — method/provenance validation, no TTL-only/transport-ack evidence, observation must be timed and within the quarantine window and not predate the quarantine receipt; unvalidated sources and bare bools never admit | `surface.go:surfaceGuard.Admit/ValidStopEvidence/StopEvidence` (+`ObservedAt`); `halgw.go:Config.ObservedStopped`; tests in `surface_test.go`/`mediation_test.go` |
+| FNDW6-05 (MINOR) ledger/registry renames lack a directory fsync | Both writers fsync the containing directory after the atomic rename via a `syncDir` seam (tests override it to inject failure); a failed dir sync fails the write closed (ledger Begin → `ErrLedgerUnavailable`, durable registry Apply → error, memory unchanged) | `adapters/halgw/ledger.go:writeFileAtomic/syncDir`, `registry/snapshot.go:writeSnapshot/syncDir`; `ledger_test.go:TestLedgerFailsClosedWhenDirectorySyncFails`, `registry/fndw6_test.go:TestDurableApplyFailsClosedWhenDirectorySyncFails` |
+| FNDW6-06 (MINOR) duplicate same-ID on a quarantined surface gets a quarantine denial instead of the recorded ledger status | Added `sendLedger.Lookup`; in `mediate`, surface-affecting sends consult the ledger for already-known action ids BEFORE the surface guard (duplicate → recorded status, changed digest → conflict) and only run `Admit` for new ids — a guard-refused new action is not consumed, so a post-observation retry is still a first send | `adapters/halgw/ledger.go:Lookup`, `mediation.go:mediate`; `mediation_test.go:TestG3UncertainSurfaceDispatchQuarantinesUntilObservedStop` (duplicate-under-quarantine + id-not-consumed assertions) |
+
+### Test commands and exit codes
+
+| Check | Command | Exit |
+|---|---|---|
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...` | 0 (halgw 63 top-level; registry incl. 2 new) *(ad-hoc total — see FNDW7-08 basis below)* |
+| Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./registry/` | 0 |
+| Race (scoped, new tests incl.) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=300s ./adapters/halgw/ ./registry/` | 0 (≈3 s wall) |
+| Format | `gofmt -l adapters/halgw/ registry/` | clean |
+
+Raw outputs: `fndw6-tests.stdout`, `fndw6-vet.stdout`, `fndw6-race.stdout`
+in this directory.
+
+### Files changed (wave 8)
+
+- `adapters/halgw/authority.go`, `ledger.go`, `mediation.go`, `surface.go`,
+  `halgw.go` (edited); `authority_test.go`, `ledger_test.go`, `surface_test.go`,
+  `mediation_test.go`, `registry_feed_test.go` (edited/updated).
+- `registry/snapshot.go` (edited), `registry/fndw6_test.go` (new).
+
+### Limitations
+
+- The explicit op table must be kept total over EffectMethods(); the totality
+  test enforces it (a new lane verb without an op row fails the suite).
+- Lease claims still travel as request fields until the composition carrier
+  lands (FNDW6-02's caller-supplied-identity note remains for the
+  authenticated-binding follow-on); the fence itself is validated against the
+  authority-resolved lease, not the caller's numbers.
+- Registry dir-fsync failure leaves the renamed file on disk (cannot un-rename)
+  but fails the write and leaves memory unchanged; FNDW6-08/-09 notes
+  (equal-timestamp ordering, ledger growth) remain tracked.
+
+---
+
+## Wave-8 addendum — FNDW7-02/-03/-06 repairs + count basis (phase7-review)
+
+Date: same work-packet, folded into the FNDW6 repair wave per integrator
+instruction. Sources: docs/evidence/phase7-review/findings-wave7-2026-09-05.md.
+
+### Finding → fix (file:func)
+
+| Finding | Fix | file:func |
+|---|---|---|
+| FNDW7-02 (MINOR) two-source generation skew between GrantAuthority.ObservedGeneration and the adapter's registry projection | Exported single-projection seam: `ProjectionBacked` (authorities declare `RegistryStore()`) + `RequireSingleProjection(reg, auth)`; `newAdapter` runs it when a registry feed is configured and returns a loud `SCHEMA_MISMATCH` configuration error when the authority declares a *different* store — mismatched sources fail at construction, never as spurious transient stale refusals. Authorities without a declared projection are document-closed (composition owns the guarantee; adapter may run probe-only). | `authority.go:ProjectionBacked/RequireSingleProjection`; `halgw.go:newAdapter`; `registry_feed_test.go:TestRegistryFeedMismatchedProjectionFailsLoudlyAtConstruction` (projAuth wrapper) |
+| FNDW7-03 (MINOR) undocumented source→projection withdrawal latency window | Documented in this section and on `registryGate`: the pull feed cadence is `Config.Refresh` (default `refreshEvery` = 30 s; tests drive `syncRoster` directly or shorten `Refresh`); worst-case withdrawal refusal latency = one roster tick after the source publishes the withdrawal, because the projection (and therefore the gate/advert) only updates on `syncRoster`. The per-send gate closes the projection→send window only; a push feed or a pre-send sync would close the residual source→projection window. A refused/regressed snapshot changes nothing until the next tick. | `registry.go:syncRoster/registryGate` docs; this section |
+| FNDW7-06 (MINOR) per-send registry lookups O(n) with full-view copies | Registry Store now keeps an address→object index (`byAddr`), maintained under the write lock on Apply (memory and durable paths) and rebuilt on Open-from-snapshot; new O(1) read `ByAddress(address) (ObjectView, bool)` resolves available AND withdrawn rows (identity retained offline), so a gate distinguishes unknown from withdrawn without scanning. `registryGate`/`rowForAddress` use it; `offerDigest`/`filterOffered` stay per-tick (advert rebuild). Measured on this host (AMD Ryzen 7 7700X): `BenchmarkByAddress` ≈ 146 ns/op vs `BenchmarkListScan` ≈ 562 µs/op over a 2000-object projection — about 3800× per gate lookup. Scale assumption: per-send path is now O(1); the per-tick advert rebuild remains O(n) at the roster cadence, which is the remaining fleet-scale cost. | `registry/store.go:byAddr/reindexObjectLocked/reindexAllLocked`, `registry/reads.go:ByAddress`; `adapters/halgw/registry.go:rowForAddress`; `registry/fndw6_test.go:TestByAddressIndex…`; `registry/bench_test.go` |
+| FNDW7-08 (NOTE) evidence count drift | Exact counted basis (supersedes the ad-hoc "58"/"63"/"20" totals above): `grep -c '^func Test' adapters/halgw/*_test.go` = **65** top-level functions across authority 11, halgw 21, ledger 9, mediation 12, registry_feed 6, surface 5, live_check 1 — the last is `//go:build live`, so **64** compile/run by default; `grep -c '^func Test' registry/*_test.go` = **21**. The `go test -v` report on the committed tree: halgw run 75 / pass 64 / fail 0 (75 runs incl. 11 subtests); registry run 21 / pass 21 / fail 0. Counts are top-level `func Test` unless subtests are explicitly stated. | this section |
+
+### Test commands and exit codes (combined FNDW6+FNDW7 wave)
+
+| Check | Command | Exit |
+|---|---|---|
+| Scoped suite | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -count=1 -timeout=180s ./adapters/halgw/... ./registry/...` | 0 |
+| Vet | `GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./registry/` | 0 |
+| Race (scoped) | `GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go test -race -count=1 -timeout=300s ./adapters/halgw/ ./registry/` | 0 (≈3 s wall) |
+| Gate-lookup benchmark | `GOTOOLCHAIN=auto go test -run '^$' -bench 'ByAddress\|ListScan' -benchtime=200ms ./registry/` | 0 |
+| Format / whitespace | `gofmt -l adapters/halgw/ registry/`; `git diff --check` | clean |
+
+Raw outputs: `fndw6-tests/vet/race.stdout`, `fndw7-tests/vet/race.stdout`,
+`fndw7-bench.stdout` in this directory.
+
+### Files changed (FNDW7 additions on top of FNDW6)
+
+- `adapters/halgw/authority.go` (ProjectionBacked + RequireSingleProjection),
+  `adapters/halgw/halgw.go` (newAdapter check), `adapters/halgw/registry.go`
+  (ByAddress-backed gate + latency docs).
+- `registry/store.go` (byAddr index + reindex), `registry/reads.go`
+  (ByAddress), `registry/fndw6_test.go` (index semantics test),
+  `registry/bench_test.go` (ByAddress vs ListScan).
+- `adapters/halgw/registry_feed_test.go` (mismatch-projection test).
+
+### Residual notes (not fixed here, tracked)
+
+- FNDW7-07 (one-available-object-per-address invariant: index resolves
+  last-applied-wins), FNDW7-04/-05/-09/-10 (worker-fence future trigger, fp
+  rotation, ownership, re-runs) are NOTE/verified items outside this packet's
+  requested scope; FNDW6-08/-09 notes remain tracked.

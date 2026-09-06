@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/phenomenon0/fabric"
+	"github.com/phenomenon0/fabric/registry"
 )
 
 // GrantOperation tokens are the operation vocabulary of ScopedGrant.Operations
@@ -138,6 +139,48 @@ type GrantAuthority interface {
 	Lease(ctx context.Context, leaseID string) (term, epoch uint64, held bool, err error)
 }
 
+// ProjectionBacked is implemented by GrantAuthority implementations whose
+// ObservedGeneration reads a registry projection, so the composition can
+// prove that the authority and the adapter's registry store read one source
+// (FNDW7-02). Without a declared projection, RequireSingleProjection cannot
+// check the authority and the composition owns the guarantee.
+type ProjectionBacked interface {
+	GrantAuthority
+	// RegistryStore returns the registry projection this authority reads its
+	// observed generations from (""-store or nil means it reads none).
+	RegistryStore() *registry.Store
+}
+
+// RequireSingleProjection is the exported consistency seam for the
+// single-projection composition rule (FNDW7-02): when an authority declares a
+// registry projection, it must BE the store the adapter syncs and gates on —
+// otherwise the generation substituted from the adapter's projection is
+// compared inside VerifyEffect against a different, lagging source and the
+// result is spurious transient stale-generation refusals (or a send planned
+// under a newer registry generation is refused until the authority catches
+// up). Authorities without a declared projection are not checked here; that
+// case is document-closed (the composition must back both with one store, or
+// the adapter must run probe-only).
+func RequireSingleProjection(reg *registry.Store, auth GrantAuthority) error {
+	if auth == nil || reg == nil {
+		return nil
+	}
+	pb, ok := auth.(ProjectionBacked)
+	if !ok {
+		// Document-closed case: the authority does not declare a projection,
+		// so there is nothing to compare; the composition owns the guarantee.
+		return nil
+	}
+	got := pb.RegistryStore()
+	if got != reg {
+		return fmt.Errorf("fabric/halgw: grant authority and adapter registry must be one projection: "+
+			"authority is backed by store %p, adapter gates on store %p (FNDW7-02); "+
+			"back both with the same registry.Store or run without a registry feed",
+			got, reg)
+	}
+	return nil
+}
+
 // Denial is a fail-closed verification refusal. Reason codes reuse the freeze
 // fixture vocabulary (grants.json reason_code values) so fixtures and tests
 // stay the executable semantics reference.
@@ -179,6 +222,8 @@ const (
 	ReasonLedgerUnavailable        = "send-ledger-unavailable"
 	ReasonSurfaceQuarantined       = "surface-quarantined"
 	ReasonChangedDigest            = "changed-digest"
+	ReasonVerbUnmapped             = "verb-not-mapped"
+	ReasonLeaseRequired            = "lease-required"
 )
 
 // newDenial maps a reason onto §4.2's vocabulary: authority/scope failures are
@@ -189,9 +234,9 @@ func newDenial(reason, format string, args ...any) *Denial {
 	code := fabric.ErrUnauthorized.Code
 	switch reason {
 	case ReasonStaleGeneration, ReasonObjectWithdrawn, ReasonLeaseStale, ReasonLeaseNotHeld,
-		ReasonSurfaceQuarantined:
+		ReasonSurfaceQuarantined, ReasonLeaseRequired:
 		code = fabric.ErrLeaseLost.Code
-	case ReasonMalformedDigest, ReasonMissingIdentity:
+	case ReasonMalformedDigest, ReasonMissingIdentity, ReasonVerbUnmapped:
 		code = fabric.ErrSchemaMismatch.Code
 	}
 	return &Denial{Reason: reason, Code: code,
@@ -208,26 +253,80 @@ var digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // gateway accepts (sha256:<64 lowercase hex>).
 func ValidDigest(digest string) bool { return digestRe.MatchString(digest) }
 
-// grantOpsFor maps a reviewed wire method onto the ScopedGrant operation
-// token(s) that authorize it at the send boundary. The table is deliberate
-// data, not a name heuristic: an unreviewed verb never reaches this point
-// (ContractOf refuses it first). Row granularity stops at the level the grant
-// vocabulary supports — one capability type does not license a device-class
-// sibling (CT05) — but exact per-mechanism op assignment (e.g. whether ptz is
-// `control` or `capture` for a given firmware) is endpoint policy and lives in
-// the composition's grant issuance.
-func grantOpsFor(method string) []string {
-	switch method {
-	case "scene", "scene.prepare", "scene.present", "wallconfig", "asset.put":
-		return []string{"render"}
-	case "record":
-		return []string{"persist"}
-	case "lease.acquire", "lease.release", "lease.renew", "lease.steal":
-		return []string{"control"}
-	default:
-		return []string{"control"}
-	}
+// grantOp lists are shared per operation so the table below stays one row per
+// verb (a verb never names two operations).
+var (
+	grantOpRender  = []string{"render"}
+	grantOpPersist = []string{"persist"}
+	grantOpControl = []string{"control"}
+)
+
+// grantOpsTable is the explicit operation assignment for every reviewed effect
+// verb (FNDW6-01). There is deliberately no default-to-broadest fallback: a
+// verb with no row is refused by grantOpsFor with ok=false, so a verb added to
+// the lane tables tomorrow cannot silently inherit the widest operation
+// (`control`). lease.steal has no row at all: VerifyEffect refuses it before
+// any grant is consulted (never-steal holds at every entry, not only in
+// mediate). TestEffectMethodsAreFullyMapped keeps this table total over
+// EffectMethods.
+var grantOpsTable = map[string][]string{
+	// Renderer surface content (lease-scoped: FNDW6-02).
+	"scene": grantOpRender, "scene.prepare": grantOpRender,
+	"scene.present": grantOpRender, "wallconfig": grantOpRender,
+	"asset.put": grantOpRender,
+	// Persistence.
+	"record": grantOpPersist,
+	// Device control: every remaining reviewed effect verb, listed explicitly.
+	"app.open": grantOpControl, "app.launch": grantOpControl,
+	"apps.launch": grantOpControl, "apps.kill": grantOpControl,
+	"audio.setVolume": grantOpControl, "display.setBrightness": grantOpControl,
+	"power.keepawake": grantOpControl, "ui.notify": grantOpControl,
+	"media.stage": grantOpControl, "media.play": grantOpControl,
+	"media.stop": grantOpControl,
+	"input.tap":  grantOpControl, "input.swipe": grantOpControl,
+	"input.uitap": grantOpControl, "input.uiswipe": grantOpControl,
+	"springboard.dismissalerts": grantOpControl, "springboard.taptarget": grantOpControl,
+	"springboard.testalert": grantOpControl,
+	"system.wake":           grantOpControl, "system.lock": grantOpControl,
+	"system.unlock": grantOpControl, "system.reboot": grantOpControl,
+	"stream.view": grantOpControl, "stream.stop": grantOpControl,
+	"stream.touch": grantOpControl, "touch": grantOpControl,
+	"state.patch": grantOpControl, "event": grantOpControl,
+	"camera": grantOpControl, "camera_set": grantOpControl,
+	"ptz": grantOpControl, "look": grantOpControl,
+	"open": grantOpControl, "set": grantOpControl,
+	"add": grantOpControl, "remove": grantOpControl,
+	"asset.evict": grantOpControl, "mesh.relay": grantOpControl,
+	"viz.invoke": grantOpControl, "eval": grantOpControl,
+	"schedule": grantOpControl,
+	// Renderer ownership verbs stay grantable under control, but lease.steal
+	// has no row and is refused in VerifyEffect.
+	"lease.acquire": grantOpControl, "lease.release": grantOpControl,
+	"lease.renew": grantOpControl,
 }
+
+// grantOpsFor maps a reviewed wire method onto the ScopedGrant operation
+// token(s) that authorize it at the send boundary. ok is false for verbs with
+// no explicit row — the caller must refuse naming the verb (no implicit
+// broadest-op grant). Row granularity stops at the level the grant vocabulary
+// supports — one capability type does not license a device-class sibling
+// (CT05) — and exact per-mechanism op assignment is endpoint policy that lives
+// in the composition's grant issuance, but a verb without an explicit row is
+// never silently treated as control.
+func grantOpsFor(method string) ([]string, bool) {
+	ops, ok := grantOpsTable[method]
+	return ops, ok
+}
+
+// leaseScopedVerbs is the renderer-content effect set that requires a fenced
+// resource lease at the send boundary (FNDW6-02): the scene/render/wallconfig/
+// asset.put group. A lease-scoped send without a lease claim is refused.
+var leaseScopedVerbs = map[string]bool{
+	"scene": true, "scene.prepare": true, "scene.present": true,
+	"wallconfig": true, "asset.put": true,
+}
+
+func leaseScoped(method string) bool { return leaseScopedVerbs[method] }
 
 // EffectMethods lists every reviewed non-query verb: the actuation surface the
 // checked seam must mediate (G5). Reads are excluded: device.query is
@@ -267,6 +366,12 @@ func effectRequiresGrant(method string) bool {
 // revocation, delegation narrowing and lease fencing. A caller-supplied
 // approval object never appears in this decision.
 func VerifyEffect(ctx context.Context, auth GrantAuthority, enforcerID string, c EffectClaim, now time.Time) error {
+	if c.Method == "lease.steal" {
+		// FNDW6-01: never-steal holds at every entry of this layer, not only in
+		// mediate. A verified-staleness decision is never a wire steal.
+		return newDenial(ReasonNeverSteals,
+			"lease.steal is never granted or sent by this gateway")
+	}
 	if c.ActionID == "" || c.ExpiresAtMS <= 0 {
 		return newDenial(ReasonMissingIdentity,
 			"effect %s requires action_id and expires_at_ms before it may be sent", c.Method)
@@ -318,8 +423,15 @@ func VerifyEffect(ctx context.Context, auth GrantAuthority, enforcerID string, c
 		return newDenial(ReasonSubjectMismatch,
 			"grant %s is issued to %q, not the claiming principal %q", g.GrantID, g.Subject, c.PrincipalID)
 	}
-	ops := grantOpsFor(c.Method)
-	if len(ops) == 0 || !slices.ContainsFunc(g.Operations, func(o string) bool {
+	ops, mapped := grantOpsFor(c.Method)
+	if !mapped {
+		// No explicit operation row for this verb: refuse naming the verb
+		// (FNDW6-01) — an unlisted verb must never fall back to the broadest
+		// grant operation.
+		return newDenial(ReasonVerbUnmapped,
+			"verb %s has no mapped grant operation; refusing (no default-to-broadest fallback)", c.Method)
+	}
+	if !slices.ContainsFunc(g.Operations, func(o string) bool {
 		return slices.Contains(ops, o)
 	}) {
 		return newDenial(ReasonOperationNotGranted,
@@ -375,6 +487,15 @@ func VerifyEffect(ctx context.Context, auth GrantAuthority, enforcerID string, c
 	}
 	if err := verifyParentNarrowing(ctx, auth, g); err != nil {
 		return err
+	}
+	if leaseScoped(c.Method) {
+		if c.LeaseID == "" || c.AuthorityTerm == 0 || c.ResourceEpoch == 0 {
+			// FNDW6-02: a lease-scoped effect (scene/render/wallconfig/asset.put)
+			// must name a fenced lease with term/epoch; without a fence claim the
+			// send is refused — the fence can no longer be skipped by omission.
+			return newDenial(ReasonLeaseRequired,
+				"%s is lease-scoped: the claim must name a lease with authority term and resource epoch", c.Method)
+		}
 	}
 	if c.LeaseID != "" {
 		term, epoch, held, err := auth.Lease(ctx, c.LeaseID)

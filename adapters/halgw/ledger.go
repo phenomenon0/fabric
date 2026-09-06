@@ -253,7 +253,38 @@ func writeFileAtomic(path string, payload []byte) error {
 	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// FNDW6-05: the rename itself must be durable — fsync the containing
+	// directory, or a power loss can drop a just-Begun send intent (the
+	// exactly-once purpose of this ledger).
+	return syncDir(dir)
+}
+
+// syncDir is the directory-fsync seam: writers call this variable, tests
+// override it to inject a failure.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// Lookup reads one recorded action row without writing anything. ok is true
+// when the action id is already known; the ledger is authoritative for whether
+// an action was already sent, so mediation answers known ids from here even
+// before consulting the surface guard (FNDW6-06).
+func (l *sendLedger) Lookup(actionID string) (LedgerEntry, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.ensureOpen(); err != nil {
+		return LedgerEntry{}, false, err
+	}
+	e, ok := l.actions[actionID]
+	return e, ok, nil
 }
 
 func randomID() string {

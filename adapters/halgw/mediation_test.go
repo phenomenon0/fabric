@@ -27,6 +27,22 @@ func seedGrant(m *memAuthority, id, ops string) *ScopedGrant {
 	return g
 }
 
+// leaseRender binds a fenced renderer lease on m for the scene-group claims.
+func leaseRender(m *memAuthority) {
+	m.leases["lease-render-1"] = memLease{term: 1, epoch: 7, held: true}
+}
+
+// sceneFullClaim is fullClaim plus the mandatory fenced-lease claim: the
+// scene/render/wallconfig/asset.put group is lease-scoped (FNDW6-02), so a
+// scene.present effect must name a lease with term/epoch.
+func sceneFullClaim(ep, method, actionID string) map[string]any {
+	req := fullClaim(ep, method, actionID)
+	req["lease_id"] = "lease-render-1"
+	req["authority_term"] = 1
+	req["resource_epoch"] = 7
+	return req
+}
+
 // fullClaim is a request that satisfies the effect send gates: action proofs
 // plus the object binding and principal the grant verification reads.
 func fullClaim(ep, method, actionID string) map[string]any {
@@ -161,13 +177,14 @@ func TestStrictGrantScopeRefusalsNeverReachTheWire(t *testing.T) {
 
 func TestValidGrantEffectSendsAndLedgerRecordsIt(t *testing.T) {
 	m := newMemAuthority()
+	leaseRender(m)
 	seedGrant(m, "grant-ok-1", "render")
 	ep := "hal://fleet/ipad-b/render"
 	s := newFake(t, pad("ipad-b", "render"))
 	f := openFabric(t)
 	a := register(t, f, s, Config{Authority: m, EnforcerID: "enforcer-halgw"})
 
-	out, err := call(t, a, CapCommand, fullClaim(ep, "scene.present", "ok-1"))
+	out, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "ok-1"))
 	if err != nil {
 		t.Fatalf("valid effect refused: %v", err)
 	}
@@ -189,17 +206,18 @@ func TestValidGrantEffectSendsAndLedgerRecordsIt(t *testing.T) {
 
 func TestDuplicateSameIdReturnsRecordedStatusWithoutResending(t *testing.T) {
 	m := newMemAuthority()
+	leaseRender(m)
 	seedGrant(m, "grant-dup-1", "render")
 	ep := "hal://fleet/ipad-b/render"
 	s := newFake(t, pad("ipad-b", "render"))
 	f := openFabric(t)
 	a := register(t, f, s, Config{Authority: m, EnforcerID: "enforcer-halgw"})
 
-	if _, err := call(t, a, CapCommand, fullClaim(ep, "scene.present", "dup-1")); err != nil {
+	if _, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "dup-1")); err != nil {
 		t.Fatalf("first send: %v", err)
 	}
 	// Coordinator retry: same action id, same digest.
-	out, err := call(t, a, CapCommand, fullClaim(ep, "scene.present", "dup-1"))
+	out, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "dup-1"))
 	if err != nil {
 		t.Fatalf("duplicate send errored instead of returning the recorded status: %v", err)
 	}
@@ -217,16 +235,17 @@ func TestDuplicateSameIdReturnsRecordedStatusWithoutResending(t *testing.T) {
 
 func TestChangedDigestConflicts(t *testing.T) {
 	m := newMemAuthority()
+	leaseRender(m)
 	seedGrant(m, "grant-conflict-1", "render")
 	ep := "hal://fleet/ipad-b/render"
 	s := newFake(t, pad("ipad-b", "render"))
 	f := openFabric(t)
 	a := register(t, f, s, Config{Authority: m, EnforcerID: "enforcer-halgw"})
 
-	if _, err := call(t, a, CapCommand, fullClaim(ep, "scene.present", "conflict-1")); err != nil {
+	if _, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "conflict-1")); err != nil {
 		t.Fatalf("first send: %v", err)
 	}
-	req := fullClaim(ep, "scene.present", "conflict-1")
+	req := sceneFullClaim(ep, "scene.present", "conflict-1")
 	req["request_digest"] = "sha256:" + strings.Repeat("b", 64)
 	_, err := call(t, a, CapCommand, req)
 	var fe *fabric.Error
@@ -288,6 +307,7 @@ func TestLeaseStealIsNeverSentByTheGateway(t *testing.T) {
 
 func TestG3UncertainSurfaceDispatchQuarantinesUntilObservedStop(t *testing.T) {
 	m := newMemAuthority()
+	leaseRender(m)
 	seedGrant(m, "grant-q-1", "render")
 	seedGrant(m, "grant-q-2", "render")
 	ep := "hal://fleet/ipad-b/render"
@@ -295,12 +315,24 @@ func TestG3UncertainSurfaceDispatchQuarantinesUntilObservedStop(t *testing.T) {
 	f := openFabric(t)
 
 	clock := nowFixture
-	observedStopped := map[string]bool{}
+	// observed holds validated stop evidence per endpoint, keyed by time of
+	// the observation (the hook's second result says whether a record exists).
+	observed := map[string]bool{}
 	a := register(t, f, s, Config{
-		Authority:       m,
-		EnforcerID:      "enforcer-halgw",
-		Now:             func() time.Time { return clock },
-		ObservedStopped: func(e string) bool { return observedStopped[e] },
+		Authority:  m,
+		EnforcerID: "enforcer-halgw",
+		Now:        func() time.Time { return clock },
+		ObservedStopped: func(e string) (StopEvidence, bool) {
+			if !observed[e] {
+				return StopEvidence{}, false
+			}
+			return StopEvidence{
+				ObservedStopped: true,
+				Provenance:      "cap://obs/1",
+				Method:          "screen-capture-observer",
+				ObservedAt:      clock, // observed at the current admission instant
+			}, true
+		},
 	})
 
 	// First scene.present dies in transport: dispatch may have happened, so
@@ -308,7 +340,7 @@ func TestG3UncertainSurfaceDispatchQuarantinesUntilObservedStop(t *testing.T) {
 	a.cfg.HTTP = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("connection reset after request write")
 	})}
-	_, err := call(t, a, CapCommand, fullClaim(ep, "scene.present", "q-1"))
+	_, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "q-1"))
 	var fe *fabric.Error
 	if !asFabric(err, &fe) || fe.Code != fabric.ErrInterruptedNonIdempotent.Code {
 		t.Fatalf("uncertain send err = %v, want INTERRUPTED_NON_IDEMPOTENT", err)
@@ -320,34 +352,60 @@ func TestG3UncertainSurfaceDispatchQuarantinesUntilObservedStop(t *testing.T) {
 		t.Fatal("the surface was not quarantined after an uncertain dispatch")
 	}
 
-	// A second (new) surface effect is refused while quarantined — inside the
-	// window even observed-stop evidence does not admit.
-	observedStopped[ep] = true
+	// FNDW6-06: while quarantined, a duplicate of the already-recorded action
+	// is answered from the ledger (recorded uncertain status), not refused by
+	// the surface guard — nothing new reaches the wire.
 	a.cfg.HTTP = s.Client() // gateway reachable again
-	_, err = call(t, a, CapCommand, fullClaim(ep, "scene.present", "q-2"))
+	out, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "q-1"))
+	if err != nil {
+		t.Fatalf("duplicate of a recorded action under quarantine errored: %v", err)
+	}
+	receipt := out.GetFields()["receipt"].GetStructValue()
+	if receipt == nil || receipt.GetFields()["duplicate"].GetBoolValue() != true ||
+		receipt.GetFields()["state"].GetStringValue() != StatusUncertain {
+		t.Fatalf("quarantined duplicate reply = %v, want recorded uncertain status", out.AsMap())
+	}
+	if len(s.calls) != 0 {
+		t.Fatalf("a quarantined duplicate reached the wire: %v", s.calls)
+	}
+	if _, has := a.ledger.Entries()["q-1"]; !has {
+		t.Fatal("the duplicate lookup lost the recorded row")
+	}
+
+	// A second (new) surface effect is refused while quarantined — inside the
+	// window even validated stop evidence does not admit — and the refusal
+	// does NOT consume the action id.
+	observed[ep] = true
+	_, err = call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "q-2"))
 	if !asFabric(err, &fe) || fe.Code != fabric.ErrLeaseLost.Code {
-		t.Fatalf("quarantined send err = %v, want LEASE_LOST (surface-quarantined)", err)
+		t.Fatalf("quarantined new send err = %v, want LEASE_LOST (surface-quarantined)", err)
 	}
 	if len(s.calls) != 0 {
 		t.Fatalf("the wire saw %v while the surface was quarantined", s.calls)
 	}
+	if _, has := a.ledger.Entries()["q-2"]; has {
+		t.Fatal("a guard-refused new action consumed its action id; a later retry must still be a first send")
+	}
 
-	// Window elapses with no observation: still refused (G3: renderer expiry /
-	// elapsed window alone never admits).
+	// Window elapses but the observation hook reports no record: still refused
+	// (G3: renderer expiry / elapsed window alone never admits).
 	clock = clock.Add(MinQuarantineWindow + time.Second)
-	observedStopped[ep] = false
-	_, err = call(t, a, CapCommand, fullClaim(ep, "scene.present", "q-2"))
+	observed[ep] = false
+	_, err = call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "q-2"))
 	if !asFabric(err, &fe) || fe.Code != fabric.ErrLeaseLost.Code {
 		t.Fatalf("window-elapsed send err = %v, want LEASE_LOST until observed stop", err)
 	}
 
-	// Observed stopped/released evidence after the window: admitted and sent.
-	observedStopped[ep] = true
-	if _, err := call(t, a, CapCommand, fullClaim(ep, "scene.present", "q-2")); err != nil {
+	// Validated stopped/released evidence after the window: admitted and sent.
+	observed[ep] = true
+	if _, err := call(t, a, CapCommand, sceneFullClaim(ep, "scene.present", "q-2")); err != nil {
 		t.Fatalf("observed-stop admission refused: %v", err)
 	}
 	if len(s.calls) != 1 {
 		t.Fatalf("wire calls = %v, want exactly the post-admission send", s.calls)
+	}
+	if e := a.ledger.Entries()["q-2"]; e.Status != StatusSent {
+		t.Fatalf("ledger = %+v, want q-2 recorded sent", e)
 	}
 }
 

@@ -1,0 +1,2 @@
+$ GOTOOLCHAIN=auto go vet ./adapters/halgw/ ./registry/
+exit=0

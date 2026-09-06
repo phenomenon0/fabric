@@ -1,0 +1,39 @@
+ok  	github.com/phenomenon0/fabric	27.929s
+ok  	github.com/phenomenon0/fabric/adapters/agentd	110.438s
+ok  	github.com/phenomenon0/fabric/adapters/cell	40.051s
+ok  	github.com/phenomenon0/fabric/adapters/halgw	0.121s
+ok  	github.com/phenomenon0/fabric/adapters/llamaswap	1.809s
+ok  	github.com/phenomenon0/fabric/adapters/openai	0.025s
+?   	github.com/phenomenon0/fabric/adapters/probe	[no test files]
+ok  	github.com/phenomenon0/fabric/adapters/resourcebroker	0.004s
+ok  	github.com/phenomenon0/fabric/bus	6.042s
+ok  	github.com/phenomenon0/fabric/bus/inproc	0.133s
+ok  	github.com/phenomenon0/fabric/bus/nats	9.523s
+ok  	github.com/phenomenon0/fabric/cell	0.066s
+ok  	github.com/phenomenon0/fabric/cmd/fabric	0.009s
+ok  	github.com/phenomenon0/fabric/cmd/fabric-worker	0.008s
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	10.795s
+ok  	github.com/phenomenon0/fabric/contractdraft	0.003s
+ok  	github.com/phenomenon0/fabric/enroll	0.020s
+?   	github.com/phenomenon0/fabric/examples/dayone	[no test files]
+?   	github.com/phenomenon0/fabric/internal/apierror	[no test files]
+?   	github.com/phenomenon0/fabric/internal/capcontract	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/fp	0.008s
+ok  	github.com/phenomenon0/fabric/internal/identity	0.002s
+?   	github.com/phenomenon0/fabric/internal/journal	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/openaiwire	0.004s
+?   	github.com/phenomenon0/fabric/internal/protocol	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/res	0.001s
+?   	github.com/phenomenon0/fabric/internal/telemetry	[no test files]
+ok  	github.com/phenomenon0/fabric/live	0.001s
+?   	github.com/phenomenon0/fabric/migtest	[no test files]
+ok  	github.com/phenomenon0/fabric/object	0.016s
+?   	github.com/phenomenon0/fabric/proto/fabric/v0	[no test files]
+ok  	github.com/phenomenon0/fabric/registry	0.051s
+ok  	github.com/phenomenon0/fabric/replica	0.074s
+ok  	github.com/phenomenon0/fabric/resourcebroker	0.064s
+ok  	github.com/phenomenon0/fabric/sched	21.410s
+ok  	github.com/phenomenon0/fabric/store	2.112s
+ok  	github.com/phenomenon0/fabric/transitionlog	2.205s
+ok  	github.com/phenomenon0/fabric/worker	0.593s
+FULL_SUITE_EXIT=0

@@ -1,0 +1,10 @@
+$ GOTOOLCHAIN=auto go test -run "^$" -bench "ByAddress|ListScan" -benchtime=200ms ./registry/
+goos: linux
+goarch: amd64
+pkg: github.com/phenomenon0/fabric/registry
+cpu: AMD Ryzen 7 7700X 8-Core Processor             
+BenchmarkByAddress-16    	 1681120	       146.5 ns/op
+BenchmarkListScan-16     	     430	    561857 ns/op
+PASS
+ok  	github.com/phenomenon0/fabric/registry	0.797s
+exit=0
