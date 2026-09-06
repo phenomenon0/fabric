@@ -53,6 +53,10 @@ type opts struct {
 	halgwAttrs      string
 	resourceDevices string
 	resourceBroker  *resourcebroker.Broker
+	// gwCfg is the -gateway.* request and gw the installed composition (nil
+	// unless a gateway composition was requested).
+	gwCfg workerGatewayConfig
+	gw    *workerGateway
 }
 
 // adapter is one entry of the registry: what it serves, and how it registers.
@@ -151,9 +155,18 @@ var adapters = map[string]adapter{
 			if err != nil {
 				return err
 			}
-			return halgw.Register(ctx, f, halgw.Config{
+			cfg := halgw.Config{
 				URL: o.halgwURL, Token: o.halgwToken, Attrs: attrs,
-			})
+			}
+			if o.gw != nil {
+				cfg.Authority = o.gw.Authority
+				cfg.EnforcerID = o.gw.EnforcerID
+				cfg.Ledger = o.gw.LedgerDir
+				cfg.LedgerIdentity = o.gw.LedgerIdentity
+				cfg.Registry = o.gw.Registry
+				cfg.Roster = o.gw.Roster
+			}
+			return halgw.Register(ctx, f, cfg)
 		}},
 	// resourcebroker is one host-local residency ledger. It has one command
 	// name because its operations share one broker instance and must observe a
@@ -310,6 +323,18 @@ func run() error {
 		// token on the command line is in ps output for every user on the box.
 		halgwTok  = flag.String("halgw.token", "", "X-Fleet-Token; empty reads ~/.config/fleethub.token")
 		halgwAttr = flag.String("halgw.attrs", "", "JSON file of per-endpoint advert attrs, e.g. {\"ipad-e\":{\"bias.media\":\"-533ms\"}}")
+		// Gateway composition (-gateway.*) mirrors fabricd's F10 install on the
+		// worker: the halgw adapter's effect path enforces grants/ledger/roster
+		// only when a composition is installed. dev is the implemented
+		// authority mode; store-backed is refused until the store-backed
+		// authority adapter lands (wave-9c).
+		gwAuthority   = flag.String("gateway-authority", "", "grant authority for the gateway effect path: dev (operator grant directory); store-backed refused until wave-9c")
+		gwGrantsDir   = flag.String("gateway-grants-dir", "", "operator/coordinator grant documents (dev authority): grants/<id>.json + revocations/<id>")
+		gwLedgerDir   = flag.String("gateway-ledger-dir", "", "durable send ledger directory for the halgw effect path")
+		gwLedgerID    = flag.String("gateway-ledger-identity", "", "expected ledger installation identity (empty = self-minted on first open)")
+		gwEnforcer    = flag.String("gateway-enforcer", "", "name of this gateway in grants' audience_enforcer_ids (default \"enforcer-halgw\")")
+		gwRosterFile  = flag.String("gateway-roster-file", "", "validated static registry roster JSON (DEV feed)")
+		gwRegistryDir = flag.String("gateway-registry-dir", "", "persist the registry projection to this directory")
 		// Device names are local labels used only by host.resource; each value
 		// is a byte capacity parsed with the same binary suffixes as -resources.
 		// This stays separate from -resources' aggregate vram_bytes because a
@@ -397,9 +422,29 @@ func run() error {
 	o := opts{swapURL: *swapURL, swapConf: *swapConf, swapDevice: *swapDevice,
 		oaiURL: *oaiURL, oaiName: *oaiName, oaiVRAM: oaiBytes,
 		agentWS: *agentWS, agentLLM: *agentLLM, agentMod: *agentMod, agentMax: *agentMax,
-		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr}
+		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr,
+		gwCfg: workerGatewayConfig{AuthorityMode: *gwAuthority, GrantsDir: *gwGrantsDir,
+			LedgerDir: *gwLedgerDir, LedgerIdentity: *gwLedgerID, EnforcerID: *gwEnforcer,
+			RosterFile: *gwRosterFile, RegistryDir: *gwRegistryDir}}
 	o.resourceDevices = *resourceDevices
 	o.resourceBroker = resourceBroker
+	if o.gwCfg.Enabled() {
+		hasGatewayAdapter := false
+		for _, name := range chosen {
+			if name == "halgw" {
+				hasGatewayAdapter = true
+				break
+			}
+		}
+		if !hasGatewayAdapter {
+			return fmt.Errorf("-gateway.* options require -adapters halgw: the composition only enforces the halgw effect path")
+		}
+		gw, err := composeWorkerGateway(ctx, o.gwCfg, log)
+		if err != nil {
+			return fmt.Errorf("gateway composition: %w", err)
+		}
+		o.gw = gw
+	}
 	for _, name := range chosen {
 		if err := adapters[name].register(ctx, f, o); err != nil {
 			return fmt.Errorf("adapter %s: %w", name, err)

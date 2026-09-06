@@ -1,0 +1,10 @@
+command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run TestGatewayStoreBacked -v ./cmd/fabricd/
+=== RUN   TestGatewayStoreBackedControlEffectPath
+--- PASS: TestGatewayStoreBackedControlEffectPath (1.36s)
+=== RUN   TestGatewayStoreBackedLeaseScopedRenderer
+--- PASS: TestGatewayStoreBackedLeaseScopedRenderer (1.35s)
+=== RUN   TestGatewayStoreBackedAuthorityRestart
+--- PASS: TestGatewayStoreBackedAuthorityRestart (1.36s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	4.078s
+exit: 0

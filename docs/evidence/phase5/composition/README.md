@@ -1,11 +1,13 @@
 # Phase 5 — F10 composition install (gateway authority chain in the daemon)
 
-Date: 2026-09-05. Repo `/home/omen/Documents/Project/fabric` @ `724e939`
-(working tree; no commits by this packet). Scope: make the running binary's
-gateway effect path real — compose a GrantAuthority, the durable send-ledger
-directory and the registry roster into one install, wire it into fabricd's
-serve path via `-gateway.*` flags, and prove the effect path end to end over
-the fabric lane with a real adapter (adapters/halgw).
+Date: 2026-09-05. Repo `/home/omen/Documents/Project/fabric` (working tree; no
+commits by this packet) with the FNDW8 repair packet (FNDW8-01/-02) and the
+Wave-9 packet C store-backed authority mode (store/authority.go landed: schema
+rev 3 grants+leases tables; store read-only here). Scope: compose a
+GrantAuthority, the durable send-ledger directory and the registry roster
+into one install, wire it into fabricd's serve path via `-gateway.*` flags,
+and prove the effect path end to end over the fabric lane with a real adapter
+(adapters/halgw).
 
 ## Composition shape
 
@@ -39,7 +41,11 @@ verbs). No `fabric.go` edit was needed; no root seam file was added.
 | F10-5 | Grant with advanced generation refuses | Registry projection observes the object at a newer generation than the grant pins | Refused `LEASE_LOST` (stale generation), zero wire calls — including when the claim carries the new generation, because the authority's observed generation still mismatches the grant's | PASS — same test |
 | F10-6 | Revocation → fail closed, durable | `DevAuthority.Revoke` writes the revocation epoch; a fresh authority over the same directory still refuses | Refused `UNAUTHORIZED` after revoke; only the pre-revocation send reached the wire; a reopened authority sees the revocation | PASS — `TestGatewayF10RevocationFailsClosed` |
 | F10-7 | Lease-scoped renderer effects fail closed (no lease authority) | Grant covers `render`; claim `scene.present` without a lease fence | Refused `LEASE_LOST` reason `lease-required` (FNDW6-02); the composition ships no lease authority (F10 open) so renderer-content verbs can never be sent through it | PASS — `TestGatewayF10LeaseScopedRendererEffectFailsClosed` |
-| F10-8 | Boot refuses unimplemented/incoherent modes | `store-backed`; unknown mode; dev without grants/ledger; roster without authority | Each fails closed at compose with the precise reason; zero-value config composes nothing | PASS — `TestGatewayF10ComposeRefusesUnimplementedOrIncoherent` |
+| F10-8 | Boot refuses unimplemented/incoherent modes — Validate is the single gate (FNDW8-01) | Enumerated matrix: every lone option (grants-dir, ledger-dir, ledger-identity, enforcer, roster-file, registry-dir) without authority; grants+ledger without authority; store-backed; unknown; dev without grants/ledger; dev grants+identity without ledger | Each fails closed at Validate (and at ComposeGateway, which never interprets config itself) with a precise reason naming the missing piece; coherent dev configurations pass; zero-value config composes nothing | PASS — `TestGatewayF10ComposeValidateIsTheSingleGate` |
+| F10-9 | Authority↔registry single projection (FNDW8-02) | DevAuthority declares its registry store (`halgw.ProjectionBacked`); `halgw.RequireSingleProjection` runs in ComposeGateway for dev mode | Authority over store A + adapter store B fails loudly ("must be one projection"); ComposeGateway constructs the authority over the same store it hands the adapter, and the composed wiring passes the seam | PASS — `TestGatewayF10DevAuthoritySingleProjectionWiring` |
+| SB-1 | Store-backed effect path (grant issued in the store) | store.IssueGrant on the protected store; device.command `media.play` over the lane | One wire send + `sent` ledger row; duplicate action id → recorded status no resend; RevokeGrant → UNAUTHORIZED zero wire; advanced registry generation → LEASE_LOST zero wire | PASS — `TestGatewayStoreBackedControlEffectPath` |
+| SB-2 | Store-issued lease fences a lease-scoped renderer effect | store.IssueLease + lease-scoped grant; `scene.present` claim with/without the fenced lease | No lease fence → LEASE_LOST `lease-required`; matching fenced lease → sent once; after ReleaseLease → LEASE_LOST | PASS — `TestGatewayStoreBackedLeaseScopedRenderer` |
+| SB-3 | Authority restart over the same journaled store | Close and reopen the protected store (replay); fresh StoreAuthority | Live grant still verifies; revoked grant stays refused; re-issuance on the reopened store verifies; unknown grants fail closed | PASS — `TestGatewayStoreBackedAuthorityRestart` |
 
 ## Commands and exit codes
 
@@ -48,10 +54,10 @@ Run from `/home/omen/Documents/Project/fabric` with `GOTOOLCHAIN=auto`
 
 | Command | Result | Log |
 |---|---|---|
-| `GOTOOLCHAIN=auto go test -count=1 -timeout=500s ./cmd/fabricd/...` | exit 0 — 37/37 PASS (31 pre-existing + 6 new F10 tests) | `fabricd-suite.log` |
+| `GOTOOLCHAIN=auto go test -count=1 -timeout=500s ./cmd/fabricd/...` | exit 0 — 41/41 PASS (31 pre-existing + 7 F10 + 3 store-backed; Wave-9 re-run) | `fabricd-suite.log` |
 | `GOTOOLCHAIN=auto go vet ./cmd/fabricd/` | exit 0, no findings | `fabricd-vet.log` |
-| `GOTOOLCHAIN=auto go test -race -count=1 -timeout=300s -run 'TestGatewayF10' ./cmd/fabricd/` | exit 0 — no races | `gateway-race.log` |
-| `GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run 'TestGatewayF10' -v ./cmd/fabricd/` | exit 0 — 6/6 PASS | `gateway-verbose.log` |
+| `GOTOOLCHAIN=auto go test -race -count=1 -timeout=300s -run 'TestGatewayStoreBacked' ./cmd/fabricd/` | exit 0 — no races | `gateway-store-race.log` |
+| `GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run 'TestGatewayStoreBacked' -v ./cmd/fabricd/` | exit 0 — 3/3 PASS | `gateway-store-verbose.log` |
 
 `./...` was not run (adapters/halgw and registry are another agent's live
 working tree mid-FNDW6/FNDW7).
@@ -85,3 +91,62 @@ working tree mid-FNDW6/FNDW7).
   live device, no live registry, no live fleethub.
 - **Single host / one process.** Coordinator, worker, adapter and gateway are
   in one process; multi-host issuance/distribution is Phase 10.
+
+## FNDW8 repair section (findings-wave8-2026-09-05.md)
+
+- **FNDW8-01 (fixed).** `GatewayConfig.Enabled()` now counts every gateway
+  option (including `-gateway-ledger-identity` and `-gateway-enforcer`);
+  `Validate()` is the single gate and refuses any option set without
+  `-gateway-authority` (precise message naming the set options), dev without
+  grants/ledger, and grants+identity without ledger — a stray
+  `-gateway-grants-dir` can no longer fall through as "inert" into a raw
+  `os.MkdirAll("")` boot error. Covered by the enumerated matrix in
+  `TestGatewayF10ComposeValidateIsTheSingleGate` (12 refusal rows + 4 coherent
+  pass rows), which asserts both `Validate` and `ComposeGateway` agree.
+- **FNDW8-02 (fixed).** `DevAuthority` now implements
+  `halgw.ProjectionBacked` (`RegistryStore()` returns the registry projection
+  it reads generations from), and `ComposeGateway` runs
+  `halgw.RequireSingleProjection` on its own wiring for dev mode — a future
+  worker-adapter install that hands the adapter a different store fails at
+  construction instead of producing spurious stale-generation refusals.
+  Covered by `TestGatewayF10DevAuthoritySingleProjectionWiring` (mismatched
+  stores fail loudly; matching stores construct; composed wiring passes the
+  seam with one store).
+- Re-verification logs (FNDW8): `fabricd-suite.log` (38/38), `fabricd-vet.log`,
+  `gateway-race.log`, `gateway-verbose.log` (7/7).
+
+## Wave-9 packet C — store-backed authority mode (gateway_store.go)
+
+The store authority packet landed (store/authority.go: IssueGrant/
+RevokeGrant/ResolveGrant, IssueLease/RenewLease/ReleaseLease/RevokeLease/
+ResolveLease over schema rev 3 `grants`+`leases` journaled rows; store
+read-only here). `-gateway-authority store-backed` is now a real mode:
+
+- **`cmd/fabricd/gateway_store.go`** — `StoreAuthority` implements
+  `halgw.GrantAuthority`: `Grant` maps `store.Grant` onto `halgw.ScopedGrant`
+  (field-for-field; pins `IssuerKind: coordinator-key` and the frozen schema
+  id, documented divergences); `RevocationEpoch` reads the durable row epoch;
+  `ObservedGeneration` reads the shared registry projection and `Lease`
+  resolves the store's own lease records (`ResolveLease`) — real fencing for
+  lease-scoped renderer verbs. Implements `halgw.ProjectionBacked`, so
+  `RequireSingleProjection` applies.
+- **`cmd/fabricd/gateway.go`** — Validate no longer refuses store-backed:
+  it requires `-gateway-ledger-dir` and rejects the dev-only
+  `-gateway-grants-dir`; unknown modes still refused. `ComposeGateway` now
+  takes the protected `*store.Store` handle (dev ignores it; store-backed
+  requires it and a journal-backed projection — local stores fail closed at
+  `NewStoreAuthority`). `serve()` validates before the bus opens and composes
+  after the store opens. Zero-value config unchanged.
+- **Tests (`gateway_store_e2e_test.go`, real protected store over the
+  three-replica cluster + real worker + adapter + fake gateway):**
+  - store-issued control grant → one wire send + `sent` ledger row; duplicate
+    action id → recorded status, no resend; `RevokeGrant` (journaled epoch
+    bump) → UNAUTHORIZED zero wire; advanced registry generation → LEASE_LOST
+    zero wire;
+  - store-issued lease + lease-scoped renderer grant: claim without the lease
+    fence → LEASE_LOST `lease-required`; with the fenced lease (term/epoch) →
+    `scene.present` sent once; after `ReleaseLease` → LEASE_LOST;
+  - authority restart: same journal store reopened (replay) + fresh
+    StoreAuthority enforces identically (live grant verifies, revoked grant
+    stays refused, re-issuance works);
+  - FNDW8-01/FNDW8-02 gates unchanged (config matrix + single projection).

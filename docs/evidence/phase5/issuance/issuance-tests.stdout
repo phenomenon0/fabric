@@ -1,0 +1,5 @@
+ok  	github.com/phenomenon0/fabric/sched	21.497s
+ok  	github.com/phenomenon0/fabric/worker	0.594s
+ok  	github.com/phenomenon0/fabric/cmd/fabric-worker	0.015s
+ok  	github.com/phenomenon0/fabric	28.036s
+ok  	github.com/phenomenon0/fabric/internal/fp	0.007s

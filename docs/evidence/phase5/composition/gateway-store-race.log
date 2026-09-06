@@ -1,0 +1,3 @@
+command: GOTOOLCHAIN=auto go test -race -count=1 -timeout=300s -run TestGatewayStoreBacked ./cmd/fabricd/
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	6.638s
+exit: 0

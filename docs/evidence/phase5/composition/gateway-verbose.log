@@ -7,20 +7,36 @@ command: GOTOOLCHAIN=auto go test -count=1 -timeout=300s -run TestGatewayF10 -v 
 --- PASS: TestGatewayF10WithdrawnAndStaleGenerationRefuse (0.00s)
 === RUN   TestGatewayF10RevocationFailsClosed
 --- PASS: TestGatewayF10RevocationFailsClosed (0.00s)
-=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent
-=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/store-backed_refused
-=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/unknown_mode_refused
-=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_grants_refused
-=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_ledger_refused
-=== RUN   TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/roster_without_authority_refused
---- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent (0.00s)
-    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/store-backed_refused (0.00s)
-    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/unknown_mode_refused (0.00s)
-    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_grants_refused (0.00s)
-    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/dev_without_ledger_refused (0.00s)
-    --- PASS: TestGatewayF10ComposeRefusesUnimplementedOrIncoherent/roster_without_authority_refused (0.00s)
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/grants-dir_only_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/ledger-dir_only_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/ledger-identity_only_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/enforcer_only_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/roster-file_only_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/registry-dir_only_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/grants+ledger_without_authority_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/store-backed_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/unknown_mode_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/dev_without_grants_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/dev_without_ledger_refused
+=== RUN   TestGatewayF10ComposeValidateIsTheSingleGate/dev_grants+identity_without_ledger_refused
+--- PASS: TestGatewayF10ComposeValidateIsTheSingleGate (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/grants-dir_only_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/ledger-dir_only_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/ledger-identity_only_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/enforcer_only_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/roster-file_only_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/registry-dir_only_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/grants+ledger_without_authority_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/store-backed_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/unknown_mode_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/dev_without_grants_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/dev_without_ledger_refused (0.00s)
+    --- PASS: TestGatewayF10ComposeValidateIsTheSingleGate/dev_grants+identity_without_ledger_refused (0.00s)
+=== RUN   TestGatewayF10DevAuthoritySingleProjectionWiring
+--- PASS: TestGatewayF10DevAuthoritySingleProjectionWiring (0.00s)
 === RUN   TestGatewayF10LeaseScopedRendererEffectFailsClosed
 --- PASS: TestGatewayF10LeaseScopedRendererEffectFailsClosed (0.00s)
 PASS
-ok  	github.com/phenomenon0/fabric/cmd/fabricd	0.021s
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	0.023s
 exit: 0
