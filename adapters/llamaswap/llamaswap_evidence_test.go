@@ -50,11 +50,15 @@ func TestGenerateRecordsProviderOutcomesWithoutPayloadLeakage(t *testing.T) {
 		t.Fatal("500 generation unexpectedly succeeded")
 	}
 
-	key := evidence.Key{Provider: strings.TrimRight(s.URL, "/"),
-		Contract: evidence.Contract{Capability: "llm.generate", Model: "small", Runtime: "ctx=1024"}}
+	// Outcomes are recorded under the canonical node+contract key — the node
+	// this worker advertises — never the transport URL.
+	key := evidence.ModelKey(f.Advert().GetNode(), "llm.generate", "small", 1024)
 	sum, ok := ev.Summary(key)
 	if !ok {
 		t.Fatalf("no evidence bucket for %s; keys=%v", key, ev.Keys())
+	}
+	if _, urlKeyed := ev.Summary(evidence.ModelKey(strings.TrimRight(s.URL, "/"), "llm.generate", "small", 1024)); urlKeyed {
+		t.Fatalf("outcome recorded under the transport URL key: %v", ev.Keys())
 	}
 	if sum.TotalValid != 2 || sum.Valid != 2 {
 		t.Fatalf("summary = %+v, want two valid provider outcomes", sum)

@@ -102,6 +102,22 @@ func (c Contract) String() string {
 
 func (k Key) String() string { return k.Provider + "/" + k.Contract.String() }
 
+// ModelKey is the ONE canonical provider-outcome key used by BOTH sides of
+// placement: the coordinator's decision feed (sched/placement_evidence.go) and
+// the worker's outcome recorder (adapters/llamaswap). Provider is the physical
+// node the coordinator placed — the advert identity the coordinator's registry
+// saw, never the transport URL — so decision rows and outcome rows land in the
+// same comparable bucket and decision→outcome comparison windows actually
+// join. Contract = capability + model + the canonical ctx runtime descriptor.
+// ctx <= 0 leaves the runtime descriptor empty.
+func ModelKey(provider, capability, model string, ctx int) Key {
+	runtime := ""
+	if ctx > 0 {
+		runtime = fmt.Sprintf("ctx=%d", ctx)
+	}
+	return Key{Provider: provider, Contract: Contract{Capability: capability, Model: model, Runtime: runtime}}
+}
+
 // RecordInput is one outcome observation. Latency is the provider-serving time
 // (queue/startup excluded); Pressure is the fraction of host capacity in use
 // while serving (0..1), or NaN when unknown. Code is a short classifier from a

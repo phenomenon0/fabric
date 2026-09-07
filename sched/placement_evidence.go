@@ -12,6 +12,7 @@ package sched
 // byte-identical to the baseline path (shadow never applies).
 
 import (
+	"strconv"
 	"sync"
 	"time"
 
@@ -88,18 +89,21 @@ type PlacementEvidenceStatus struct {
 // when the candidate is not a model contract (no model attr) — such decisions
 // are not evidence-feedable and the feed leaves them alone.
 func placementKey(t *store.Task, cd candidate) (evidence.Key, bool) {
-	model := cd.cp.GetAttrs()["model"]
+	attrs := cd.cp.GetAttrs()
+	model := attrs["model"]
 	if model == "" {
 		return evidence.Key{}, false
 	}
-	return evidence.Key{
-		Provider: workerNode(cd.w),
-		Contract: evidence.Contract{
-			Capability: t.Capability,
-			Model:      model,
-			Runtime:    "ctx=" + cd.cp.GetAttrs()["ctx"],
-		},
-	}, true
+	// The ONE canonical key, shared with the worker's outcome recorder
+	// (evidence.ModelKey): provider = the physical node, contract =
+	// capability + model + ctx. The ctx attribute is what the worker's advert
+	// published from its configured context length, so both sides derive the
+	// same descriptor and decision→outcome windows join.
+	ctx, err := strconv.Atoi(attrs["ctx"])
+	if err != nil {
+		ctx = 0
+	}
+	return evidence.ModelKey(workerNode(cd.w), t.Capability, model, ctx), true
 }
 
 // shadowFor computes the shadow ranking over the post-filter candidates and

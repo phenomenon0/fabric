@@ -198,3 +198,29 @@ func TestEvidenceFeedSkipsNonModelContracts(t *testing.T) {
 		t.Fatalf("non-model feed = shadow %v order %v", shadow, nodeOrder(ordered))
 	}
 }
+
+// The decision feed's placementKey is the same canonical ModelKey the worker's
+// outcome recorder builds: provider = node, contract = capability + model +
+// ctx from the advert. Decision→outcome windows therefore join under one key.
+func TestPlacementKeyIsTheCanonicalSharedKey(t *testing.T) {
+	cands, task := evidenceCands(t, "A") // attrs model=m@1 ctx=1024
+	key, ok := placementKey(task, cands[0])
+	if !ok {
+		t.Fatal("placement key not feedable")
+	}
+	want := evidence.ModelKey("A", "llm.generate", "m@1", 1024)
+	if key != want || key.String() != "A/llm.generate:m@1:ctx=1024" {
+		t.Fatalf("placement key = %+v (%s), want the canonical %+v", key, key.String(), want)
+	}
+	// A non-numeric ctx attr degrades to an empty runtime descriptor, never a
+	// malformed "ctx=" token.
+	weird := candidate{
+		w:     &store.Worker{ID: "B.boot", Node: "B"},
+		cp:    &fabricv0.Capability{Name: "llm.generate", Attrs: map[string]string{"model": "m@1", "ctx": "not-a-number"}},
+		score: 60,
+	}
+	k2, ok := placementKey(task, weird)
+	if !ok || k2.Contract.Runtime != "" || k2.Provider != "B" {
+		t.Fatalf("non-numeric ctx placement key = %+v ok=%v", k2, ok)
+	}
+}

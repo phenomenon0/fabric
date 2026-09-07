@@ -573,16 +573,28 @@ func (a *adapter) acquire(ctx context.Context, req resourcebroker.AcquireRequest
 		})
 }
 
-// evidenceContract describes the contract one generation was served under, for
-// the Phase 7 outcome ledger: capability, the placed model, and the canonical
-// runtime descriptor (the configured context length). A runtime or model
-// change is a different comparable bucket.
-func (a *adapter) evidenceContract(model string) evidence.Contract {
-	return evidence.Contract{Capability: Cap, Model: model, Runtime: fmt.Sprintf("ctx=%d", a.ctxByModel[model])}
+// providerID is the canonical provider identity for outcome records: the
+// physical node this worker advertises — exactly what the coordinator's
+// placement feed keys decisions by (sched/placement_evidence.go), so
+// decision→outcome comparison windows land in one bucket. The llama-swap URL
+// is only a fallback for embedders without a fabric (tests/programmatic
+// use); production records never carry the transport URL.
+func (a *adapter) providerID() string {
+	if a.f != nil && a.f.Advert() != nil {
+		if n := a.f.Advert().GetNode(); n != "" {
+			return n
+		}
+	}
+	return strings.TrimRight(a.cfg.URL, "/")
 }
 
+// evidenceKey is the ONE canonical provider-outcome key shared with the
+// coordinator's decision feed: provider = node, contract = capability + the
+// placed model + the canonical ctx runtime descriptor (the configured context
+// length, which the advert also publishes as the ctx attribute). A runtime or
+// model change is a different comparable bucket.
 func (a *adapter) evidenceKey(model string) evidence.Key {
-	return evidence.Key{Provider: strings.TrimRight(a.cfg.URL, "/"), Contract: a.evidenceContract(model)}
+	return evidence.ModelKey(a.providerID(), Cap, model, a.ctxByModel[model])
 }
 
 // devicePressure is the fraction of the managed device's capacity in use at
