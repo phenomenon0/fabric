@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	_ "embed"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -171,10 +173,197 @@ var alters = []string{
 	) STRICT`,
 }
 
+// preRev2Shape reports whether the database carries a pre-rev-2 layout of the
+// rev-2-era tables: both tasks and task_dependencies exist but at least one of
+// the three rev-2 columns (tasks.cancellation_policy,
+// task_dependencies.ownership / cancel_policy) is missing. Only that era has a
+// column-shape difference; rev-3..6 only add whole tables.
+func preRev2Shape(db *sql.DB) (bool, error) {
+	tableExists := func(name string) (bool, error) {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n); err != nil {
+			return false, err
+		}
+		return n == 1, nil
+	}
+	hasTasks, err := tableExists("tasks")
+	if err != nil {
+		return false, err
+	}
+	hasDeps, err := tableExists("task_dependencies")
+	if err != nil {
+		return false, err
+	}
+	if !hasTasks || !hasDeps {
+		return false, nil
+	}
+	hasColumn := func(table, column string) (bool, error) {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, column).Scan(&n); err != nil {
+			return false, err
+		}
+		return n == 1, nil
+	}
+	for _, want := range [][2]string{
+		{"tasks", "cancellation_policy"},
+		{"task_dependencies", "ownership"},
+		{"task_dependencies", "cancel_policy"},
+	} {
+		ok, err := hasColumn(want[0], want[1])
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// canonicalCreateSQL extracts the canonical CREATE TABLE IF NOT EXISTS
+// statement for one rev-2-era table from the embedded schema.sql, so a rebuilt
+// table's stored DDL text is byte-identical (after SQLite normalization) to a
+// fresh database's — the property the protected genesis import fingerprints.
+func canonicalCreateSQL(table string) (string, bool) {
+	start := strings.Index(schemaSQL, "CREATE TABLE IF NOT EXISTS "+table+" (")
+	if start < 0 {
+		return "", false
+	}
+	end := strings.Index(schemaSQL[start:], "\n) STRICT;")
+	if end < 0 {
+		return "", false
+	}
+	return schemaSQL[start : start+end+len("\n) STRICT;")], true
+}
+
+// rebuildRev2Tables rewrites pre-rev-2 tasks and task_dependencies to their
+// canonical rev-6-era shape, preserving every row. The old tables are renamed
+// out of the way, canonical CREATEs (extracted from schema.sql) rebuild them at
+// canonical column positions, rows are copied by name, and the legacy tables
+// are dropped — all inside one transaction with foreign keys disabled, because
+// task_dependencies references tasks. The schema.sql pass that runs after this
+// helper then recreates the canonical indexes (their names are free again).
+func rebuildRev2Tables(db *sql.DB) error {
+	if _, err := db.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	defer func() { _, _ = db.Exec(`PRAGMA foreign_keys=ON`) }()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Drop every explicit index on the two tables first: renaming a table
+	// keeps its index names occupied, which would make the later schema.sql
+	// CREATE INDEX IF NOT EXISTS pass silently skip the canonical tables.
+	rows, err := tx.Query(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name IN ('tasks','task_dependencies') AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		return err
+	}
+	var indexes []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		indexes = append(indexes, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, name := range indexes {
+		if _, err := tx.Exec("DROP INDEX " + quoteIdentifier(name)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`ALTER TABLE task_dependencies RENAME TO __mig_task_dependencies_old`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE tasks RENAME TO __mig_tasks_old`); err != nil {
+		return err
+	}
+	for _, table := range []string{"tasks", "task_dependencies"} {
+		create, ok := canonicalCreateSQL(table)
+		if !ok {
+			return fmt.Errorf("fabric/store: canonical CREATE for %s not found in schema.sql", table)
+		}
+		if _, err := tx.Exec(create); err != nil {
+			return err
+		}
+	}
+	for _, pair := range [][2]string{{"__mig_tasks_old", "tasks"}, {"__mig_task_dependencies_old", "task_dependencies"}} {
+		oldName, newName := pair[0], pair[1]
+		cols, err := tableColumns(tx, oldName)
+		if err != nil {
+			return err
+		}
+		if len(cols) > 0 {
+			colList := make([]string, 0, len(cols))
+			for _, c := range cols {
+				colList = append(colList, quoteIdentifier(c))
+			}
+			q := "INSERT INTO " + quoteIdentifier(newName) + " (" + strings.Join(colList, ",") +
+				") SELECT " + strings.Join(colList, ",") + " FROM " + quoteIdentifier(oldName)
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`DROP TABLE __mig_task_dependencies_old`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE __mig_tasks_old`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// tableColumns returns a table's columns in stored order (PRAGMA table_info).
+func tableColumns(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, table string) ([]string, error) {
+	rows, err := q.Query("PRAGMA table_info(" + quoteIdentifier(table) + ")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var cid, notnull, pk int
+		var column, typ string
+		var defaultValue any
+		if err := rows.Scan(&cid, &column, &typ, &notnull, &defaultValue, &pk); err != nil {
+			return nil, err
+		}
+		cols = append(cols, column)
+	}
+	return cols, rows.Err()
+}
+
 func migrate(db *sql.DB) error {
 	preContract, err := preContractSchema(db)
 	if err != nil {
 		return err
+	}
+	// Order-safe pre-rev-2 heal (migration seams #1/#2): when tasks /
+	// task_dependencies exist without the rev-2 columns, schema.sql's
+	// task_dependencies_cancel index (which references cancel_policy) would
+	// fail before the ALTER list re-adds the column, and appending the
+	// columns cannot reproduce the canonical column order and stored CREATE
+	// text the protected genesis import's schema fingerprint requires.
+	// Rebuild the two tables to their canonical shape (rows preserved) before
+	// the schema.sql pass below creates the canonical tables' indexes.
+	preRev2, err := preRev2Shape(db)
+	if err != nil {
+		return err
+	}
+	if preRev2 {
+		if err := rebuildRev2Tables(db); err != nil {
+			return err
+		}
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		return err
@@ -216,12 +405,34 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	// Schema revision ledger (F16): every database this canonical migration
-	// produces carries the current revision stamp. schema_meta is a journal
-	// table, so on genesis import the stamp rides the ledger image into the
-	// journal and replays with it.
-	if _, err := db.Exec(`INSERT INTO schema_meta(key_name,value) VALUES('schema.revision',?) ON CONFLICT(key_name) DO NOTHING`, strconv.Itoa(CurrentSchemaRevision)); err != nil {
-		return err
+	// Schema revision ledger (F16, seam #3): every database this canonical
+	// migration produces carries the current revision stamp — schema_meta is a
+	// journal table, so on genesis import the stamp rides the ledger image
+	// into the journal and replays with it. A local (non-journal) heal
+	// RE-STAMPS a stale legacy revision (recorded 1..Current-1) to the current
+	// one, so a healed ledger imports as genesis with the same revision as a
+	// fresh DB; a recorded revision at or beyond the current one is left
+	// untouched (a future-recorded ledger must keep failing the guarded
+	// opens, never be silently downgraded).
+	var recorded string
+	stampErr := db.QueryRow(`SELECT value FROM schema_meta WHERE key_name='schema.revision'`).Scan(&recorded)
+	if stampErr != nil && !errors.Is(stampErr, sql.ErrNoRows) {
+		return stampErr
+	}
+	if errors.Is(stampErr, sql.ErrNoRows) {
+		if _, err := db.Exec(`INSERT INTO schema_meta(key_name,value) VALUES('schema.revision',?)`, strconv.Itoa(CurrentSchemaRevision)); err != nil {
+			return err
+		}
+	} else {
+		rev, perr := strconv.Atoi(strings.TrimSpace(recorded))
+		if perr != nil {
+			return perr
+		}
+		if rev < CurrentSchemaRevision {
+			if _, err := db.Exec(`UPDATE schema_meta SET value=? WHERE key_name='schema.revision'`, strconv.Itoa(CurrentSchemaRevision)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

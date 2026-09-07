@@ -1,0 +1,28 @@
+=== RUN   TestGatewayF10RevocationFailsClosed
+--- PASS: TestGatewayF10RevocationFailsClosed (0.01s)
+=== RUN   TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups
+=== RUN   TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/pre-rev-2_(rev-1_shape)
+=== RUN   TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-2_shape
+=== RUN   TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-3_shape
+=== RUN   TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-4_shape
+=== RUN   TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-5_shape
+--- PASS: TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups (0.12s)
+    --- PASS: TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/pre-rev-2_(rev-1_shape) (0.03s)
+    --- PASS: TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-2_shape (0.02s)
+    --- PASS: TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-3_shape (0.02s)
+    --- PASS: TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-4_shape (0.03s)
+    --- PASS: TestMigrationSchemaEveryBoundaryRefusalNamesExactMissingGroups/rev-5_shape (0.02s)
+=== RUN   TestMigrationSchemaJointUpgradeEveryBoundary
+=== RUN   TestMigrationSchemaJointUpgradeEveryBoundary/pre-rev-2_(rev-1_shape)
+=== RUN   TestMigrationSchemaJointUpgradeEveryBoundary/rev-2_shape
+=== RUN   TestMigrationSchemaJointUpgradeEveryBoundary/rev-3_shape
+=== RUN   TestMigrationSchemaJointUpgradeEveryBoundary/rev-4_shape
+=== RUN   TestMigrationSchemaJointUpgradeEveryBoundary/rev-5_shape
+--- PASS: TestMigrationSchemaJointUpgradeEveryBoundary (0.31s)
+    --- PASS: TestMigrationSchemaJointUpgradeEveryBoundary/pre-rev-2_(rev-1_shape) (0.07s)
+    --- PASS: TestMigrationSchemaJointUpgradeEveryBoundary/rev-2_shape (0.06s)
+    --- PASS: TestMigrationSchemaJointUpgradeEveryBoundary/rev-3_shape (0.06s)
+    --- PASS: TestMigrationSchemaJointUpgradeEveryBoundary/rev-4_shape (0.06s)
+    --- PASS: TestMigrationSchemaJointUpgradeEveryBoundary/rev-5_shape (0.06s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	0.451s
