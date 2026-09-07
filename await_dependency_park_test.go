@@ -12,7 +12,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -33,7 +32,7 @@ import (
 func TestAwaitWaitsThroughDependencyParkCompletes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 	s, err := store.Open(db)
 	if err != nil {
 		t.Fatal(err)

@@ -82,7 +82,7 @@ func TestAwaitReadsAWhollyLegacySucceededRow(t *testing.T) {
 
 func open(t *testing.T) *fabric.Fabric {
 	t.Helper()
-	return openAt(t, filepath.Join(t.TempDir(), "fabric.db"))
+	return openAt(t, testStorePath(t))
 }
 
 func openAt(t *testing.T, path string) *fabric.Fabric {
@@ -485,7 +485,7 @@ func openGated(t *testing.T) (f *fabric.Fabric, entered, left chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node:      "omen",
-		Store:     filepath.Join(t.TempDir(), "fabric.db"),
+		Store:     testStorePath(t),
 		Resources: fabric.Resources{"cpu_milli": 4000},
 		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 	})
@@ -656,7 +656,7 @@ func TestASecondSubmitPastMaxPendingIsRefusedAndSaysWhy(t *testing.T) {
 	// max_running 0 pins the first task in pending, so this test is about
 	// max_pending and not about racing the admission cycle that would move the
 	// task to eligible and free the slot again.
-	path := filepath.Join(t.TempDir(), "fabric.db")
+	path := testStorePath(t)
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("store open: %v", err)

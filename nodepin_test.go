@@ -11,7 +11,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,7 +23,7 @@ import (
 
 func openNodePinFabric(t *testing.T, ctx context.Context) (*fabric.Fabric, *store.Store) {
 	t.Helper()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "node-a", Store: db, Resources: fabric.Resources{"cpu_milli": 4000},
 		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
@@ -53,7 +52,7 @@ func openNodePinFabric(t *testing.T, ctx context.Context) (*fabric.Fabric, *stor
 // ran anywhere: only the pinned-to-present job may increment the counter.
 func openCountingEchoFabric(t *testing.T, ctx context.Context) (*fabric.Fabric, *store.Store, *atomic.Int32) {
 	t.Helper()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "node-a", Store: db, Resources: fabric.Resources{"cpu_milli": 4000},
 		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),

@@ -8,7 +8,6 @@ package fabric_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -43,7 +42,7 @@ func seedOwnedGraph(t *testing.T, s *store.Store, now time.Time, policy, bindPol
 
 func openOwnedCancelFabric(t *testing.T, ctx context.Context) (*fabric.Fabric, *store.Store) {
 	t.Helper()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 	f, err := fabric.Open(ctx, fabric.Config{Node: "omen", Store: db, Resources: fabric.Resources{"cpu_milli": 4000}})
 	if err != nil {
 		t.Fatal(err)

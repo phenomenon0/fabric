@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +29,7 @@ import (
 func TestARunJournalsThroughTheFenceToItsTasksLedger(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node:      "omen",
@@ -135,7 +134,7 @@ func TestARunJournalsThroughTheFenceToItsTasksLedger(t *testing.T) {
 func TestAHandlerReadsItsRunJournalBackOverTheBus(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "omen", Store: db, Resources: fabric.Resources{"cpu_milli": 4000},
 		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),

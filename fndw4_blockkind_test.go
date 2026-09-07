@@ -12,7 +12,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -22,7 +21,7 @@ import (
 
 func openBlockKindFabric(t *testing.T, ctx context.Context) (*fabric.Fabric, *store.Store) {
 	t.Helper()
-	db := filepath.Join(t.TempDir(), "fabric.db")
+	db := testStorePath(t)
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node: "node-a", Store: db, Resources: fabric.Resources{"cpu_milli": 4000},
 		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),

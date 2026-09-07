@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -98,7 +97,7 @@ func openForCall(t *testing.T, risk fabric.Risk, se fabric.SideEffect) (*fabric.
 	ctx, cancel := context.WithCancel(context.Background())
 	f, err := fabric.Open(ctx, fabric.Config{
 		Node:      "omen",
-		Store:     filepath.Join(t.TempDir(), "fabric.db"),
+		Store:     testStorePath(t),
 		Resources: fabric.Resources{"cpu_milli": 4000},
 		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 	})

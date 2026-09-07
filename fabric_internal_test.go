@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,7 +30,7 @@ func openInternal(t *testing.T, cap Capability, h func(context.Context, *fabricv
 	ctx, cancel := context.WithCancel(context.Background())
 	f, err := Open(ctx, Config{
 		Node:      "omen",
-		Store:     filepath.Join(t.TempDir(), "fabric.db"),
+		Store:     internalStorePath(t),
 		Resources: Resources{"cpu_milli": 4000},
 		Log:       slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 	})
@@ -439,4 +441,26 @@ func TestAttachSubmitsIntoACellItsOwnProcessAlreadyLeads(t *testing.T) {
 		t.Errorf("lead's own view of the task = %q, want succeeded: Attach and lead "+
 			"share one store, not two", st.State)
 	}
+}
+
+// internalStorePath is the package-internal twin of the external-package
+// testStorePath helper: it owns the store directory and removes it with a
+// retry that tolerates a draining SQLite WAL reader recreating the sidecars
+// (the "TempDir RemoveAll cleanup: directory not empty" flake).
+func internalStorePath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "fabric-internal-store-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for i := 0; i < 200; i++ {
+			err := os.RemoveAll(dir)
+			if err == nil || !errors.Is(err, syscall.ENOTEMPTY) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	return filepath.Join(dir, "fabric.db")
 }
