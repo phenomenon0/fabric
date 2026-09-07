@@ -20,9 +20,22 @@ pass.
 |---|---|---|---|---|
 | J1 durable agent survives restart | 7 fabricd e2e (`TestE2E…`/MIG families) | executed (seed) | executed | 4 |
 | **J2 shared compute** | **6 model scenarios (`ModelJ2SharedCompute…`)** | **empty / flagged pending** | **executed** | **6** |
+
+> Go-side acceptance for J2's semantics lives in the sched suites:
+> `sched` on-node bindings (TestOnNode*/TestSeams*, cross-node bind +
+> fenced leases + teardown-exactly-once), drain isolation
+> (TestDrainWaitsForRunningWork*, TestDrainClosesOnNodeSession*), and
+> offline/refusal paths (TestDrainOfflineNode*). The model rows encode the
+> same vocabulary for the pure-stdlib runner.
 | J3 physical intent vs observation | 15 fabricd e2e (GatewayF10/StoreBacked/Phase6) | executed (seed) | executed | 6 |
 | J4 device disappears/rejoins | 4 fabricd e2e (Phase6/StoreBacked/Phase8 families) | executed (seed) | executed | 3 |
 | **J5 evidence placement** | **8 model scenarios (`ModelJ5AdaptivePlacement…`)** | **empty / flagged pending** | **executed** | **6** |
+
+> Go-side acceptance for J5: `sched/placement_evidence.go` tests
+> (TestEvidenceShadowNeverApplies, TestEvidenceActivatedAppliesProposedOrder
+> AfterWindow, sparse-19 guardrail, +/-10 bound) and the broker contention/
+> durable suites (TestConcurrentDurableRecords…). The model rows mirror
+> those semantics without importing sched.
 | J6 maintenance during active work | 1 fabricd e2e (Phase8Restart) | executed (seed) | executed | 3 |
 | J7 job on a node | 2 fabricd e2e (StoreBacked/Phase6) | executed (seed) | executed | 2 |
 

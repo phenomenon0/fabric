@@ -2,6 +2,7 @@ package fabric_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,14 +50,21 @@ func sanitizeTestName(name string) string {
 }
 
 // removeTestStoreDir retries RemoveAll while a draining store connection is
-// still recreating a WAL sidecar (ENOTEMPTY), then stops.
+// still recreating a WAL sidecar (ENOTEMPTY), then stops. If the grace
+// window is exhausted the last error is printed (W13-04): a genuine leak
+// must never leave a directory behind with the test silently green.
 func removeTestStoreDir(dir string) {
+	var last error
 	for i := 0; i < 200; i++ {
 		if err := os.RemoveAll(dir); err == nil {
 			return
 		} else if !errors.Is(err, syscall.ENOTEMPTY) {
+			fmt.Fprintf(os.Stderr, "fabric test store cleanup: %v (dir %s)\n", err, dir)
 			return
+		} else {
+			last = err
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	fmt.Fprintf(os.Stderr, "fabric test store cleanup: gave up after retries: %v (dir %s)\n", last, dir)
 }
