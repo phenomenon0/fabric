@@ -1,0 +1,19 @@
+=== Fire TV identified 2026-09-07T07:59:42Z ===
+ro.product.manufacturer=Amazon
+ro.product.model=AFTKMST12
+ro.product.device=keira
+ro.build.version.release=7.1.2
+ro.build.display.id=NS6708
+ro.build.version.incremental=0011242160772
+resolution=Physical size: 1920x1080
+density=Physical density: 320
+uptime= 02:59:44 up 25 days,  4:57,  0 users,  load average: 4.16, 4.53, 5.16
+now_on_device=Mon Sep  7 02:59:44 CDT 2026
+
+=== Class D status ===
+TV: AFTKMST12 Fire TV Stick 4K Max @10.0.0.172:5555, adb state=device,
+1080p@320, device clock correct, uptime 25d. Display-output enumeration:
+physical 1920x1080. TV steps are now EXECUTABLE via ADB (screencap visual
+confirm / bounded screenrecord / input / launch-play). Next: operator nod
+per step (screencap first for visual confirmation on the TV's current
+screen).

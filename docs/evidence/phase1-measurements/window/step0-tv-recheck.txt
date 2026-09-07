@@ -1,0 +1,36 @@
+=== Class D TV re-check 2026-09-07T07:46:59Z ===
+--- cast/miracast browse (25s) ---
++ wlp6s0 IPv4 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
+= wlp6s0 IPv4 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
++ wlp6s0 IPv4 Depth___s Mac Studio                          _airplay._tcp        local
+= wlp6s0 IPv4 Depth___s Mac Studio                          _airplay._tcp        local
++ wlp6s0 IPv4 Depth___s Mac Studio                          _rfb._tcp            local
+= wlp6s0 IPv4 Depth___s Mac Studio                          _rfb._tcp            local
++ wlp6s0 IPv6 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
+= wlp6s0 IPv6 9A6707368BA3@Depth___s Mac Studio             _raop._tcp           local
++ wlp6s0 IPv6 Depth___s Mac Studio                          _airplay._tcp        local
+= wlp6s0 IPv6 Depth___s Mac Studio                          _airplay._tcp        local
++ wlp6s0 IPv6 Depth___s Mac Studio                          _rfb._tcp            local
+= wlp6s0 IPv6 Depth___s Mac Studio                          _rfb._tcp            local
+--- neighbors ---
+10.0.0.21 dev wlp6s0 lladdr ce:a9:0d:a9:25:d5 STALE 
+10.0.0.196 dev wlp6s0 lladdr 00:1e:8f:ea:0f:f9 STALE 
+10.0.0.1 dev wlp6s0 lladdr ac:4c:a5:54:21:57 REACHABLE 
+172.20.10.1 dev enp16s0f3u1c4i2 lladdr 86:d3:28:79:57:64 REACHABLE 
+10.0.0.20 dev wlp6s0 lladdr 24:ce:33:8f:ff:97 STALE 
+10.0.0.141 dev wlp6s0 lladdr 68:e5:80:9a:17:57 REACHABLE 
+10.0.0.172 dev wlp6s0 lladdr 98:28:a6:bd:5b:56 STALE 
+fe80::1c15:7fd3:a719:93a8 dev wlp6s0 lladdr b2:6d:d1:26:7e:40 STALE 
+fe80::84d3:28ff:fe79:5764 dev enp16s0f3u1c4i2 lladdr 86:d3:28:79:57:64 router REACHABLE 
+fe80::ea01:cf37:25ec:ea0c dev wlp6s0 lladdr ce:a9:0d:a9:25:d5 STALE 
+
+=== Interpretation ===
+TV still absent: no _googlecast/_miracast advertisements. Candidates:
+10.0.0.172 (98:28:a6:...) STALE, never advertises - TV likely powered off or
+on standby/not on the wlp6s0 LAN. TV steps remain PENDING (operator: power
+the TV on, confirm it is on the home wifi 10.0.0.x, then say 'tv on').
+New enp16s0f3u1c4i2 interface with 172.20.10.1 gateway (iOS personal-hotspot
+pattern) -> iPhone-43 likely USB-tethered right now, which removes it from
+Wi-Fi mdns (absent this browse). Beam steps need iPhone back on the home
+wifi (operator: disconnect USB / disable hotspot, say 'phone on wifi').
+Mac Studio (.141) still advertising AirPlay/RAOP/VNC - unchanged.

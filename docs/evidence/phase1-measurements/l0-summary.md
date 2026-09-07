@@ -67,3 +67,13 @@ Real endpoints advertised on the LAN (read-only):
 - Cast/Miracast TV presence and versions; iPad fleet roles (fleethub status);
 - Real end-to-end beam latency, OS consent dialogs, bridge handshakes,
   recording window; all per measurement-plan.md Class D.
+
+=== CORRECTION 2026-09-07 (Class D window) ===
+Earlier L-series inference "no TV on LAN / TV powered off" was WRONG: the
+Amazon Fire TV Stick 4K Max (AFTKMST12/keira, Fire OS NS6708, 10.0.0.172,
+98:28:a6:bd:5b:56) has been powered and on the network for 25+ days. It
+never advertises on mDNS (_googlecast absent - Fire TV has no Cast stack)
+nor answers broadcast DIAL/SSDP. Passive-absence != absence: Fire TVs are
+discoverable only by (a) targeted port probe (5555 ADB open with debugging
+enabled, 8009/8080 proprietary), or (b) the Amazon remote app protocol.
+Class D TV steps unblocked via ADB (state device, no pairing prompt).

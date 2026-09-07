@@ -1,0 +1,10 @@
+=== Amazon TV (Fire TV) discovery 2026-09-07T07:48:16Z ===
+--- SSDP DIAL M-SEARCH (broadcast, 3s) ---
+dial_st= NONE
+--- port sweep 10.0.0.0/24 (dial/cast/adb/amazon) ---
+Traceback (most recent call last):
+  File "<stdin>", line 13, in <module>
+TypeError: cannot unpack non-iterable NoneType object
+10.0.0.141 ['amzn']
+10.0.0.172 ['adb', 'cast', 'http']
+open_hosts= 2
