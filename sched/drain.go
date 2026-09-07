@@ -167,20 +167,15 @@ func (c *Coordinator) persistDrainLocked(now time.Time, e *drainEntry) error {
 // coordinator restart: every journaled node_drains row becomes a ledger entry
 // (unless one already exists in this lifetime — memory is authoritative once
 // a drain is live). Called before placement so a restarted coordinator cannot
-// re-admit an operator-drained node on the first cycle (FNDW11-01). Rowless
-// worker-derived fences need no restore: reconcileDrains re-derives them from
-// the workers table each boot.
-func (c *Coordinator) restoreDrains(now time.Time) {
+// re-admit an operator-drained node on the first cycle (FNDW11-01). A read
+// failure returns an error so the cycle fails closed (FNDW12-01a): with the
+// marker table unreadable the fence state is unknown, and placement must not
+// proceed on an unknown fence. Rowless worker-derived fences need no restore:
+// reconcileDrains re-derives them from the workers table each boot.
+func (c *Coordinator) restoreDrains(now time.Time) error {
 	rows, err := c.st.ListNodeDrains()
 	if err != nil {
-		// Fail closed for the fence: leave placement as the only protection
-		// (worker Draining rows still fence the all-workers case). Logging
-		// without fencing operator drains would silently re-admit them, so the
-		// coordinator refuses to place nothing here — restore is retried next
-		// cycle, and while the store is broken no new Assign can be durable
-		// either. Log loudly.
-		c.log.Error("fabric/sched: restore drains: read failed", "err", err)
-		return
+		return err
 	}
 	c.drains.mu.Lock()
 	defer c.drains.mu.Unlock()
@@ -206,6 +201,7 @@ func (c *Coordinator) restoreDrains(now time.Time) {
 		}
 		c.drains.entries[r.Node] = e
 	}
+	return nil
 }
 
 // drainStep advances every drain record. Called from the cycle after
