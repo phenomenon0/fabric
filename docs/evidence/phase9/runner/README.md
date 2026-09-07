@@ -42,6 +42,27 @@ go test -json -count=1 -timeout=600s ./cmd/fabricd/... \
 
 Full per-test evidence lists and obligation tags: `seven-journey-fabricd-e2e.manifest.json`.
 
+## Matrix completion — 2026-09-07, HEAD `e7b6fca` (J2/J5 now executable)
+
+The table above is the recorded seed pass @ `7bf8cca`, in which journeys J2 and
+J5 had no executable scenario and were the only rows flagged in the manifest's
+`ct_obligations_pending`. The completion packet (evidence:
+`docs/evidence/phase9/matrix-completion/`) extends `scripts/phase9_acceptance.py`
+with deterministic, pure-stdlib, in-process MODEL scenarios for exactly those
+two journeys (`ModelJ2SharedCompute*`, `ModelJ5AdaptivePlacement*`), so the
+full runner now reports every journey J1..J7 executed on one pass:
+
+| Journey | Scenarios executed in the completion pass | Executed obligations | Remaining pending (live window only) |
+|---|---|---|---|
+| J2 shared compute | 6 model scenarios: cross-node bindings resolve; per-node lease scope fails closed; no oversubscription/unsafe eviction; drain compute node keeps I/O alive; drain I/O node keeps compute alive; offline rejoin needs a fresh observation | cross-node lease resolution; per-node/entity/capability scope; partial-acquisition unwind; no oversubscription/eviction; drain/offline refusal both directions; fresh-observation rejoin | live multi-node compute sharing over real backends (contended unload/probe, hardware rejoin) |
+| J5 evidence placement | 8 model scenarios: shadow exposed but never applied; activation requires a comparison window; activation applies ProposedOrder for the fed key; sparse floor keeps baseline; stale/contradictory/no-evidence neutral; mixed/indistinguishable sets keep baseline; ±10 bound + immediate disable | baseline until a comparison window; no activation without a window; proposed-order application (1:1 re-map); guardrail floors; unfed fallback; bounded ±10 adjustment | live coordinator/broker feeds over real placements; cross-process provider-key joins |
+
+Full-run manifest delta (3 identical passes, exit 0 each): 38 scenarios run
+(24 fabricd e2e + 14 model), every journey matched,
+`ct_obligations_pending` = `[]`, `ct_obligations_executed` 18 → 30. Commands,
+exit codes and determinism reruns are recorded in
+`docs/evidence/phase9/matrix-completion/README.md`.
+
 ## Commands and exit codes
 
 | Command | Result | Evidence |

@@ -1,0 +1,4 @@
+ok  	github.com/phenomenon0/fabric	33.247s
+ok  	github.com/phenomenon0/fabric/worker	0.596s
+ok  	github.com/phenomenon0/fabric/store	3.758s
+ok  	github.com/phenomenon0/fabric/transitionlog	4.213s

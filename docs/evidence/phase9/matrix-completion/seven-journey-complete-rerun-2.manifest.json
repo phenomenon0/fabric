@@ -1,0 +1,224 @@
+{
+  "label": "seven-journey-complete-rerun-2",
+  "started_at": "2026-09-07T20:35:51.220318+00:00",
+  "journeys": {
+    "J1": {
+      "title": "A durable agent run survives restart and resumes its delegated work",
+      "evidence_scenarios_run": [
+        "TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart",
+        "TestE2ECheckpointRecoveryAtTheFabricdBoundary",
+        "TestE2EMigCoordinatorRestartRebindsUnclaimedChild",
+        "TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce",
+        "TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover",
+        "TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters",
+        "TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes"
+      ],
+      "obligations_executed": [
+        "coordinator restart keeps acknowledged work intact",
+        "crash windows reconcile by command identity without duplication",
+        "recovery onto a fresh projection (checkpoint + journal suffix)",
+        "cross-worker migration resumes durable work exactly once"
+      ],
+      "pending": "agentd-level continuation (adapters/agentd, worker suites) and live multi-host recovery"
+    },
+    "J2": {
+      "title": "Multiple agents share scarce compute without deadlock or unsafe eviction",
+      "evidence_scenarios_run": [
+        "ModelJ2SharedComputeCrossNodeBindingsResolve",
+        "ModelJ2SharedComputeDrainComputeNodeKeepsIoAlive",
+        "ModelJ2SharedComputeDrainIoNodeKeepsComputeAlive",
+        "ModelJ2SharedComputeNoOversubscriptionNoUnsafeEviction",
+        "ModelJ2SharedComputeOfflineRejoinNeedsFreshObservation",
+        "ModelJ2SharedComputePerNodeLeaseScopeFailClosed"
+      ],
+      "obligations_executed": [
+        "cross-node shared compute: a job's compute lease lives on node B while its I/O session binds node A; the complete required binding set is acquired before activation",
+        "leases resolve per node/entity/capability: an I/O lease on node A never satisfies a compute binding on node B and vice versa; compute permission implies no sensor access",
+        "partial acquisition never activates; refused starts unwind every hold already taken",
+        "no oversubscription and no unsafe eviction: a second request for a live compute slot is refused, the first holder is never evicted, and release yields progress",
+        "drain/offline of the compute node refuses new compute binds while live I/O on the source node stays alive (and the reverse for the I/O node)",
+        "a drained/offline node must rejoin under a fresh observation before new binds resolve"
+      ],
+      "pending": "in-process cross-node model executes here; live multi-node compute sharing over real backends (contended unload/probe, hardware rejoin) remains the live window"
+    },
+    "J3": {
+      "title": "An agent requests a physical action and distinguishes delivery from observation",
+      "evidence_scenarios_run": [
+        "TestGatewayF10ComposeValidateIsTheSingleGate",
+        "TestGatewayF10DevAuthoritySingleProjectionWiring",
+        "TestGatewayF10EffectWithoutGrantFailsClosed",
+        "TestGatewayF10GrantedEffectSendsAndLedgerRecords",
+        "TestGatewayF10LeaseScopedRendererEffectFailsClosed",
+        "TestGatewayF10RevocationFailsClosed",
+        "TestGatewayF10WithdrawnAndStaleGenerationRefuse",
+        "TestGatewayStoreBackedAuthorityRestart",
+        "TestGatewayStoreBackedControlEffectPath",
+        "TestGatewayStoreBackedLeaseBoundCrossObject",
+        "TestGatewayStoreBackedLeaseScopedRenderer",
+        "TestPhase6CameraDisconnectMidEffect",
+        "TestPhase6CameraGenerationAdvanceInvalidates",
+        "TestPhase6CameraViewAndRecordAuthority",
+        "TestPhase6ExpiryLimitsStartOnly"
+      ],
+      "obligations_executed": [
+        "effect without grant fails closed before the wire",
+        "granted effect sends once with a durable send-ledger row",
+        "duplicate action identity returns recorded status, never resends",
+        "revocation and stale/advanced object generations refuse (no blind resend)",
+        "transport loss mid-effect yields a truthful uncertain outcome",
+        "lease-scoped renderer effects require a fenced lease on the granted object"
+      ],
+      "pending": "real device observation/delivery separation is the live window; carrier end-to-end over a real coordinator-issued carrier"
+    },
+    "J4": {
+      "title": "A device disappears and rejoins without stale authority or false availability",
+      "evidence_scenarios_run": [
+        "TestGatewayStoreBackedAuthorityRestart",
+        "TestPhase6CameraDisconnectMidEffect",
+        "TestPhase6CameraGenerationAdvanceInvalidates",
+        "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+      ],
+      "obligations_executed": [
+        "disconnect mid-session: truthful uncertain ledger, no re-dispatch",
+        "source generation advanced past the grant refuses with LEASE_LOST",
+        "fresh worker advert required before rejoin; acknowledged work survives restarts"
+      ],
+      "pending": "live device rejoin / boot-generation observation on real hardware"
+    },
+    "J5": {
+      "title": "Historical evidence improves placement among compatible providers only",
+      "evidence_scenarios_run": [
+        "ModelJ5AdaptivePlacementActivationAppliesProposedOrderForFedKey",
+        "ModelJ5AdaptivePlacementActivationRequiresComparisonWindow",
+        "ModelJ5AdaptivePlacementAdjustmentBoundedAndDisableRestoresBaseline",
+        "ModelJ5AdaptivePlacementContradictoryEvidenceIsNeutral",
+        "ModelJ5AdaptivePlacementMixedOrIndistinguishableSetKeepsBaseline",
+        "ModelJ5AdaptivePlacementShadowExposedButNeverAppliedWhileInactive",
+        "ModelJ5AdaptivePlacementSparseFloorKeepsBaselineBelowSampleFloor",
+        "ModelJ5AdaptivePlacementStaleEvidenceIsNeutral"
+      ],
+      "obligations_executed": [
+        "placement stays on the baseline order until a comparison window exists; evidence never applies while the engine is inactive (shadow never applies)",
+        "activation is refused without a recorded comparison window; an immediate disable restores the baseline order",
+        "once active, the applied order is the engine's ProposedOrder - a 1:1 stable re-map of the same candidate set, hard filters unchanged - for the fed key only",
+        "guardrail floors keep baseline below the sample floor: sparse (<20 valid samples), stale (>24 h), contradictory and no-evidence buckets are neutral",
+        "unfed or indistinguishable candidates keep the baseline order; a partially feedable set falls back to baseline instead of partially re-ordering",
+        "score adjustments are bounded to +-10 and explainable (adjustment, guardrail, sample counts)"
+      ],
+      "pending": "in-process decision path executes here; live coordinator/broker feeds over real placements and cross-process provider-key joins remain the live window"
+    },
+    "J6": {
+      "title": "Maintenance occurs during active work without losing acknowledged state",
+      "evidence_scenarios_run": [
+        "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+      ],
+      "obligations_executed": [
+        "coordinator restart with forward recovery (journal applied sequence never regresses)",
+        "worker restart during/after active work without losing acknowledged state",
+        "journal/status surfaces truthful after restarts"
+      ],
+      "pending": "coordinator drain (bounded completion, exactly-once lease release, child waits, on-node session teardown) is the concurrent drain packet"
+    },
+    "J7": {
+      "title": "An agent places a job ON a node: on-node inference with fenced leases",
+      "evidence_scenarios_run": [
+        "TestGatewayStoreBackedLeaseScopedRenderer",
+        "TestPhase6CameraViewAndRecordAuthority"
+      ],
+      "obligations_executed": [
+        "lease-scoped on-node renderer effect fenced by a store lease",
+        "camera view/record authority over the composition"
+      ],
+      "pending": "journey-7A on-node inference binding is proven in the session/on-node layer tests (adapters/halgw session layer), not a fabricd e2e"
+    }
+  },
+  "scenarios_run": [
+    "ModelJ2SharedComputeCrossNodeBindingsResolve",
+    "ModelJ2SharedComputeDrainComputeNodeKeepsIoAlive",
+    "ModelJ2SharedComputeDrainIoNodeKeepsComputeAlive",
+    "ModelJ2SharedComputeNoOversubscriptionNoUnsafeEviction",
+    "ModelJ2SharedComputeOfflineRejoinNeedsFreshObservation",
+    "ModelJ2SharedComputePerNodeLeaseScopeFailClosed",
+    "ModelJ5AdaptivePlacementActivationAppliesProposedOrderForFedKey",
+    "ModelJ5AdaptivePlacementActivationRequiresComparisonWindow",
+    "ModelJ5AdaptivePlacementAdjustmentBoundedAndDisableRestoresBaseline",
+    "ModelJ5AdaptivePlacementContradictoryEvidenceIsNeutral",
+    "ModelJ5AdaptivePlacementMixedOrIndistinguishableSetKeepsBaseline",
+    "ModelJ5AdaptivePlacementShadowExposedButNeverAppliedWhileInactive",
+    "ModelJ5AdaptivePlacementSparseFloorKeepsBaselineBelowSampleFloor",
+    "ModelJ5AdaptivePlacementStaleEvidenceIsNeutral",
+    "TestE2EAcknowledgedDurableAgentWorkSurvivesFabricdRestart",
+    "TestE2ECheckpointRecoveryAtTheFabricdBoundary",
+    "TestE2EFailClosedOnWrongJournalSchemaMismatchAndLostArtifacts",
+    "TestE2EMigCoordinatorRestartRebindsUnclaimedChild",
+    "TestE2EMigCrossWorkerResumeAfterWorkspaceWriteExactlyOnce",
+    "TestE2EMigStaleWorkerFencedCannotCommitAfterTakeover",
+    "TestE2EProtectedFaultWindowsReconcileByCommandIdentityAndFenceStaleWriters",
+    "TestE2ERecoverOntoFreshProjectionPreservingRowsAndArtifactHashes",
+    "TestGatewayF10ComposeValidateIsTheSingleGate",
+    "TestGatewayF10DevAuthoritySingleProjectionWiring",
+    "TestGatewayF10EffectWithoutGrantFailsClosed",
+    "TestGatewayF10GrantedEffectSendsAndLedgerRecords",
+    "TestGatewayF10LeaseScopedRendererEffectFailsClosed",
+    "TestGatewayF10RevocationFailsClosed",
+    "TestGatewayF10WithdrawnAndStaleGenerationRefuse",
+    "TestGatewayStoreBackedAuthorityRestart",
+    "TestGatewayStoreBackedControlEffectPath",
+    "TestGatewayStoreBackedLeaseBoundCrossObject",
+    "TestGatewayStoreBackedLeaseScopedRenderer",
+    "TestPhase6CameraDisconnectMidEffect",
+    "TestPhase6CameraGenerationAdvanceInvalidates",
+    "TestPhase6CameraViewAndRecordAuthority",
+    "TestPhase6ExpiryLimitsStartOnly",
+    "TestPhase8RestartComponentsKeepsAcknowledgedWorkIntact"
+  ],
+  "ct_obligations_executed": [
+    "a drained/offline node must rejoin under a fresh observation before new binds resolve",
+    "activation is refused without a recorded comparison window; an immediate disable restores the baseline order",
+    "camera view/record authority over the composition",
+    "coordinator restart keeps acknowledged work intact",
+    "coordinator restart with forward recovery (journal applied sequence never regresses)",
+    "crash windows reconcile by command identity without duplication",
+    "cross-node shared compute: a job's compute lease lives on node B while its I/O session binds node A; the complete required binding set is acquired before activation",
+    "cross-worker migration resumes durable work exactly once",
+    "disconnect mid-session: truthful uncertain ledger, no re-dispatch",
+    "drain/offline of the compute node refuses new compute binds while live I/O on the source node stays alive (and the reverse for the I/O node)",
+    "duplicate action identity returns recorded status, never resends",
+    "effect without grant fails closed before the wire",
+    "fresh worker advert required before rejoin; acknowledged work survives restarts",
+    "granted effect sends once with a durable send-ledger row",
+    "guardrail floors keep baseline below the sample floor: sparse (<20 valid samples), stale (>24 h), contradictory and no-evidence buckets are neutral",
+    "journal/status surfaces truthful after restarts",
+    "lease-scoped on-node renderer effect fenced by a store lease",
+    "lease-scoped renderer effects require a fenced lease on the granted object",
+    "leases resolve per node/entity/capability: an I/O lease on node A never satisfies a compute binding on node B and vice versa; compute permission implies no sensor access",
+    "no oversubscription and no unsafe eviction: a second request for a live compute slot is refused, the first holder is never evicted, and release yields progress",
+    "once active, the applied order is the engine's ProposedOrder - a 1:1 stable re-map of the same candidate set, hard filters unchanged - for the fed key only",
+    "partial acquisition never activates; refused starts unwind every hold already taken",
+    "placement stays on the baseline order until a comparison window exists; evidence never applies while the engine is inactive (shadow never applies)",
+    "recovery onto a fresh projection (checkpoint + journal suffix)",
+    "revocation and stale/advanced object generations refuse (no blind resend)",
+    "score adjustments are bounded to +-10 and explainable (adjustment, guardrail, sample counts)",
+    "source generation advanced past the grant refuses with LEASE_LOST",
+    "transport loss mid-effect yields a truthful uncertain outcome",
+    "unfed or indistinguishable candidates keep the baseline order; a partially feedable set falls back to baseline instead of partially re-ordering",
+    "worker restart during/after active work without losing acknowledged state"
+  ],
+  "ct_obligations_pending": [],
+  "model_scenarios_run": [
+    "ModelJ2SharedComputeCrossNodeBindingsResolve",
+    "ModelJ2SharedComputeDrainComputeNodeKeepsIoAlive",
+    "ModelJ2SharedComputeDrainIoNodeKeepsComputeAlive",
+    "ModelJ2SharedComputeNoOversubscriptionNoUnsafeEviction",
+    "ModelJ2SharedComputeOfflineRejoinNeedsFreshObservation",
+    "ModelJ2SharedComputePerNodeLeaseScopeFailClosed",
+    "ModelJ5AdaptivePlacementActivationAppliesProposedOrderForFedKey",
+    "ModelJ5AdaptivePlacementActivationRequiresComparisonWindow",
+    "ModelJ5AdaptivePlacementAdjustmentBoundedAndDisableRestoresBaseline",
+    "ModelJ5AdaptivePlacementContradictoryEvidenceIsNeutral",
+    "ModelJ5AdaptivePlacementMixedOrIndistinguishableSetKeepsBaseline",
+    "ModelJ5AdaptivePlacementShadowExposedButNeverAppliedWhileInactive",
+    "ModelJ5AdaptivePlacementSparseFloorKeepsBaselineBelowSampleFloor",
+    "ModelJ5AdaptivePlacementStaleEvidenceIsNeutral"
+  ]
+}

@@ -1,0 +1,14 @@
+=== RUN   TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting
+--- PASS: TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting (0.11s)
+=== RUN   TestCancelEndsAwaitWithACodeAndStatusKeepsIt
+--- PASS: TestCancelEndsAwaitWithACodeAndStatusKeepsIt (0.10s)
+=== RUN   TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting
+--- PASS: TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting (0.10s)
+=== RUN   TestCancelEndsAwaitWithACodeAndStatusKeepsIt
+--- PASS: TestCancelEndsAwaitWithACodeAndStatusKeepsIt (0.10s)
+=== RUN   TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting
+--- PASS: TestAwaitOnABlockedTaskSaysWhyInsteadOfWaiting (0.10s)
+=== RUN   TestCancelEndsAwaitWithACodeAndStatusKeepsIt
+--- PASS: TestCancelEndsAwaitWithACodeAndStatusKeepsIt (0.10s)
+PASS
+ok  	github.com/phenomenon0/fabric	1.878s
