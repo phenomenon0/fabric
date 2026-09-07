@@ -133,3 +133,15 @@ stream/recording sessions are adapter-owned rows (halgw/registry live in other
 owners) and are deliberately absent from the coordinator-truthful `Ops`
 surface; a drain's coordinator-memory fence (not worker-announced) is re-issued
 after coordinator replacement, exactly like the quarantine ledger.
+
+## Operator drains of offline nodes (FNDW12-01b note)
+
+The operator-drain fence survives coordinator restarts (node_drains markers).
+Rejoin requires a worker boot id NOT present when the drain ran. Edge: a node
+that was OFFLINE at drain time has an empty boot snapshot, so its original
+worker returning with the SAME boot id (no process restart) satisfies the
+fresh-observation rule and auto-rejoins. For maintenance drains of offline
+nodes, the runbook is: re-issue the drain after the node returns, or rejoin
+only after the node's replacement process (new boot id) is observed —
+RejoinNode with a genuinely new boot always works; a same-boot return should
+be treated by the operator as "drain still standing" and re-issued.
