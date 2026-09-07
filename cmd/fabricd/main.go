@@ -144,6 +144,18 @@ func run() error {
 		gatewayEnforcer  = flag.String("gateway-enforcer", "", "this gateway's audience_enforcer_id (default enforcer-halgw)")
 		gatewayRoster    = flag.String("gateway-roster-file", "", "DEV registry feed: JSON array of registry observations (validated static roster)")
 		gatewayRegistry  = flag.String("gateway-registry-dir", "", "persist the registry projection under this directory (empty keeps it in memory)")
+		// ---- Phase-7 placement evidence composition (evidence.go) ----
+		// Wire the broker evidence engine into placement: the durable sink is
+		// the coordinator's OWN protected journal store (one journal store, the
+		// evidence_events table in it — a second ledger would be a second
+		// opinion about the same outcomes), so -evidence-store, when named,
+		// must equal -db. -evidence-arm-journal is the stable path operator
+		// arm/disarm markers persist to (FNDW11-04: an arm survives a
+		// restart); -placement-evidence-activate is the operator gate that arms
+		// once a comparison window has recorded. All three require -journal.
+		evidenceStore = flag.String("evidence-store", "", "SQLite file the placement-evidence table lives in; must name the same store -db opens (one journal store)")
+		evidenceArm   = flag.String("evidence-arm-journal", "", "stable path the placement-evidence engine journals arm markers to (default: placement-evidence.arm.jsonl beside the store)")
+		placementAct  = flag.Bool("placement-evidence-activate", false, "arm the placement-evidence engine once a comparison window records; requires -journal")
 	)
 	flag.Parse()
 	parentRes, err := fabric.ParseResources(*parentResFlag)
@@ -165,6 +177,9 @@ func run() error {
 			LedgerDir: *gatewayLedger, LedgerIdentity: *gatewayLedgerID,
 			EnforcerID: *gatewayEnforcer, RosterFile: *gatewayRoster,
 			RegistryDir: *gatewayRegistry,
+		},
+		evidence: EvidenceConfig{
+			Store: *evidenceStore, ArmJournal: *evidenceArm, Activate: *placementAct,
 		},
 	}
 
@@ -219,6 +234,11 @@ type config struct {
 	// ledger and registry roster for the gateway effect path. The zero value
 	// installs nothing and changes no behavior.
 	gateway GatewayConfig
+	// evidence is the Phase-7 placement-evidence composition (evidence.go):
+	// the engine rides the coordinator's protected journal store when any
+	// evidence option is set. The zero value installs nothing and leaves
+	// placement exactly as it was before Phase 7.
+	evidence EvidenceConfig
 }
 
 // coordinatorCredentialRenewEvery renews the self-minted coordinator JWT well
@@ -244,6 +264,12 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	}
 	if !cfg.journal && (cfg.journalProvision || cfg.journalImport || cfg.journalSync) {
 		return errors.New("journal options require -journal")
+	}
+	// Phase-7 evidence composition (evidence.go): single config gate, run
+	// before the bus opens like the gateway gate. Any -evidence-* option
+	// requires the protected journal store and must not name a second one.
+	if err := cfg.evidence.Validate(cfg.db, cfg.journal); err != nil {
+		return err
 	}
 	// The coordinator mints every subject in §9.2 from this one name, and it
 	// never reaches fabric.Open — where the same guard runs for an embedder —
@@ -424,6 +450,10 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 		// Composition installed; a future status surface reads it.
 		_ = gw
 	}
+	// Phase-7 evidence composition (evidence.go): construct the engine over
+	// the coordinator's own journal store once the protected handle exists.
+	// nil when no evidence option was given (pre-Phase-7 placement unchanged).
+	placementEvidence := ComposeEvidence(st, cfg.evidence, cfg.db, log)
 	if cfg.tape != "" {
 		if err := st.EnableTapeRetention(); err != nil {
 			return err
@@ -438,6 +468,8 @@ func serve(ctx context.Context, stop func(), cfg config, log *slog.Logger) error
 	co := sched.New(sched.Config{
 		Store: st, Bus: b, Cell: cfg.cell, Now: time.Now,
 		Interval: sched.CycleEvery, CoordEpoch: lease.Epoch(), EventRetention: cfg.keep, Log: log,
+		PlacementEvidence:         placementEvidence,
+		PlacementEvidenceActivate: cfg.evidence.Activate,
 	})
 	if err := co.Start(ctx); err != nil {
 		return err

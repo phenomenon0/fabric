@@ -32,6 +32,7 @@ import (
 	resourceadapter "github.com/phenomenon0/fabric/adapters/resourcebroker"
 	natsbus "github.com/phenomenon0/fabric/bus/nats"
 	"github.com/phenomenon0/fabric/resourcebroker"
+	"github.com/phenomenon0/fabric/resourcebroker/evidence"
 )
 
 // opts is what the adapters read off the command line. It is a struct rather
@@ -57,6 +58,11 @@ type opts struct {
 	// unless a gateway composition was requested).
 	gwCfg workerGatewayConfig
 	gw    *workerGateway
+	// evCfg is the -evidence-* request and evidence the constructed engine
+	// (nil unless an evidence composition was requested). Evidence, when
+	// installed, rides the llamaswap provider-outcome recorder.
+	evCfg    workerEvidenceConfig
+	evidence *evidence.Store
 }
 
 // adapter is one entry of the registry: what it serves, and how it registers.
@@ -96,6 +102,7 @@ var adapters = map[string]adapter{
 	"llamaswap": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
 		return llamaswap.Register(ctx, f, llamaswap.Config{
 			URL: o.swapURL, ConfigPath: o.swapConf, Broker: o.resourceBroker, Device: o.swapDevice,
+			Evidence: o.evidence,
 		})
 	}},
 	"openai": {serves: []string{"llm.generate"}, register: func(ctx context.Context, f *fabric.Fabric, o opts) error {
@@ -341,6 +348,15 @@ func run() error {
 		// This stays separate from -resources' aggregate vram_bytes because a
 		// caller has to reserve one concrete loader device, not a sum of cards.
 		resourceDevices = flag.String("resource.devices", "", "host.resource device capacities, e.g. gpu0=24GiB,gpu1=24GiB (required by resourcebroker/llamaswap unless -resources has vram_bytes)")
+		// ---- Phase-7 evidence composition (evidence.go) ----
+		// The worker constructs the evidence engine for the llamaswap
+		// provider-outcome recorder when configured. -evidence-store and
+		// -placement-evidence-activate are refused on the worker (it owns no
+		// journal-backed projection and no placement gate — see evidence.go);
+		// -evidence-arm-journal is honored for arm-marker persistence.
+		evidenceStore = flag.String("evidence-store", "", "refused on the worker: durable evidence needs a journal-backed projection, which only the coordinator's protected store is")
+		evidenceArm   = flag.String("evidence-arm-journal", "", "stable path the evidence engine journals arm markers to (worker engine is in-memory; arm persistence is forward-compat)")
+		placementAct  = flag.Bool("placement-evidence-activate", false, "refused on the worker: the placement gate lives on the coordinator (fabricd)")
 	)
 	flag.Parse()
 	log := slog.Default()
@@ -426,7 +442,8 @@ func run() error {
 		halgwURL: *halgwURL, halgwToken: *halgwTok, halgwAttrs: *halgwAttr,
 		gwCfg: workerGatewayConfig{AuthorityMode: *gwAuthority, GrantsDir: *gwGrantsDir,
 			LedgerDir: *gwLedgerDir, LedgerIdentity: *gwLedgerID, EnforcerID: *gwEnforcer,
-			RosterFile: *gwRosterFile, RegistryDir: *gwRegistryDir}}
+			RosterFile: *gwRosterFile, RegistryDir: *gwRegistryDir},
+		evCfg: workerEvidenceConfig{Store: *evidenceStore, ArmJournal: *evidenceArm, Activate: *placementAct}}
 	o.resourceDevices = *resourceDevices
 	o.resourceBroker = resourceBroker
 	if o.gwCfg.Enabled() {
@@ -445,6 +462,26 @@ func run() error {
 			return fmt.Errorf("gateway composition: %w", err)
 		}
 		o.gw = gw
+	}
+	if o.evCfg.Enabled() {
+		// The evidence engine's only consumer on this process is the llamaswap
+		// provider-outcome recorder; an engine nobody records into is a
+		// heartbeat nobody asked for.
+		hasLLM := false
+		for _, name := range chosen {
+			if name == "llamaswap" {
+				hasLLM = true
+				break
+			}
+		}
+		if !hasLLM {
+			return fmt.Errorf("-evidence.* options require -adapters llamaswap: the evidence engine feeds the llamaswap provider-outcome recorder")
+		}
+		ev, err := composeWorkerEvidence(o.evCfg)
+		if err != nil {
+			return fmt.Errorf("evidence composition: %w", err)
+		}
+		o.evidence = ev
 	}
 	for _, name := range chosen {
 		if err := adapters[name].register(ctx, f, o); err != nil {

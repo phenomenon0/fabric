@@ -1,0 +1,6 @@
+=== RUN   TestFNDW10BinaryRestartGateRefusesReleasedBinding
+--- PASS: TestFNDW10BinaryRestartGateRefusesReleasedBinding (0.89s)
+=== RUN   TestFNDW10BinaryRestartAllowsStartWhenBindingsHeld
+--- PASS: TestFNDW10BinaryRestartAllowsStartWhenBindingsHeld (0.82s)
+PASS
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	2.734s
