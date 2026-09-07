@@ -235,37 +235,37 @@ func TestEvidenceNoUpdateOrDeletePath(t *testing.T) {
 	}
 }
 
-// TestEvidenceSchemaRevision4ShapeGateWording: rev-3 projections (no
-// evidence_events table) refuse naming the missing rev-4 table; rev-4 opens
+// TestEvidenceSchemaRevision5ShapeGateWording: rev-4 projections (no
+// onnode_sessions table) refuse naming the missing rev-5 table; rev-5 opens
 // clean.
-func TestEvidenceSchemaRevision4ShapeGateWording(t *testing.T) {
-	// Rev-3 canonical shape: schema truncated at the rev-4 marker.
-	idx := strings.Index(schemaSQL, "-- \u00a74 provider-outcome evidence (schema rev 4)")
+func TestEvidenceSchemaRevision5ShapeGateWording(t *testing.T) {
+	// Rev-4 canonical shape: schema truncated at the rev-5 marker.
+	idx := strings.Index(schemaSQL, "-- \u00a75 on-node session state (schema rev 5)")
 	if idx <= 0 {
-		t.Fatal("rev-4 marker not found")
+		t.Fatal("rev-5 marker not found")
 	}
-	path, l := buildShapeFixture(t, schemaSQL[:idx], "3")
+	path, l := buildShapeFixture(t, schemaSQL[:idx], "4")
 	got, err := OpenJournal(t.Context(), path, JournalConfig{Log: l, Term: 1})
 	if got != nil {
 		got.Close()
 	}
 	if !errors.Is(err, ErrSchemaMigrationRequired) {
-		t.Fatalf("rev-3-shape open = %v, want ErrSchemaMigrationRequired", err)
+		t.Fatalf("rev-4-shape open = %v, want ErrSchemaMigrationRequired", err)
 	}
-	if !strings.Contains(err.Error(), "missing revision-4 tables: evidence_events") {
-		t.Fatalf("message %q does not name the missing rev-4 table", err)
+	if !strings.Contains(err.Error(), "missing revision-5 tables: onnode_sessions") {
+		t.Fatalf("message %q does not name the missing rev-5 table", err)
 	}
-	if strings.Contains(err.Error(), "revision-3 tables") {
-		t.Fatalf("message %q wrongly claims rev-3 tables missing (they are present)", err)
+	if strings.Contains(err.Error(), "revision-3 tables") || strings.Contains(err.Error(), "revision-4 tables") {
+		t.Fatalf("message %q wrongly claims rev-3/4 tables missing (they are present)", err)
 	}
 	if h, _ := l.Head(t.Context()); h.Sequence != 1 {
-		t.Fatalf("refused rev-3 open advanced the journal to %d", h.Sequence)
+		t.Fatalf("refused rev-4 open advanced the journal to %d", h.Sequence)
 	}
-	// Rev-4 opens clean with the current revision recorded.
+	// Rev-5 opens clean with the current revision recorded.
 	l2 := transitionlog.NewMemory()
 	startJournalTerm(t, l2, 1)
 	s, _ := openJournalAt(t, l2, 1, true, nil)
 	if rev, err := s.SchemaRevision(); err != nil || rev != CurrentSchemaRevision {
-		t.Fatalf("rev-4 open revision = %d %v, want %d", rev, err, CurrentSchemaRevision)
+		t.Fatalf("rev-5 open revision = %d %v, want %d", rev, err, CurrentSchemaRevision)
 	}
 }

@@ -627,6 +627,94 @@ type resolvedLease struct {
 	held        bool
 }
 
+// GetLease returns the full stored lease row read-only (entity, capability,
+// holder principal, grant ids, term, epoch, expiry, state, revocation — all
+// columns exist on `leases` since schema rev 3, so holder/capability identity
+// is row-based, not registry-inferred; FNDW10-02 collision compares can read
+// it directly). No schema change or backfill was needed.
+func (s *Store) GetLease(leaseID string) (Lease, error) {
+	var l Lease
+	var grantIDs, reason sql.NullString
+	var created, renewed, released, expires, term, epoch, revEpoch int64
+	var grantIDsJSON string
+	err := s.r.QueryRow(`SELECT lease_id, entity_id, capability_id, holder_principal_id,
+		grant_ids_json, authority_term, resource_epoch, expires_at_ms, state,
+		revocation_epoch, created_at_ms, COALESCE(renewed_at_ms,0),
+		COALESCE(released_at_ms,0), COALESCE(revocation_reason,'')
+		FROM leases WHERE lease_id=?`, leaseID).
+		Scan(&l.LeaseID, &l.EntityID, &l.CapabilityID, &l.HolderPrincipalID,
+			&grantIDsJSON, &term, &epoch, &expires, &l.State,
+			&revEpoch, &created, &renewed, &released, &reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Lease{}, ErrLeaseNotFound
+	}
+	if err != nil {
+		return Lease{}, err
+	}
+	if err := json.Unmarshal([]byte(grantIDsJSON), &l.GrantIDs); err != nil {
+		return Lease{}, fmt.Errorf("fabric/store: corrupt grant ids on lease %s: %w", leaseID, err)
+	}
+	l.AuthorityTerm, l.ResourceEpoch = uint64(term), uint64(epoch)
+	l.ExpiresAtMS, l.CreatedAtMS, l.RenewedAtMS, l.ReleasedAtMS = expires, created, renewed, released
+	l.RevocationEpoch, l.RevocationReason = uint64(revEpoch), reason.String
+	_ = grantIDs
+	return l, nil
+}
+
+// ListLeases enumerates stored lease rows read-only, optionally filtered by
+// state, ordered by lease_id, bounded by limit (more=true when a page remains
+// and after is the exclusive continuation id).
+func (s *Store) ListLeases(states []string, after string, limit int) ([]Lease, bool, error) {
+	if limit <= 0 {
+		limit = 256
+	}
+	query := `SELECT lease_id FROM leases`
+	var conds []string
+	var args []any
+	if len(states) > 0 {
+		marks := strings.Repeat("?,", len(states)-1) + "?"
+		conds = append(conds, "state IN ("+marks+")")
+		for _, st := range states {
+			args = append(args, st)
+		}
+	}
+	if after != "" {
+		conds = append(conds, "lease_id > ?")
+		args = append(args, after)
+	}
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += " ORDER BY lease_id LIMIT ?"
+	args = append(args, limit+1)
+	rows, err := s.r.Query(query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []Lease
+	more := false
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, false, err
+		}
+		if len(out) == limit {
+			more = true
+			break
+		}
+		l, err := s.GetLease(id)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return out, more, nil
+}
+
 func (s *Store) resolveLease(now time.Time, leaseID string) (resolvedLease, error) {
 	var state string
 	var term, epoch, expires int64

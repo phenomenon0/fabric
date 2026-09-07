@@ -1,0 +1,14 @@
+=== RUN   TestEvidenceSchemaRevision5ShapeGateWording
+--- PASS: TestEvidenceSchemaRevision5ShapeGateWording (0.02s)
+=== RUN   TestEventsByTypeOrderingAndPaging
+--- PASS: TestEventsByTypeOrderingAndPaging (0.03s)
+=== RUN   TestOnNodeSessionStateTransitions
+--- PASS: TestOnNodeSessionStateTransitions (0.02s)
+=== RUN   TestBootScanSeesManifestRowsWrittenByPriorHandle
+--- PASS: TestBootScanSeesManifestRowsWrittenByPriorHandle (0.05s)
+=== RUN   TestLeaseFullRowReadSeam
+--- PASS: TestLeaseFullRowReadSeam (0.02s)
+=== RUN   TestOnNodeSessionRowsSurviveRecovery
+--- PASS: TestOnNodeSessionRowsSurviveRecovery (0.07s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.217s
