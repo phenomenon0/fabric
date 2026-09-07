@@ -230,3 +230,37 @@ CREATE TABLE IF NOT EXISTS evidence_events (
   PRIMARY KEY (seq)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS evidence_events_key_seq ON evidence_events(provider, capability, model, runtime, seq);
+
+
+-- §5 on-node session state (schema rev 5): journaled per-session state rows
+-- keyed by (task, session id) so teardown / phase-verify / drain-closure can
+-- address pre-restart ONNODE sessions BY ID once restored or eagerly scanned
+-- at boot — no payload JSON parsing over the whole event stream. State tokens
+-- mirror the sched/onnode row vocabulary (ONNODE.MANIFEST → bound,
+-- ONNODE.RESTORE → restored, ONNODE.TEARDOWN → torn-down; 'closed' is the
+-- drain/closure terminal). Rows are journaled row images like every other
+-- operational table; recorded timestamps come from the CALLER clock.
+CREATE TABLE IF NOT EXISTS onnode_sessions (
+  task_id       TEXT NOT NULL,
+  session_id    TEXT NOT NULL,
+  state         TEXT NOT NULL CHECK (state IN
+                  ('bound','restored','torn-down','closed')),
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (task_id, session_id)
+) STRICT;
+
+-- Schema rev 6 (FNDW11-01): coordinator-durable operator node drains. A
+-- coordinator that restarts mid-drain must keep the node fenced; its own
+-- marker row survives here (the all-workers-draining case already lives in
+-- the durable workers table). Journal-table discipline.
+CREATE TABLE IF NOT EXISTS node_drains (
+  node            TEXT PRIMARY KEY,
+  state           TEXT NOT NULL CHECK (state IN
+                   ('draining','drained','rejoined')),
+  since_ms        INTEGER NOT NULL,
+  done_ms         INTEGER NOT NULL DEFAULT 0,
+  boots_json      TEXT NOT NULL,
+  sessions_closed INTEGER NOT NULL DEFAULT 0,
+  leases_released INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms   INTEGER NOT NULL
+) STRICT;

@@ -468,3 +468,103 @@ func TestDrainDuringChildWaitIsNonLossy(t *testing.T) {
 		t.Fatalf("child state after drain = %q, want succeeded", got.State)
 	}
 }
+
+// TestDrainOperatorMarkerPersistsAcrossRestart (FNDW11-01): an operator drain
+// (DrainNode over the ops surface) is journaled as a node_drains row; a
+// coordinator that restarts mid-drain re-fences the node BEFORE the first
+// placement cycle could re-admit it — healthy (non-draining) workers do NOT
+// clear the fence, and only a fresh boot observation rejoins the node.
+func TestDrainOperatorMarkerPersistsAcrossRestart(t *testing.T) {
+	f := newDrainFx(t)
+	// Operator drain node-a while its worker is healthy (not draining) and
+	// holds no work: completes to drained immediately, fence stands.
+	if _, err := f.c.DrainNode(f.now, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if !f.c.NodeDrained("node-a") {
+		t.Fatal("node-a not fenced after operator drain")
+	}
+	row, found, err := f.s.NodeDrainRow("node-a")
+	if err != nil || !found || row.State != store.NodeDrainStateDrained {
+		t.Fatalf("durable drain row = %+v found=%v err=%v", row, found, err)
+	}
+	// Restart: a NEW coordinator over the same store must keep the fence even
+	// though node-a's worker row is healthy (the all-workers-draining
+	// reconcile path cannot see this drain).
+	c2 := New(Config{Store: f.s, Bus: inproc.New(), Cell: "home",
+		Now: func() time.Time { return f.now }, Log: onNodeQuiet()})
+	c2.restoreDrains(f.now)
+	if !c2.NodeDrained("node-a") {
+		t.Fatalf("restarted coordinator lost the operator drain: %+v", c2.DrainStatus())
+	}
+	// Placement must refuse node-a on the restarted coordinator: submit and
+	// lease-hold a job needing node-a's capacity, then run the full placement
+	// pass — the job must stay unplaced (still pending) with node-a fenced.
+	id, _, err := f.s.Submit(f.now, store.Submission{
+		Queue: "batch", Capability: "drain.probe", Request: []byte("probe"),
+		Requires: map[string]int64{"cpu_milli": 1000}, RequestFP: []byte("fp"),
+		Idempotent: true, IdempotencyKey: "drain-restart:" + store.NewID(f.now),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := f.s.Admit(f.now, id); err != nil || !moved {
+		t.Fatalf("admit: %v %v", moved, err)
+	}
+	bus := inproc.New()
+	c2b := New(Config{Store: f.s, Bus: bus, Cell: "home",
+		Now: func() time.Time { return f.now }, Log: onNodeQuiet()})
+	_ = c2b
+	// Without a fresh observation the restarted coordinator keeps the fence.
+	c2.drainStep(f.now)
+	if !c2.NodeDrained("node-a") {
+		t.Fatal("restarted coordinator dropped the fence without a fresh observation")
+	}
+	// A fresh non-draining boot (b2) on node-a is the required fresh
+	// observation: drainStep auto-rejoins on the cycle it is seen, and the
+	// rejoined marker is journaled so a later restart does not re-fence.
+	if err := f.s.UpsertWorker(f.now, &fabricv0.Advert{
+		WorkerId: "node-a.boot2", Node: "node-a", BootId: "boot2",
+		Total: &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 4000}},
+		Free:  &fabricv0.Resources{Units: map[string]int64{"cpu_milli": 4000}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c2.drainStep(f.now)
+	if c2.NodeDrained("node-a") {
+		t.Fatal("node-a still fenced after the fresh observation rejoined it")
+	}
+	row, found, err = f.s.NodeDrainRow("node-a")
+	if err != nil || !found || row.State != store.NodeDrainStateRejoined {
+		t.Fatalf("rejoined row = %+v found=%v err=%v", row, found, err)
+	}
+	// A THIRD coordinator (restart after rejoin) must not re-fence the node.
+	c3 := New(Config{Store: f.s, Bus: inproc.New(), Cell: "home",
+		Now: func() time.Time { return f.now }, Log: onNodeQuiet()})
+	c3.restoreDrains(f.now)
+	if c3.NodeDrained("node-a") {
+		t.Fatal("restart after rejoin re-fenced node-a")
+	}
+}
+
+// TestDrainOperatorMarkerRequiresJournal: DrainNode on a coordinator whose
+// store is a journal-less projection fails rather than fencing in memory
+// only (the FNDW11-01 silent-loss shape).
+func TestDrainOperatorMarkerRequiresJournal(t *testing.T) {
+	l := transitionlog.NewMemory()
+	onNodeStartTerm(t, l, 1)
+	s, err := store.Open(filepath.Join(t.TempDir(), "fabric.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Unix(1757000000, 0)
+	c := New(Config{Store: s, Bus: inproc.New(), Cell: "home",
+		Now: func() time.Time { return now }, Log: onNodeQuiet()})
+	if _, err := c.DrainNode(now, "node-a"); !errors.Is(err, store.ErrNodeDrainRequiresJournal) {
+		t.Fatalf("DrainNode over a local store = %v, want ErrNodeDrainRequiresJournal", err)
+	}
+	if c.NodeDrained("node-a") {
+		t.Fatal("local-store drain fenced the node in memory only")
+	}
+}

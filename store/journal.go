@@ -88,7 +88,7 @@ type journalBatch struct {
 // replays and checkpoints. Schema rev 3 added the authority tables (grants,
 // leases) so grant/lease rows ride the same journal, checkpoints and
 // StateDigest as every other operational table.
-var journalTables = []string{"queues", "schema_meta", "workers", "tasks", "task_events", "run_secrets", "task_dependencies", "grants", "leases", "evidence_events"}
+var journalTables = []string{"queues", "schema_meta", "workers", "tasks", "task_events", "run_secrets", "task_dependencies", "grants", "leases", "evidence_events", "onnode_sessions", "node_drains"}
 
 // OpenJournal is the only writable open for an existing protected projection.
 func OpenJournal(ctx context.Context, path string, cfg JournalConfig) (*Store, error) {
@@ -560,6 +560,16 @@ func journalSchemaShapeGaps(db *sql.DB) ([]string, error) {
 		return nil, err
 	} else if len(missing) > 0 {
 		gaps = append(gaps, "missing revision-4 tables: "+strings.Join(missing, ", "))
+	}
+	if missing, err := missingTables("onnode_sessions"); err != nil {
+		return nil, err
+	} else if len(missing) > 0 {
+		gaps = append(gaps, "missing revision-5 tables: "+strings.Join(missing, ", "))
+	}
+	if missing, err := missingTables("node_drains"); err != nil {
+		return nil, err
+	} else if len(missing) > 0 {
+		gaps = append(gaps, "missing revision-6 tables: "+strings.Join(missing, ", "))
 	}
 	hasColumn := func(table, column string) (bool, error) {
 		var n int

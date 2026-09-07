@@ -128,6 +128,17 @@ var alters = []string{
 	  PRIMARY KEY (seq)
 	) STRICT`,
 	`CREATE INDEX IF NOT EXISTS evidence_events_key_seq ON evidence_events(provider, capability, model, runtime, seq)`,
+	// Schema rev 5 (§5 on-node session state): journaled per-session state
+	// rows keyed by (task, session id). New table, so the CREATE is
+	// unconditional and IF NOT EXISTS idempotent; journal-table discipline.
+	`CREATE TABLE IF NOT EXISTS onnode_sessions (
+	  task_id       TEXT NOT NULL,
+	  session_id    TEXT NOT NULL,
+	  state         TEXT NOT NULL CHECK (state IN
+	                  ('bound','restored','torn-down','closed')),
+	  updated_at_ms INTEGER NOT NULL,
+	  PRIMARY KEY (task_id, session_id)
+	) STRICT`,
 	`CREATE TABLE IF NOT EXISTS leases (
 	  lease_id             TEXT PRIMARY KEY,
 	  entity_id            TEXT NOT NULL,
@@ -144,6 +155,19 @@ var alters = []string{
 	  renewed_at_ms        INTEGER,
 	  released_at_ms       INTEGER,
 	  revocation_reason    TEXT
+	) STRICT`,
+	// Schema rev 6 (FNDW11-01): coordinator-durable operator node drains.
+	// New table, so the CREATE is unconditional and IF NOT EXISTS idempotent.
+	`CREATE TABLE IF NOT EXISTS node_drains (
+	  node            TEXT PRIMARY KEY,
+	  state           TEXT NOT NULL CHECK (state IN
+	                   ('draining','drained','rejoined')),
+	  since_ms        INTEGER NOT NULL,
+	  done_ms         INTEGER NOT NULL DEFAULT 0,
+	  boots_json      TEXT NOT NULL,
+	  sessions_closed INTEGER NOT NULL DEFAULT 0,
+	  leases_released INTEGER NOT NULL DEFAULT 0,
+	  updated_at_ms   INTEGER NOT NULL
 	) STRICT`,
 }
 

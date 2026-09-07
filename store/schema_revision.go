@@ -33,8 +33,9 @@ import (
 // N to revision N+1" without re-deriving an old fingerprint that the current
 // code can no longer compute. Revision 2 added the cancellation/ownership
 // columns; revision 3 adds the durable grants and leases authority tables;
-// revision 4 adds the append-only provider-outcome evidence event table.
-const CurrentSchemaRevision = 4
+// revision 4 adds the append-only provider-outcome evidence event table;
+// revision 5 adds the journaled on-node session state table.
+const CurrentSchemaRevision = 6
 
 const (
 	schemaRevisionKey = "schema.revision"

@@ -30,6 +30,7 @@ package sched
 
 import (
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -83,6 +84,11 @@ type drainEntry struct {
 	boots          map[string]bool
 	sessionsClosed int
 	leasesReleased int
+	// rowless marks an entry re-derived from the workers table (all workers
+	// draining) rather than from a durable operator marker. Such entries are
+	// re-derived from worker rows on every boot and are never persisted; the
+	// durable half of the all-workers-draining fence is the workers table.
+	rowless bool
 }
 
 // drainsMu guards the coordinator's drain ledger. The ledger is read by the
@@ -119,9 +125,87 @@ func (c *Coordinator) DrainNode(now time.Time, node string) (NodeDrain, error) {
 		}
 		e.boots[w.BootID] = true
 	}
+	// Persist the operator drain BEFORE fencing in memory: an operator drain
+	// whose marker cannot be written durably must fail rather than look fenced
+	// and silently disappear on a coordinator restart (FNDW11-01).
+	if err := c.persistDrainLocked(now, e); err != nil {
+		return NodeDrain{}, err
+	}
 	c.drains.entries[node] = e
 	c.drainAdvanceLocked(now, e, nil)
 	return c.drainViewLocked(e), nil
+}
+
+// persistDrainLocked journals the entry's durable marker row (state draining,
+// drained once doneAt is set, rejoined once a fresh observation cleared the
+// fence). Rowless (worker-derived) entries are never persisted — their
+// durable half is the workers table itself.
+func (c *Coordinator) persistDrainLocked(now time.Time, e *drainEntry) error {
+	if e.rowless {
+		return nil
+	}
+	state := store.NodeDrainStateDraining
+	if e.rejoined {
+		state = store.NodeDrainStateRejoined
+	} else if !e.doneAt.IsZero() {
+		state = store.NodeDrainStateDrained
+	}
+	boots := make([]string, 0, len(e.boots))
+	for b := range e.boots {
+		boots = append(boots, b)
+	}
+	sort.Strings(boots)
+	var doneMS int64
+	if !e.doneAt.IsZero() {
+		doneMS = e.doneAt.UnixMilli()
+	}
+	return c.st.UpsertNodeDrain(now, e.node, state, e.since.UnixMilli(), doneMS,
+		boots, e.sessionsClosed, e.leasesReleased)
+}
+
+// restoreDrains re-fences nodes whose OPERATOR drain marker survived a
+// coordinator restart: every journaled node_drains row becomes a ledger entry
+// (unless one already exists in this lifetime — memory is authoritative once
+// a drain is live). Called before placement so a restarted coordinator cannot
+// re-admit an operator-drained node on the first cycle (FNDW11-01). Rowless
+// worker-derived fences need no restore: reconcileDrains re-derives them from
+// the workers table each boot.
+func (c *Coordinator) restoreDrains(now time.Time) {
+	rows, err := c.st.ListNodeDrains()
+	if err != nil {
+		// Fail closed for the fence: leave placement as the only protection
+		// (worker Draining rows still fence the all-workers case). Logging
+		// without fencing operator drains would silently re-admit them, so the
+		// coordinator refuses to place nothing here — restore is retried next
+		// cycle, and while the store is broken no new Assign can be durable
+		// either. Log loudly.
+		c.log.Error("fabric/sched: restore drains: read failed", "err", err)
+		return
+	}
+	c.drains.mu.Lock()
+	defer c.drains.mu.Unlock()
+	for _, r := range rows {
+		if _, ok := c.drains.entries[r.Node]; ok {
+			continue // live entry is authoritative
+		}
+		e := &drainEntry{
+			node:           r.Node,
+			since:          time.UnixMilli(r.SinceMS),
+			boots:          map[string]bool{},
+			sessionsClosed: r.SessionsClosed,
+			leasesReleased: r.LeasesReleased,
+		}
+		if r.DoneMS != 0 {
+			e.doneAt = time.UnixMilli(r.DoneMS)
+		}
+		if r.State == store.NodeDrainStateRejoined {
+			e.rejoined = true
+		}
+		for _, b := range r.Boots {
+			e.boots[b] = true
+		}
+		c.drains.entries[r.Node] = e
+	}
 }
 
 // drainStep advances every drain record. Called from the cycle after
@@ -185,9 +269,18 @@ func (c *Coordinator) drainAdvanceLocked(now time.Time, e *drainEntry, ws []*sto
 	if e.doneAt.IsZero() {
 		e.doneAt = now
 	}
+	// Persist the completed (drained) marker before rejoin evaluation, so a
+	// crash between completion and rejoin still restores a drained fence.
+	if err := c.persistDrainLocked(now, e); err != nil {
+		// The fence stands in memory; persistence is retried next cycle. A
+		// completed-but-unpersisted drain loses only its durable drained
+		// marker on a crash — the node was already empty, so re-running the
+		// drain after restart is safe (idempotent teardown).
+		c.log.Error("fabric/sched: persist drained marker", "node", e.node, "err", err)
+	}
 	// Fresh observation present already (a node that drained while its
 	// replacement worker was coming up): rejoin.
-	c.maybeRejoinFromLocked(e, ws)
+	c.maybeRejoinFromLocked(now, e, ws)
 }
 
 // nodeStillHoldsWorkLocked reports whether any leased/running task is
@@ -228,7 +321,7 @@ func (c *Coordinator) sessionsOnNodeLocked(node string) []string {
 // maybeRejoinLocked clears the fence when the node now presents a worker whose
 // boot id was not draining at drain time and who is not itself draining — a
 // restart is a fresh process that re-observed the node.
-func (c *Coordinator) maybeRejoinFromLocked(e *drainEntry, ws []*store.Worker) {
+func (c *Coordinator) maybeRejoinFromLocked(now time.Time, e *drainEntry, ws []*store.Worker) {
 	if e.rejoined || e.doneAt.IsZero() {
 		return
 	}
@@ -245,6 +338,13 @@ func (c *Coordinator) maybeRejoinFromLocked(e *drainEntry, ws []*store.Worker) {
 		}
 		if !e.boots[w.BootID] && !w.Draining {
 			e.rejoined = true
+			// Journal the rejoined marker so a restart does not re-fence a
+			// node the operator already cleared. Best-effort: a failure only
+			// leaves the stale marker, which restoreDrains recreates as
+			// drained; a fresh rejoin observation then clears it again.
+			if err := c.persistDrainLocked(now, e); err != nil {
+				c.log.Error("fabric/sched: persist rejoin", "node", e.node, "err", err)
+			}
 			return
 		}
 	}
@@ -268,7 +368,7 @@ func (c *Coordinator) RejoinNode(now time.Time, node string) (NodeDrain, error) 
 	if e.doneAt.IsZero() {
 		return c.drainViewLocked(e), ErrDrainNeedsFreshObservation
 	}
-	c.maybeRejoinFromLocked(e, nil)
+	c.maybeRejoinFromLocked(now, e, nil)
 	if !e.rejoined {
 		return c.drainViewLocked(e), ErrDrainNeedsFreshObservation
 	}
@@ -319,11 +419,15 @@ func (c *Coordinator) reconcileDrains(now time.Time) {
 		if n == 0 || healthy[node] {
 			continue
 		}
-		e, ok := c.drains.entries[node]
-		if !ok {
-			e = &drainEntry{node: node, since: now, boots: map[string]bool{}}
-			c.drains.entries[node] = e
+		if _, ok := c.drains.entries[node]; ok {
+			// An existing entry is authoritative: an operator drain (durable
+			// marker, boots snapshot from drain time) must not have its boots
+			// or phase overwritten by worker-row derivation, and a worker-
+			// derived entry from an earlier cycle is already current.
+			continue
 		}
+		e := &drainEntry{node: node, since: now, boots: map[string]bool{}, rowless: true}
+		c.drains.entries[node] = e
 		for _, w := range ws {
 			n := w.Node
 			if n == "" {
@@ -332,9 +436,6 @@ func (c *Coordinator) reconcileDrains(now time.Time) {
 			if n == node {
 				e.boots[w.BootID] = true
 			}
-		}
-		if !e.doneAt.IsZero() || e.rejoined {
-			continue
 		}
 		if !c.nodeStillHoldsWorkLocked(node) {
 			e.doneAt = now

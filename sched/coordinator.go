@@ -472,6 +472,11 @@ func (c *Coordinator) cycle(ctx context.Context) error {
 	} else if len(cascaded) > 0 {
 		c.log.Info("fabric/sched: cancelled orphaned children of cancelled parents", "n", len(cascaded))
 	}
+	// Phase-8 drain restore: operator drain markers are coordinator-durable
+	// (node_drains rows); a coordinator that restarted mid-operator-drain must
+	// re-fence the node BEFORE this cycle's placement could re-admit it. The
+	// all-workers-draining case is re-derived after placement (reconcileDrains).
+	c.restoreDrains(now)
 	if err := c.place(ctx, now); err != nil {
 		fail("place", err)
 	}

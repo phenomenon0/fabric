@@ -32,6 +32,7 @@ import (
 	fabricv0 "github.com/phenomenon0/fabric/proto/fabric/v0"
 	"github.com/phenomenon0/fabric/sched"
 	"github.com/phenomenon0/fabric/store"
+	"github.com/phenomenon0/fabric/transitionlog"
 )
 
 // opsClock is the injectable now the coordinator and the attached Fabric
@@ -62,10 +63,11 @@ func newOpsFixture(t *testing.T) *opsFixture {
 	t.Helper()
 	dir := t.TempDir()
 	clk := &opsClock{now: time.Unix(1_700_000_000, 0)}
-	st, err := store.Open(filepath.Join(dir, "fabric.db"))
-	if err != nil {
-		t.Fatalf("ops: store: %v", err)
-	}
+	// Journal-backed store: operator drains persist a node_drains marker
+	// (FNDW11-01) and refuse journal-less projections.
+	l := transitionlog.NewMemory()
+	onnodeTermBarrier(t, l, 1)
+	st := onnodeOpenJournal(t, l, filepath.Join(dir, "fabric.db"), 1, true)
 	// One queue row: Submit refuses a queue that does not exist.
 	max := int64(8)
 	if err := st.SetQueue(store.Queue{ID: "batch", Weight: 1, MaxRunning: &max}); err != nil {
