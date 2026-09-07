@@ -212,15 +212,32 @@ func TestPlacementKeyIsTheCanonicalSharedKey(t *testing.T) {
 	if key != want || key.String() != "A/llm.generate:m@1:ctx=1024" {
 		t.Fatalf("placement key = %+v (%s), want the canonical %+v", key, key.String(), want)
 	}
-	// A non-numeric ctx attr degrades to an empty runtime descriptor, never a
-	// malformed "ctx=" token.
-	weird := candidate{
+	// A malformed or missing ctx attribute is a broken advert: the candidate is
+	// NON-feedable (like a non-model capability), never silently keyed at an
+	// empty runtime that cannot join the worker's ctx=N rows.
+	for name, attrs := range map[string]map[string]string{
+		"malformed": {"model": "m@1", "ctx": "not-a-number"},
+		"missing":   {"model": "m@1"},
+	} {
+		bad := candidate{
+			w:     &store.Worker{ID: "B.boot", Node: "B"},
+			cp:    &fabricv0.Capability{Name: "llm.generate", Attrs: attrs},
+			score: 60,
+		}
+		if k2, ok := placementKey(task, bad); ok {
+			t.Fatalf("%s ctx candidate feedable with key %+v; must be non-feedable", name, k2)
+		}
+	}
+	// An explicit numeric ctx=0 stays feedable: the worker's model config
+	// publishes ctx=0 the same way, so both sides build an empty runtime and
+	// join.
+	zero := candidate{
 		w:     &store.Worker{ID: "B.boot", Node: "B"},
-		cp:    &fabricv0.Capability{Name: "llm.generate", Attrs: map[string]string{"model": "m@1", "ctx": "not-a-number"}},
+		cp:    &fabricv0.Capability{Name: "llm.generate", Attrs: map[string]string{"model": "m@1", "ctx": "0"}},
 		score: 60,
 	}
-	k2, ok := placementKey(task, weird)
-	if !ok || k2.Contract.Runtime != "" || k2.Provider != "B" {
-		t.Fatalf("non-numeric ctx placement key = %+v ok=%v", k2, ok)
+	k3, ok := placementKey(task, zero)
+	if !ok || k3.Provider != "B" || k3.Contract.Runtime != "" {
+		t.Fatalf("ctx=0 placement key = %+v ok=%v, want feedable B with empty runtime", k3, ok)
 	}
 }

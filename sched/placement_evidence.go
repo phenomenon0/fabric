@@ -99,10 +99,22 @@ func placementKey(t *store.Task, cd candidate) (evidence.Key, bool) {
 	// capability + model + ctx. The ctx attribute is what the worker's advert
 	// published from its configured context length, so both sides derive the
 	// same descriptor and decision→outcome windows join.
-	ctx, err := strconv.Atoi(attrs["ctx"])
-	if err != nil {
-		ctx = 0
+	ctxRaw, present := attrs["ctx"]
+	if !present {
+		// Missing ctx cannot be matched to the worker's ctx=0 records either;
+		// a ctx-less key would silently bucket this candidate where outcomes
+		// never land. Skip it exactly like a non-model capability.
+		return evidence.Key{}, false
 	}
+	ctx, err := strconv.Atoi(ctxRaw)
+	if err != nil {
+		// A malformed ctx is a broken advert, not ctx=0: an empty runtime
+		// descriptor never joins the worker's ctx=N rows, and the old code's
+		// invalid "ctx=" descriptor was rejected. Non-feedable.
+		return evidence.Key{}, false
+	}
+	// ctx = 0 explicit (numeric) stays feedable: the worker's model config
+	// publishes ctx=0 the same way, so both sides build an empty runtime.
 	return evidence.ModelKey(workerNode(cd.w), t.Capability, model, ctx), true
 }
 

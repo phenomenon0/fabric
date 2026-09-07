@@ -573,28 +573,46 @@ func (a *adapter) acquire(ctx context.Context, req resourcebroker.AcquireRequest
 		})
 }
 
-// providerID is the canonical provider identity for outcome records: the
-// physical node this worker advertises — exactly what the coordinator's
-// placement feed keys decisions by (sched/placement_evidence.go), so
-// decision→outcome comparison windows land in one bucket. The llama-swap URL
-// is only a fallback for embedders without a fabric (tests/programmatic
-// use); production records never carry the transport URL.
-func (a *adapter) providerID() string {
-	if a.f != nil && a.f.Advert() != nil {
-		if n := a.f.Advert().GetNode(); n != "" {
-			return n
-		}
+// providerNode maps an advert identity to the canonical provider used for
+// outcome records. ad == nil is the fabric-less embedder path (programmatic
+// use and tests), which keeps the documented llama-swap URL fallback. An
+// ATTACHED advert with an empty node is a production wiring error: the
+// coordinator keys decisions by node, so recording under the URL would split
+// every decision→outcome window silently. Refuse instead of falling back.
+func providerNode(ad *fabricv0.Advert, url string) (string, error) {
+	if ad == nil {
+		return strings.TrimRight(url, "/"), nil
 	}
-	return strings.TrimRight(a.cfg.URL, "/")
+	if n := ad.GetNode(); n != "" {
+		return n, nil
+	}
+	return "", errors.New("fabric/llamaswap: fabric advert has an empty node; refusing URL-keyed outcome records (they would never join the coordinator's node-keyed decisions)")
+}
+
+// evidenceProvider returns the canonical provider identity for this adapter:
+// the node this worker advertises (what the coordinator's placement feed keys
+// by), or the documented URL fallback when no fabric is attached.
+func (a *adapter) evidenceProvider() (string, error) {
+	var ad *fabricv0.Advert
+	if a.f != nil {
+		ad = a.f.Advert()
+	}
+	return providerNode(ad, a.cfg.URL)
 }
 
 // evidenceKey is the ONE canonical provider-outcome key shared with the
 // coordinator's decision feed: provider = node, contract = capability + the
 // placed model + the canonical ctx runtime descriptor (the configured context
 // length, which the advert also publishes as the ctx attribute). A runtime or
-// model change is a different comparable bucket.
-func (a *adapter) evidenceKey(model string) evidence.Key {
-	return evidence.ModelKey(a.providerID(), Cap, model, a.ctxByModel[model])
+// model change is a different comparable bucket. An error means no canonical
+// key exists (empty advert node) and the outcome must not be recorded under a
+// transport-URL key.
+func (a *adapter) evidenceKey(model string) (evidence.Key, error) {
+	provider, err := a.evidenceProvider()
+	if err != nil {
+		return evidence.Key{}, err
+	}
+	return evidence.ModelKey(provider, Cap, model, a.ctxByModel[model]), nil
 }
 
 // devicePressure is the fraction of the managed device's capacity in use at
@@ -622,7 +640,14 @@ func (a *adapter) recordOutcome(ctx context.Context, model string, chatErr error
 	if ev == nil {
 		return
 	}
-	in := evidence.RecordInput{Key: a.evidenceKey(model), Latency: time.Since(start), Pressure: a.devicePressure()}
+	key, err := a.evidenceKey(model)
+	if err != nil {
+		// Loud, never silent: an attached fabric with no advert node must not
+		// quietly produce URL-keyed rows that split from decision keys.
+		a.log.Error("fabric/llamaswap: outcome not recorded", "model", model, "err", err)
+		return
+	}
+	in := evidence.RecordInput{Key: key, Latency: time.Since(start), Pressure: a.devicePressure()}
 	switch {
 	case chatErr == nil:
 		in.Kind = evidence.KindSuccess

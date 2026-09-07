@@ -9,7 +9,9 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/phenomenon0/fabric/transitionlog"
@@ -258,4 +260,108 @@ func rawRevision(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return v
+}
+
+// W13-02(a): a legacy row that violates a CURRENT canonical CHECK fails the
+// heal with a precise ErrMigrationHealConstraint (naming the legacy shape and
+// the fix), never a raw constraint error with no hint.
+func TestMigrationHealConstraintIsWrappedWithHint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "heal-constraint.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Submit(richNow, Submission{Queue: "batch", Capability: "probe.echo",
+		RequestFP: []byte("fp"), Idempotent: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the historical partial heal: tasks keeps a cancellation_policy
+	// column appended WITHOUT the canonical CHECK (exactly what the old
+	// migrate ALTER did), storing an illegal token; task_dependencies stays at
+	// the rev-1 shape. preRev2Shape then fires and the rebuild copy must fail
+	// on the canonical CHECK.
+	rawExec(t, path, `DROP INDEX IF EXISTS task_dependencies_cancel`)
+	rawExec(t, path, `ALTER TABLE task_dependencies DROP COLUMN ownership`)
+	rawExec(t, path, `ALTER TABLE task_dependencies DROP COLUMN cancel_policy`)
+	rawExec(t, path, `ALTER TABLE tasks DROP COLUMN cancellation_policy`)
+	rawExec(t, path, `ALTER TABLE tasks ADD COLUMN cancellation_policy TEXT NOT NULL DEFAULT 'detach'`) // no CHECK, like the old heal
+	rawExec(t, path, `UPDATE tasks SET cancellation_policy='not-a-token'`)
+	rawExec(t, path, `UPDATE schema_meta SET value='1' WHERE key_name='schema.revision'`)
+	got, err := Open(path)
+	if got != nil {
+		got.Close()
+	}
+	if err == nil {
+		t.Fatal("heal with a canonical-CHECK-violating legacy row succeeded")
+	}
+	if !errors.Is(err, ErrMigrationHealConstraint) {
+		t.Fatalf("heal constraint failure = %v, want ErrMigrationHealConstraint", err)
+	}
+	for _, want := range []string{"tasks", "canonical rebuild", "cancellation_policy"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("heal error %q does not name %q", err, want)
+		}
+	}
+	// The heal rolled back: re-opening still heals the same way (no partial
+	// migration was committed).
+	db, derr := sql.Open("sqlite", dsn(path, true))
+	if derr != nil {
+		t.Fatal(derr)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='__mig_tasks_old'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rollback left the legacy table behind: %d %v", n, err)
+	}
+}
+
+// W13-02(b): a tasks-only legacy layout (tasks present, no task_dependencies)
+// is the pre-contract era: it is refused by the protected genesis-import gate
+// (pre-contract / explicit-canonical-migration), never silently rebuilt out of
+// canonical order.
+func TestTasksOnlyLegacyLayoutIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks-only.db")
+	db, err := sql.Open("sqlite", dsn(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	// A pre-contract-era tasks table (no contract_fp, no rev-2 column) and no
+	// task_dependencies — the tasks-only era.
+	if _, err := db.Exec(`CREATE TABLE tasks (
+	  task_id TEXT PRIMARY KEY,
+	  queue_id TEXT NOT NULL REFERENCES queues(queue_id),
+	  state TEXT NOT NULL,
+	  attempt INTEGER NOT NULL DEFAULT 0,
+	  max_attempts INTEGER NOT NULL DEFAULT 3,
+	  created_at INTEGER NOT NULL,
+	  updated_at INTEGER NOT NULL
+	)`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE schema_meta (key_name TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	l := transitionlog.NewMemory()
+	startJournalTerm(t, l, 1)
+	got, err := OpenJournal(t.Context(), path, JournalConfig{Log: l, Term: 1, Import: true})
+	if got != nil {
+		got.Close()
+	}
+	if err == nil {
+		t.Fatal("tasks-only pre-contract ledger imported as genesis")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "pre-contract") && !strings.Contains(msg, "canonical") {
+		t.Fatalf("tasks-only refusal %q does not name the pre-contract/canonical gate", msg)
+	}
+	if h, _ := l.Head(t.Context()); h.Sequence != 1 {
+		t.Fatalf("refused tasks-only import advanced the journal to %d", h.Sequence)
+	}
 }

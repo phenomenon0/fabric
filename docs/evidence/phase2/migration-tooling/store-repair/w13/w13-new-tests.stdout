@@ -1,0 +1,10 @@
+=== RUN   TestMigrateAloneHealsPreRev2ShapeEndToEnd
+--- PASS: TestMigrateAloneHealsPreRev2ShapeEndToEnd (0.08s)
+=== RUN   TestMigrateFreshPathUnchangedAndRevisionStampHealsLegacyOnly
+--- PASS: TestMigrateFreshPathUnchangedAndRevisionStampHealsLegacyOnly (0.01s)
+=== RUN   TestMigrationHealConstraintIsWrappedWithHint
+--- PASS: TestMigrationHealConstraintIsWrappedWithHint (0.01s)
+=== RUN   TestTasksOnlyLegacyLayoutIsRefused
+--- PASS: TestTasksOnlyLegacyLayoutIsRefused (0.00s)
+PASS
+ok  	github.com/phenomenon0/fabric/store	0.114s

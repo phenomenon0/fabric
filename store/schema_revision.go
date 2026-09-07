@@ -60,6 +60,15 @@ var (
 	// before any replay or write — never opened read-write, never partially
 	// migrated.
 	ErrSchemaMigrationRequired = errors.New("fabric/store: projection predates the current schema revision columns and the joint schema-migration tool is not yet shipped; refusing to open this projection")
+	// ErrMigrationHealConstraint reports that a canonical migration heal of a
+	// legacy pre-revision-2 shape failed because a legacy row violates a
+	// constraint of the CURRENT canonical schema (W13-02): the rebuild copies
+	// rows into canonical tables whose CHECKs are stricter than the legacy
+	// shape's (e.g. an invalid cancellation_policy / ownership / cancel_policy
+	// token stored by an older heal that appended the column without the
+	// check). The heal rolls back; the operator must repair or quarantine the
+	// offending rows — migrate never guesses legacy semantics.
+	ErrMigrationHealConstraint = errors.New("fabric/store: canonical migration heal failed: a legacy row violates the current schema constraints")
 )
 
 // SchemaAdvance names one recorded from/to revision advance. It is kept in

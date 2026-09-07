@@ -1,0 +1,40 @@
+ok  	github.com/phenomenon0/fabric	28.241s
+ok  	github.com/phenomenon0/fabric/adapters/agentd	110.537s
+ok  	github.com/phenomenon0/fabric/adapters/cell	40.074s
+ok  	github.com/phenomenon0/fabric/adapters/halgw	0.164s
+ok  	github.com/phenomenon0/fabric/adapters/llamaswap	0.288s
+ok  	github.com/phenomenon0/fabric/adapters/openai	0.034s
+?   	github.com/phenomenon0/fabric/adapters/probe	[no test files]
+ok  	github.com/phenomenon0/fabric/adapters/resourcebroker	0.006s
+ok  	github.com/phenomenon0/fabric/bus	6.045s
+ok  	github.com/phenomenon0/fabric/bus/inproc	0.133s
+ok  	github.com/phenomenon0/fabric/bus/nats	5.547s
+ok  	github.com/phenomenon0/fabric/cell	0.068s
+ok  	github.com/phenomenon0/fabric/cmd/fabric	0.009s
+ok  	github.com/phenomenon0/fabric/cmd/fabric-worker	0.017s
+ok  	github.com/phenomenon0/fabric/cmd/fabricd	23.935s
+ok  	github.com/phenomenon0/fabric/contractdraft	0.003s
+ok  	github.com/phenomenon0/fabric/enroll	0.022s
+?   	github.com/phenomenon0/fabric/examples/dayone	[no test files]
+?   	github.com/phenomenon0/fabric/internal/apierror	[no test files]
+?   	github.com/phenomenon0/fabric/internal/capcontract	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/fp	0.006s
+ok  	github.com/phenomenon0/fabric/internal/identity	0.003s
+?   	github.com/phenomenon0/fabric/internal/journal	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/openaiwire	0.005s
+?   	github.com/phenomenon0/fabric/internal/protocol	[no test files]
+ok  	github.com/phenomenon0/fabric/internal/res	0.002s
+?   	github.com/phenomenon0/fabric/internal/telemetry	[no test files]
+ok  	github.com/phenomenon0/fabric/live	0.001s
+?   	github.com/phenomenon0/fabric/migtest	[no test files]
+ok  	github.com/phenomenon0/fabric/object	0.019s
+?   	github.com/phenomenon0/fabric/proto/fabric/v0	[no test files]
+ok  	github.com/phenomenon0/fabric/registry	0.068s
+ok  	github.com/phenomenon0/fabric/replica	0.094s
+ok  	github.com/phenomenon0/fabric/resourcebroker	0.066s
+ok  	github.com/phenomenon0/fabric/resourcebroker/evidence	0.201s
+ok  	github.com/phenomenon0/fabric/sched	22.694s
+ok  	github.com/phenomenon0/fabric/store	3.685s
+ok  	github.com/phenomenon0/fabric/transitionlog	2.228s
+ok  	github.com/phenomenon0/fabric/worker	0.594s
+exit=0

@@ -237,7 +237,13 @@ func canonicalCreateSQL(table string) (string, bool) {
 }
 
 // rebuildRev2Tables rewrites pre-rev-2 tasks and task_dependencies to their
-// canonical rev-6-era shape, preserving every row. The old tables are renamed
+// canonical rev-6-era shape, preserving every row. (W13-02(b): a tasks-ONLY
+// legacy layout — tasks present but no task_dependencies — is not reached
+// here: it is a pre-contract-era database, which preContractSchema flags and
+// the protected genesis-import canonical gate refuses with the
+// pre-contract / explicit-canonical-migration error rather than being silently
+// rebuilt out of canonical order; see TestTasksOnlyLegacyLayoutIsRefused.) The
+// old tables are renamed
 // out of the way, canonical CREATEs (extracted from schema.sql) rebuild them at
 // canonical column positions, rows are copied by name, and the legacy tables
 // are dropped — all inside one transaction with foreign keys disabled, because
@@ -308,6 +314,17 @@ func rebuildRev2Tables(db *sql.DB) error {
 			q := "INSERT INTO " + quoteIdentifier(newName) + " (" + strings.Join(colList, ",") +
 				") SELECT " + strings.Join(colList, ",") + " FROM " + quoteIdentifier(oldName)
 			if _, err := tx.Exec(q); err != nil {
+				// W13-02(a): a legacy row that violates a CURRENT canonical
+				// CHECK (e.g. an invalid cancellation_policy / ownership /
+				// cancel_policy token stored by an older append-heal that had
+				// no check on the column) fails the copy with a raw
+				// constraint error and rolls the whole heal back. Turn
+				// constraint/DB failures into a precise heal error that names
+				// the legacy shape and tells the operator what to do; other
+				// (mechanical) errors stay plain.
+				if isHealConstraintErr(err) {
+					return fmt.Errorf("%w: copying %s into its canonical rebuild failed: %v; legacy rows must satisfy the current CHECKs (e.g. tasks.cancellation_policy, task_dependencies.ownership / cancel_policy) — migrate never guesses legacy semantics; repair or quarantine the offending rows and re-run the heal", ErrMigrationHealConstraint, newName, err)
+				}
 				return err
 			}
 		}
@@ -319,6 +336,22 @@ func rebuildRev2Tables(db *sql.DB) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// isHealConstraintErr reports whether an error is a SQLite constraint/DB
+// failure (CHECK, NOT NULL, UNIQUE, FOREIGN KEY or type) rather than a
+// mechanical statement error, by the driver's message text.
+func isHealConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{"constraint", "check", "not null", "unique", "foreign key", "datatype mismatch"} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
 }
 
 // tableColumns returns a table's columns in stored order (PRAGMA table_info).
