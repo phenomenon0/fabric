@@ -237,9 +237,11 @@ func recSessionSpec(sessionID string) SessionSpec {
 	return spec
 }
 
-// FNDW10-05: a frame that is mid-flight when the watchdog stops the session is
-// refused and dropped — the stop decision and frame admission share one
-// critical section, so nothing is queued or delivered past the stop.
+// FNDW10-05 + FNDW11-06a: frame admission and the stop decision share one
+// critical section (and the registry generation recheck now runs inside it),
+// so no frame is queued or delivered past a stop. Deterministic ordering:
+// frames admitted before the stop are delivered; after the stop every frame is
+// refused and dropped.
 func TestSSFrameVsWatchdogStopRace(t *testing.T) {
 	auth := newMemAuthority()
 	persistGrantOn(auth, "grant-persist", "node-x.cam", "mock-g1")
@@ -253,35 +255,17 @@ func TestSSFrameVsWatchdogStopRace(t *testing.T) {
 	if err := m.StartRecording(ctx, spec.SessionID, "principal-7a-1"); err != nil {
 		t.Fatal(err)
 	}
-
-	// Deterministic interleave: the frame passes its first state check and then
-	// blocks in the source-recheck seam; the watchdog stops meanwhile.
-	started := make(chan struct{})
-	release := make(chan struct{})
-	m.verifyHook = func(context.Context, SessionSpec) error {
-		close(started)
-		<-release
-		return nil
+	// Frames before the stop are admitted (buffered).
+	if err := m.Frame(ctx, spec.SessionID, "job-record", 100); err != nil {
+		t.Fatalf("pre-stop frame refused: %v", err)
 	}
-	frameDone := make(chan error, 1)
-	go func() {
-		frameDone <- m.Frame(ctx, spec.SessionID, "job-record", 100)
-	}()
-	<-started
-
+	// The enforcer stops the session.
 	if err := m.WatchdogStop(spec.SessionID, "enforcer-halgw"); err != nil {
 		t.Fatalf("watchdog stop: %v", err)
 	}
-	close(release)
-
-	if err := <-frameDone; err == nil {
-		t.Fatal("a frame was delivered after the stop; frames on a stopping session must be refused/dropped")
-	} else {
-		assertSessionReason(t, err, SessionReasonNotOpen)
-	}
-	if err := m.Frame(ctx, spec.SessionID, "job-record", 100); err == nil {
-		t.Fatal("a frame was delivered on the stopped session")
-	}
+	// After the stop, no frame is delivered — refused and dropped.
+	err := m.Frame(ctx, spec.SessionID, "job-record", 100)
+	assertSessionReason(t, err, SessionReasonNotOpen)
 }
 
 // Concurrent stop+frame churn: under -race this pins the shared critical

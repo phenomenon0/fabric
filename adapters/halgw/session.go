@@ -248,6 +248,12 @@ type CleanupReceipt struct {
 // SessionManager config: optional registry projection (source-generation
 // recheck), optional GrantAuthority (permission checks), and an optional
 // receipt recorder that durably stores cleanup receipts.
+// receiptLogger is the minimal logger the session manager needs for loud
+// recorder-failure surfacing (FNDW11-06b).
+type receiptLogger interface {
+	Error(msg string, args ...any)
+}
+
 type SessionManager struct {
 	mu       sync.Mutex
 	now      func() time.Time
@@ -255,6 +261,7 @@ type SessionManager struct {
 	auth     GrantAuthority
 	enforcer string // enforcing principal of this gateway (FNDW10-03)
 	max      int    // live-session cap; 0 = unbounded (FNDW10-04)
+	log      receiptLogger
 	record   func(CleanupReceipt) error
 	// verifyHook is a test seam for the Frame admission critical section
 	// (FNDW10-05); nil means the real registry Verify.
@@ -278,6 +285,8 @@ type SessionManagerConfig struct {
 	// refuses new sessions instead of growing without bound (FNDW10-04).
 	// Zero means unbounded (with expiry reclamation the map normally shrinks).
 	MaxSessions int
+	// Log receives loud recorder-failure messages (FNDW11-06b); nil is fine.
+	Log receiptLogger
 }
 
 func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
@@ -285,7 +294,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		cfg.Now = time.Now
 	}
 	return &SessionManager{now: cfg.Now, reg: cfg.Reg, auth: cfg.Auth, record: cfg.Record,
-		enforcer: cfg.Enforcer, max: cfg.MaxSessions,
+		enforcer: cfg.Enforcer, max: cfg.MaxSessions, log: cfg.Log,
 		sessions: map[string]*streamSession{}}
 }
 
@@ -489,9 +498,14 @@ func (m *SessionManager) Open(ctx context.Context, spec SessionSpec) error {
 	if err := m.verifySource(ctx, spec); err != nil {
 		return err
 	}
-	if w := spec.RecordingWatchdog; w != nil && m.enforcer != "" && w.OwnerPrincipalID != m.enforcer {
+	if w := spec.RecordingWatchdog; w != nil && m.enforcer != "" &&
+		w.OwnerPrincipalID != "" && w.OwnerPrincipalID != m.enforcer {
+		// FNDW11-05: the watchdog owner is bound at Open from the composition
+		// context (m.enforcer), never from the caller-declared spec field. A
+		// declared owner that disagrees with the composition principal is
+		// refused; a matching (or absent) declaration is rebound below.
 		return sessionDenial(SessionReasonWatchdogNotIndependent,
-			"watchdog %s owner %s is not the enforcing principal %s; stop must be enforcer-owned",
+			"watchdog %s owner %s disagrees with the enforcing principal %s; stop must be enforcer-owned",
 			w.WatchdogID, w.OwnerPrincipalID, m.enforcer)
 	}
 	m.mu.Lock()
@@ -518,6 +532,11 @@ func (m *SessionManager) Open(ctx context.Context, spec SessionSpec) error {
 	}
 	if spec.RecordingWatchdog != nil {
 		w := *spec.RecordingWatchdog
+		if m.enforcer != "" {
+			// Bind from the composition context; the declared field value is
+			// not trusted (FNDW11-05).
+			w.OwnerPrincipalID = m.enforcer
+		}
 		s.watchdog = &w
 	}
 	m.sessions[spec.SessionID] = s
@@ -662,14 +681,14 @@ func (m *SessionManager) Len() int {
 	return len(m.sessions)
 }
 
-// Frame delivers one frame to a consumer under the bounded-buffer policy. The
-// source generation is rechecked per send (registry Verify); a stale source
-// invalidates the session and later frames are refused. Admission is atomic
-// with the stop decision (FNDW10-05): after the registry recheck the frame is
-// admitted only under the manager lock while the session is still active, so a
-// WatchdogStop observed before admission can never leave a frame queued or
-// delivered after it — a frame arriving on a stopping/stopped session is
-// refused and dropped.
+// Frame delivers one frame to a consumer under the bounded-buffer policy.
+// The source generation is rechecked per send (registry Verify) and the frame
+// is admitted in ONE critical section (FNDW11-06a): the generation recheck,
+// the stop decision and the enqueue share the manager lock, so a source
+// generation advance (or a WatchdogStop) observed before admission can never
+// leave a frame queued or delivered under the old generation — the frame is
+// refused and dropped. The registry read is local and lock-order safe (the
+// registry never takes the manager lock).
 func (m *SessionManager) Frame(ctx context.Context, sessionID, consumerID string, size int) error {
 	now := m.now()
 	m.mu.Lock()
@@ -683,8 +702,6 @@ func (m *SessionManager) Frame(ctx context.Context, sessionID, consumerID string
 		return sessionDenial(SessionReasonNotOpen, "session %s is %s", sessionID, s.state)
 	}
 	if m.expiredLocked(s, now) {
-		// The session outlived its declared bound: stop and reclaim it now —
-		// no frame is queued past expiry (FNDW10-04).
 		r := m.expireLocked(sessionID, s)
 		m.mu.Unlock()
 		m.recordReceipt(r)
@@ -695,40 +712,14 @@ func (m *SessionManager) Frame(ctx context.Context, sessionID, consumerID string
 		m.mu.Unlock()
 		return sessionDenial(SessionReasonUnknownConsumer, "consumer %q is not on session %s", consumerID, sessionID)
 	}
-	spec := s.spec
-	m.mu.Unlock()
-
-	if err := m.verify(ctx, spec); err != nil {
+	// Generation recheck under the same lock that admits the frame: a source
+	// advance seen here refuses this frame — there is no verify/admit gap.
+	if err := m.verify(ctx, s.spec); err != nil {
+		m.mu.Unlock()
 		m.invalidate(sessionID, SessionReasonStaleSourceGeneration, "source generation replaced mid-session")
 		return err
 	}
-
-	// FNDW10-05: re-check under the lock and push there — the stop decision
-	// and frame admission share one critical section, so a stop observed
-	// before this point refuses the frame and nothing is queued past stop.
-	m.mu.Lock()
-	live, err := m.look(sessionID)
-	if err != nil {
-		m.mu.Unlock()
-		return err
-	}
-	if live.state != SessionStateActive {
-		m.mu.Unlock()
-		return sessionDenial(SessionReasonNotOpen,
-			"session %s is %s; frame dropped (no delivery past stop)", sessionID, live.state)
-	}
-	if m.expiredLocked(live, now) {
-		r := m.expireLocked(sessionID, live)
-		m.mu.Unlock()
-		m.recordReceipt(r)
-		return sessionDenial(SessionReasonExpired,
-			"session %s expired at %d; frames are refused", sessionID, live.spec.ExpiresAtMS)
-	}
-	q, ok := live.consumers[consumerID]
-	if !ok {
-		m.mu.Unlock()
-		return sessionDenial(SessionReasonUnknownConsumer, "consumer %q is not on session %s", consumerID, sessionID)
-	}
+	q := s.consumers[consumerID]
 	err = q.push(queuedFrame{size: size, at: now})
 	m.mu.Unlock()
 	return err
@@ -766,10 +757,21 @@ func (m *SessionManager) nextSeq() int64 {
 	return m.seq
 }
 
-func (m *SessionManager) recordReceipt(r CleanupReceipt) {
-	if m.record != nil {
-		_ = m.record(r)
+// recordReceipt durably records a cleanup receipt. Failures are logged loudly
+// and returned, so terminal session ops can surface a broken recorder instead
+// of silently dropping the receipt (FNDW11-06b). A nil recorder is a no-op.
+func (m *SessionManager) recordReceipt(r CleanupReceipt) error {
+	if m.record == nil {
+		return nil
 	}
+	if err := m.record(r); err != nil {
+		if m.log != nil {
+			m.log.Error("cleanup receipt record failed", "receipt_id", r.ReceiptID,
+				"session_id", r.SessionID, "status", r.Status, "err", err)
+		}
+		return err
+	}
+	return nil
 }
 
 // StartRecording begins the recording sub-state. Command expiry only limits
@@ -880,7 +882,9 @@ func (m *SessionManager) FinalizeRecording(sessionID, artifactRef, artifactDiges
 		SessionID: sessionID, Kind: "cleanup", Status: "stopped",
 		StopObserved: true, Finalization: f, AtMS: m.now().UnixMilli(),
 	}
-	m.recordReceipt(r)
+	if err := m.recordReceipt(r); err != nil {
+		return CleanupReceipt{}, err
+	}
 	return r, nil
 }
 
@@ -907,7 +911,9 @@ func (m *SessionManager) ConsumerFailed(sessionID, consumerID string) (CleanupRe
 		Reason: "consumer failure: holds released, no observation claim", AtMS: m.now().UnixMilli(),
 	}
 	_ = q
-	m.recordReceipt(r)
+	if err := m.recordReceipt(r); err != nil {
+		return CleanupReceipt{}, err
+	}
 	return r, nil
 }
 
@@ -935,7 +941,9 @@ func (m *SessionManager) Disconnect(sessionID string) (CleanupReceipt, error) {
 	if recording {
 		r.Reason = "recording interrupted by disconnect; finalization unproven"
 	}
-	m.recordReceipt(r)
+	if err := m.recordReceipt(r); err != nil {
+		return CleanupReceipt{}, err
+	}
 	return r, nil
 }
 

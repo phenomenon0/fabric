@@ -1,0 +1,2 @@
+$ GOTOOLCHAIN=auto GOTMPDIR=/home/omen/finalwave-tmp go build ./cmd/fabricd/
+exit=0
