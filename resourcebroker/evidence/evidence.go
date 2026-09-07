@@ -229,6 +229,13 @@ type Config struct {
 	Clock  func() time.Time
 	// EvidenceStore is the durable sink. Nil = in-memory only.
 	EvidenceStore *store.Store
+	// ArmJournal, when non-empty, is a path to an engine-owned append-only
+	// arm-state journal (JSON lines, caller-clock recorded_at_ms, fsync per
+	// marker). Every operator Activate/Deactivate transition is appended, so a
+	// restarted engine can report "armed-before-restart, needs re-arm" instead
+	// of silently disarming. Empty keeps the historical in-memory behavior
+	// (an arm does not survive this process) — documented in scorer.go.
+	ArmJournal string
 }
 
 // Store is the broker/adapter-local evidence ledger. All methods are safe for
@@ -243,6 +250,11 @@ type Store struct {
 	active   bool
 	revision int
 	compares int
+	// armPath is the optional arm-state journal; armedBeforeRestart records
+	// that a persisted arm marker existed when this engine started but the
+	// engine is (necessarily) inactive until a comparison window re-arms it.
+	armPath            string
+	armedBeforeRestart bool
 }
 
 // New creates an empty Store. With EvidenceStore set, the engine resumes its
@@ -258,11 +270,14 @@ func New(cfg Config) *Store {
 	if p.Version == 0 {
 		p = DefaultPolicy()
 	}
-	st := &Store{policy: p, now: now, buckets: map[Key]*bucket{}, backend: cfg.EvidenceStore}
+	st := &Store{policy: p, now: now, buckets: map[Key]*bucket{}, backend: cfg.EvidenceStore, armPath: cfg.ArmJournal}
 	if st.backend != nil {
 		if head, err := st.backend.EvidenceHead(nil); err == nil {
 			st.seq = head
 		}
+	}
+	if st.armPath != "" {
+		st.armedBeforeRestart = lastArmMarker(st.armPath) == "arm"
 	}
 	return st
 }
@@ -305,28 +320,36 @@ func (s *Store) Record(in RecordInput) (uint64, error) {
 		return 0, fmt.Errorf("evidence: code %q is not a short safe classifier", in.Code)
 	}
 	at := s.now()
+	// One engine lock across durable append AND in-memory apply: two
+	// concurrent Records then append to the store serially and apply in the
+	// same order, so the in-memory EWMA order always matches the durable
+	// sequence order (a rebuild replays the same order). Memory is never
+	// ahead of the durable log — a failed append applies nothing.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.backend != nil {
-		// Durable first: the store row is the point of no return. On failure
-		// the outcome was recorded nowhere and memory is untouched.
 		seq, err := s.backend.AppendEvidenceEvent(s.durableEvent(in, at))
 		if err != nil {
 			return 0, fmt.Errorf("evidence: durable append failed; outcome not recorded: %w", err)
 		}
-		s.apply(seq, at, in)
+		s.applyLocked(seq, at, in)
 		return seq, nil
 	}
-	s.mu.Lock()
 	s.seq++
-	seq := s.seq
-	s.mu.Unlock()
-	s.apply(seq, at, in)
-	return seq, nil
+	s.applyLocked(s.seq, at, in)
+	return s.seq, nil
 }
 
-// apply mutates the in-memory bucket for one outcome under the store lock.
+// apply mutates the in-memory bucket for one outcome under the store lock
+// (Rebuild path: apply is not called with the lock already held).
 func (s *Store) apply(seq uint64, at time.Time, in RecordInput) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.applyLocked(seq, at, in)
+}
+
+// applyLocked mutates the in-memory bucket for one outcome; s.mu must be held.
+func (s *Store) applyLocked(seq uint64, at time.Time, in RecordInput) {
 	b := s.buckets[in.Key]
 	if b == nil {
 		b = &bucket{key: in.Key}

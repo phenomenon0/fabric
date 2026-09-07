@@ -122,6 +122,7 @@ type Explanation struct {
 	FailEWMA      float64
 	LatencyEWMA   time.Duration
 	Note          string // human-readable reason; contains no raw payload data
+	ArmNote       string // arm-state note, empty unless armed-before-restart and inactive
 }
 
 // ShadowResult is the side-by-side view Phase 7 asks for: the baseline ranking
@@ -280,6 +281,9 @@ func (s *Store) Explain(c Candidate, now time.Time) Explanation {
 	default:
 		e.Note = "baseline unchanged: no evidence recorded for this provider/contract"
 	}
+	if s.armedBeforeRestart && !s.active {
+		e.ArmNote = armNote()
+	}
 	return e
 }
 
@@ -294,8 +298,15 @@ func (s *Store) RecordComparison(baseline, proposed []string) {
 
 // Activate arms the evidence adjustment after a controlled comparison has been
 // recorded. It never re-runs a placement; it only flips the flag downstream
-// consumers (a future sched integration) may read through AppliedOrder. The
-// revision is bumped so every later row is distinguishable.
+// consumers may read through AppliedOrder. The revision is bumped so every
+// later row is distinguishable.
+//
+// When Config.ArmJournal is set, the arm transition is appended to the
+// engine-owned arm journal BEFORE the in-memory flag flips, so the operator's
+// arm intent survives a restart (the restarted engine reports
+// "armed-before-restart, needs re-arm" in Status/Explain rather than silently
+// showing a pristine inactive gate). A journal write failure fails the arm —
+// an arm the engine cannot remember is an arm the operator cannot rely on.
 func (s *Store) Activate(reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -305,6 +316,9 @@ func (s *Store) Activate(reason string) error {
 	if s.active {
 		return nil
 	}
+	if err := s.appendArmMarkerLocked("arm", reason); err != nil {
+		return fmt.Errorf("evidence: persisting the arm intent failed: %w", err)
+	}
 	s.active = true
 	s.revision++
 	return nil
@@ -312,11 +326,17 @@ func (s *Store) Activate(reason string) error {
 
 // Deactivate is the immediate disable switch: active placement adjustments
 // stop on the next call to any read path. No evaluation or comparison is
-// required to disable.
+// required to disable. When Config.ArmJournal is set the disarm is appended
+// (best-effort: disabling must never be able to fail), so a later restart
+// does not re-report an arm the operator already cancelled.
 func (s *Store) Deactivate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.active {
+	was := s.active
+	if s.armPath != "" {
+		_ = s.appendArmMarkerLocked("disarm", "operator disable")
+	}
+	if !was {
 		return
 	}
 	s.active = false
@@ -330,10 +350,22 @@ type Status struct {
 	PolicyVersion int
 	Comparisons   int
 	Buckets       int
+	// ArmJournaled reports that Config.ArmJournal was set (arms persist).
+	ArmJournaled bool
+	// ArmedBeforeRestart reports that the engine found a persisted arm marker
+	// at construction but is inactive — the operator's arm predates a restart
+	// and the gate silently disarmed.
+	ArmedBeforeRestart bool
+	// Note is the operator-facing explanation, empty when nothing needs saying.
+	Note string
 }
 
 func (s *Store) Status() Status {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return Status{Active: s.active, Revision: s.revision, PolicyVersion: s.policy.Version, Comparisons: s.compares, Buckets: len(s.buckets)}
+	out := Status{Active: s.active, Revision: s.revision, PolicyVersion: s.policy.Version,
+		Comparisons: s.compares, Buckets: len(s.buckets),
+		ArmJournaled: s.armPath != "", ArmedBeforeRestart: s.armedBeforeRestart}
+	if s.armedBeforeRestart && !s.active {
+		out.Note = armNote()
+	}
+	return out
 }
