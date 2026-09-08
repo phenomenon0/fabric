@@ -48,6 +48,10 @@ type health struct {
 func (c *Coordinator) expired(now time.Time, reaped []store.Reaped) {
 	seen := make(map[string]bool, len(reaped))
 	for _, r := range reaped {
+		// Counted per TASK, unlike the quarantine charge below: what the
+		// reaper did to a row is a fact about that row, and an operator
+		// watching a fleet drain wants the ten tasks, not the one machine.
+		c.metrics.expired.add(reapOutcome(r.State), 1)
 		if r.Node == "" {
 			continue // leased before tasks.lease_node existed: nothing to charge
 		}
@@ -66,9 +70,45 @@ func (c *Coordinator) expired(now time.Time, reaped []store.Reaped) {
 			continue
 		}
 		h.until = now.Add(quarantineFor)
+		c.metrics.quarantines.Add(1)
 		c.log.Warn("fabric/sched: quarantining a node that keeps losing its leases",
 			"node", node, "expiries", h.expiries, "until", h.until.Format(time.RFC3339))
 	}
+}
+
+// publishQuarantined copies the one number that lives only in the cycle
+// goroutine's head into an atomic the scrape can read. c.sick carries no lock
+// by design, so a handler that walked it would be a data race against the very
+// loop above — and a mutex here would put every scrape in front of the
+// scheduler, which is what store's read pool exists to avoid.
+//
+// Called every cycle rather than from expired(), because a quarantine window
+// ENDS with no reaping to notice it: a node that serves out its two minutes
+// while the fleet is quiet produces no Reaped row, and a gauge refreshed only
+// on expiry would read 1 for as long as nothing else went wrong.
+func (c *Coordinator) publishQuarantined(now time.Time) {
+	var n int64
+	for _, h := range c.sick {
+		if now.Before(h.until) {
+			n++
+		}
+	}
+	c.metrics.quarantined.Store(n)
+}
+
+// reapOutcome names §5.3's three-way CASE by what it did rather than by the
+// state it wrote: 'pending' is how "requeued" is spelled in the table, and an
+// operator reading a dashboard is looking for the verb.
+func reapOutcome(state string) string {
+	switch state {
+	case "pending":
+		return reapRequeued
+	case "blocked":
+		return reapBlocked
+	case "failed":
+		return reapFailed
+	}
+	return otherLabel
 }
 
 // completed clears a node's record. Any Complete that LANDS counts, including

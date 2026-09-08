@@ -1347,6 +1347,59 @@ func (s *Store) RunningByWorker() (map[string]int64, error) {
 	return out, rows.Err()
 }
 
+// RunningByNode is RunningByWorker's answer to the question placement and the
+// scrape surface actually ask. It counts on lease_node — the physical machine
+// frozen on the row at lease time — rather than on lease_owner, because a
+// worker id is <node>.<boot_id> and a machine that restarts mid-batch would
+// otherwise appear as two. A row leased before the column existed falls back
+// to the owner rather than being dropped: it reads as a worker id for the one
+// lease TTL it takes such a row to finalize or expire.
+func (s *Store) RunningByNode() (map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT COALESCE(NULLIF(lease_node,''), lease_owner), COUNT(*)
+		FROM tasks WHERE state IN ('leased','running') AND lease_owner IS NOT NULL GROUP BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var node string
+		var n int64
+		if err := rows.Scan(&node, &n); err != nil {
+			return nil, err
+		}
+		out[node] = n
+	}
+	return out, rows.Err()
+}
+
+// TasksByQueueState is the whole ledger in one GROUP BY: outer key queue, inner
+// key state. One query rather than Counts per queue because the scrape wants
+// every state, including the three Counts does not return (blocked, and the
+// finalized pair), and because both label sets are bounded by the schema —
+// queues are seeded and state carries a CHECK — so this cannot grow a series
+// count no matter what is submitted.
+func (s *Store) TasksByQueueState() (map[string]map[string]int64, error) {
+	rows, err := s.r.Query(`SELECT queue_id, state, COUNT(*) FROM tasks GROUP BY queue_id, state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[string]int64{}
+	for rows.Next() {
+		var q, st string
+		var n int64
+		if err := rows.Scan(&q, &st, &n); err != nil {
+			return nil, err
+		}
+		if out[q] == nil {
+			out[q] = map[string]int64{}
+		}
+		out[q][st] = n
+	}
+	return out, rows.Err()
+}
+
 // Reserved sums reserved_json over every leased/running task in the cell, not
 // just one queue's. It is recomputed every cycle and never cached: an in-memory
 // "assumed" reservation with its own expiry is the Kubernetes bug (#106361)

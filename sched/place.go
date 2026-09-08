@@ -100,6 +100,7 @@ func (c *Coordinator) place(ctx context.Context, now time.Time) error {
 		if !time.Now().Before(deadline) {
 			// Out of budget. The rest of the queue is placed next cycle rather
 			// than holding the goroutine every worker's RENEW is waiting on.
+			c.metrics.budgetOut.Add(1)
 			c.log.Warn("fabric/sched: placement budget spent, deferring to next cycle", "budget", placeBudget)
 			return nil
 		}
@@ -452,11 +453,18 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		}
 		ackb, err := c.bus.Request(ctx, bus.SubjAssign(c.cell, cd.w.ID), b, timeout)
 		if err != nil {
+			// One bucket for every way the request itself failed: over NATS a
+			// responder that answers nothing is indistinguishable from a slow
+			// one (bus/bus.go on ErrNoReply), so splitting timeout from
+			// no-responders here would report a difference the transport
+			// cannot actually see.
+			c.metrics.assigned.add(assignUnreachable, 1)
 			c.log.Warn("fabric/sched: assign", "task", t.ID, "worker", cd.w.ID, "err", err)
 			continue
 		}
 		var ack fabricv0.AssignAck
 		if err := proto.Unmarshal(ackb, &ack); err != nil {
+			c.metrics.assigned.add(assignMalformed, 1)
 			c.log.Warn("fabric/sched: assign ack", "task", t.ID, "worker", cd.w.ID, "err", err)
 			continue
 		}
@@ -482,6 +490,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 			// sched, so §4.2's vocabulary reaches here as a string, the same
 			// way wireError writes it.
 			if ack.GetError().GetCode() == "STALE_COORDINATOR" {
+				c.metrics.assigned.add(assignStale, 1)
 				// STALE_COORDINATOR does not. It is a worker asserting, from
 				// the coord_epoch it read out of FABRIC_CELLS, that this
 				// instance has been superseded (Invariant XV) — the strongest
@@ -495,6 +504,10 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 				// (§13.1) asks the KV that question on its own tick.
 				return false, errSuperseded
 			}
+			// After the stale branch, not before it: a superseded coordinator
+			// is one outcome, and counting it as a refusal too would make
+			// fabric_assign_total sum to more than the attempts made.
+			c.metrics.assigned.add(assignRefused, 1)
 			continue
 		}
 
@@ -541,6 +554,7 @@ func (c *Coordinator) assign(ctx context.Context, now, deadline time.Time, t *st
 		if c.pe != nil {
 			c.pe.recordPlacement(bound, t.ID, t, cd, shadow)
 		}
+		c.metrics.assigned.add(assignPlaced, 1)
 		return true, nil
 	}
 	return false, nil

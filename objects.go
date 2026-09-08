@@ -132,10 +132,24 @@ func (f *Fabric) envelope(ctx context.Context, kind fabricv0.Kind, cap string, i
 		// (worker.CallID); on the task lane the task id plays that part.
 		Id:   store.NewID(f.cfg.Now()),
 		Kind: kind, Capability: cap, Payload: payload, PayloadRef: ref,
-		Caller: f.w.ID(),
+		Caller: f.commandCaller(),
 		// §10: the command lane's send half of the propagator. A Do is
 		// synchronous, so the caller's span is still open while the handler
 		// runs on the other node — joining it is the whole point.
 		Trace: telemetry.Inject(ctx),
 	}, nil
+}
+
+// commandCaller identifies the principal that originated a Command. Most
+// Fabrics are workers, where the per-boot worker id is the truthful identity.
+// fabricd's Attach surface deliberately has no worker, however: it is the
+// stable coordinator principal using the Command lane on behalf of its
+// authenticated control surface, not an imaginary worker. Keeping that
+// identity stable also makes command audit/trace consumers distinguish it from
+// a worker restart.
+func (f *Fabric) commandCaller() string {
+	if f.w != nil {
+		return f.w.ID()
+	}
+	return "user:coordinator"
 }

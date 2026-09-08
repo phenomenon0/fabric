@@ -41,15 +41,15 @@ const responseExpiry = 2 * time.Minute
 
 // CredentialTTL bounds the lifetime of every user JWT this authority signs.
 // Re-enrolling renews the signed token in-place (and keeps its user nkey, so a
-// running nats.go client retains its private inbox prefix); a copied old
-// credential is therefore useful for at most this duration. NATS enforces the
+// running nats.go client retains its private inbox prefix). NATS enforces the
 // expiration on existing connections as well as at CONNECT time.
 //
-// This is deliberately a bounded-revocation mechanism, not a claim of
-// immediate revocation: an emergency cut-off still requires withdrawing or
-// rotating the authority/server account. Operators renew and distribute the
-// credential before this window closes.
-const CredentialTTL = 24 * time.Hour
+// This is a bounded-revocation mechanism, not a claim of immediate revocation:
+// an emergency cut-off still requires withdrawing or rotating the
+// authority/server account. Workers do not renew themselves (only fabricd
+// does), so a short window only ever kicks the operator's own machines off;
+// the fleet is owned hardware, so the window is a year. Re-enroll to renew.
+const CredentialTTL = 365 * 24 * time.Hour
 
 // Authority state is a handful of nkey seeds and JWTs. Refuse unexpectedly
 // large files before parsing them so a corrupted or attacker-controlled state

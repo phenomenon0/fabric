@@ -364,6 +364,69 @@ func TestDoNeedsNoCoordinator(t *testing.T) {
 	}
 }
 
+// fabricd builds its HTTP/control surface with Attach: it owns a coordinator
+// and deliberately has no local worker. A Command from that surface must still
+// traverse the command lane (host.resource uses Prefer for precisely this
+// shape), and its envelope must name the coordinator principal rather than
+// dereferencing a nonexistent worker.
+func TestCoordinatorOnlyDoUsesCoordinatorCaller(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b := inproc.New()
+	path := filepath.Join(t.TempDir(), "fabric.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	coordinator, err := fabric.Attach(ctx, fabric.Config{
+		Cell: "home", Store: path, Bus: b, Objects: t.TempDir(),
+		Log: slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+	}, st, nil, 0)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("attach coordinator surface: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = coordinator.Close()
+		_ = st.Close()
+	})
+
+	_, err = b.Subscribe(bus.SubjCmdAt("home", "llamaswap", "host.resource"), "provider", func(m bus.Msg) {
+		var env fabricv0.Envelope
+		if err := proto.Unmarshal(m.Data, &env); err != nil {
+			t.Errorf("decode command envelope: %v", err)
+			return
+		}
+		if got := env.GetCaller(); got != "user:coordinator" {
+			t.Errorf("coordinator command caller = %q, want user:coordinator", got)
+		}
+		// This focused responder echoes the request descriptor and bytes, so the
+		// generic Do decode verifies the complete command round trip without a
+		// worker or scheduler hiding the coordinator-only caller path.
+		reply, err := proto.Marshal(&fabricv0.Complete{
+			Outcome:  &fabricv0.Complete_Result{Result: env.GetPayload()},
+			SchemaFp: env.GetSchemaFp(), TypeName: env.GetTypeName(),
+		})
+		if err != nil {
+			t.Errorf("marshal command reply: %v", err)
+			return
+		}
+		m.Reply(reply)
+	})
+	if err != nil {
+		t.Fatalf("subscribe host.resource: %v", err)
+	}
+
+	in := &fabricv0.ResourceRequest{Operation: fabricv0.ResourceOperation_RESOURCE_OPERATION_SNAPSHOT}
+	out, err := fabric.Do[*fabricv0.ResourceRequest](ctx, coordinator, "host.resource", in, fabric.Prefer("llamaswap"))
+	if err != nil {
+		t.Fatalf("coordinator-only host.resource Do: %v", err)
+	}
+	if out.GetOperation() != in.GetOperation() {
+		t.Fatalf("command response operation = %v, want %v", out.GetOperation(), in.GetOperation())
+	}
+}
+
 // openBusOnly is a node with no Store: no coordinator, no task table, just a
 // worker on the shared bus.
 func openBusOnly(t *testing.T, ctx context.Context, b bus.Bus, node string) *fabric.Fabric {
