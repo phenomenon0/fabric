@@ -33,6 +33,6 @@ check fedora-1    probe.echo   '{}'     node=fedora-1
 check fedora-1    llm.generate "$PONG"  server=fedora1
 check depths-mac  llm.generate "$PONG"  server=lmstudio model=google/gemma-4-e4b
 check llama-swap  llm.generate "$PONG"  server=llama-swap model=qwen3.6
-check openrouter  llm.generate "$PONG"  server=openrouter model=deepseek/deepseek-chat
+check openrouter  llm.generate "$PONG"  server=openrouter model=google/gemini-3.8-flash
 check cerebras    llm.generate "$PONG"  server=cerebras model=qwen-3.8-27b
 exit $fail
