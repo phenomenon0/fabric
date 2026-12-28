@@ -1,0 +1,176 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "display-sessions",
+  "purpose": "DisplaySession documents: capture selector + generation revalidation before start, with stale source/window generations, whole-screen fallback and region bounds invalids.",
+  "vocabulary": {
+    "display-session": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "session_id": "ID of the display session",
+        "principal_id": "requesting principal",
+        "task_id": "durable task identity",
+        "source_binding_id": "binding id of the capture source",
+        "source_capability_ref": "{capability_id, entity_id, generation, capture_selectors[]?}",
+        "capture": "{kind: full_display | window | region, ...}",
+        "bindings": "session binding graph: {binding_id, entity_id, role, required}",
+        "sinks": "sink memberships: {destination_id, sink_binding_id, required}",
+        "known_generations": "authority generations: {entities{}, windows{}, spaces{}}",
+        "required_capture_kind": "optional narrower capture requirement (whole-screen fallback check)",
+        "membership_policy": "all_required | continue_authorized",
+        "state": "prepared | starting | active | stopping | stopped | failed | uncertain"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "ds-valid-mac-window-to-ipad",
+      "kind": "display-session",
+      "expect": "valid",
+      "reason": "Window capture with fresh window/entity generations and a declared sink binding graph",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ds-mac-ipad-1",
+        "principal_id": "principal-7b-1",
+        "task_id": "task-7b-1",
+        "source_binding_id": "bind-mac-source",
+        "source_capability_ref": {"capability_id": "mac.capture", "entity_id": "mac.screen",
+                                  "generation": "mock-g1",
+                                  "capture_selectors": ["full_display", "window", "region"]},
+        "capture": {"kind": "window", "window": {"window_id": "w1", "window_generation": "mock-wg1"}},
+        "bindings": [
+          {"binding_id": "bind-mac-source", "entity_id": "mac.screen", "role": "source", "required": true},
+          {"binding_id": "bind-ipad-sink", "entity_id": "ipad.panel", "role": "sink", "required": true}
+        ],
+        "sinks": [
+          {"destination_id": "ipad-branch", "sink_binding_id": "bind-ipad-sink", "required": true}
+        ],
+        "known_generations": {"entities": {"mac.screen": "mock-g1"}, "windows": {"w1": "mock-wg1"}, "spaces": {}},
+        "required_capture_kind": "window",
+        "membership_policy": "continue_authorized",
+        "state": "active"
+      }
+    },
+    {
+      "fixture_id": "ds-invalid-stale-source-generation",
+      "kind": "display-session",
+      "expect": "invalid",
+      "reason": "Full-display capture references an entity generation the registry has replaced; stale sources fail before start (CT02/CT18)",
+      "reason_code": "stale-source-generation",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ds-stale-source-1",
+        "principal_id": "principal-7b-1",
+        "task_id": "task-7b-1",
+        "source_binding_id": "bind-mac-source",
+        "source_capability_ref": {"capability_id": "mac.capture", "entity_id": "mac.screen",
+                                  "generation": "mock-g1",
+                                  "capture_selectors": ["full_display", "window", "region"]},
+        "capture": {"kind": "full_display", "display_entity_id": "mac.screen"},
+        "bindings": [
+          {"binding_id": "bind-mac-source", "entity_id": "mac.screen", "role": "source", "required": true},
+          {"binding_id": "bind-ipad-sink", "entity_id": "ipad.panel", "role": "sink", "required": true}
+        ],
+        "sinks": [
+          {"destination_id": "ipad-branch", "sink_binding_id": "bind-ipad-sink", "required": true}
+        ],
+        "known_generations": {"entities": {"mac.screen": "mock-g2"}, "windows": {}, "spaces": {}},
+        "membership_policy": "continue_authorized",
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "ds-invalid-reused-window-generation",
+      "kind": "display-session",
+      "expect": "invalid",
+      "reason": "Window-ID reuse with an old window generation must not be accepted as the same window (CT18)",
+      "reason_code": "stale-window-generation",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ds-reused-window-1",
+        "principal_id": "principal-7b-1",
+        "task_id": "task-7b-1",
+        "source_binding_id": "bind-mac-source",
+        "source_capability_ref": {"capability_id": "mac.capture", "entity_id": "mac.screen",
+                                  "generation": "mock-g1",
+                                  "capture_selectors": ["full_display", "window", "region"]},
+        "capture": {"kind": "window", "window": {"window_id": "w1", "window_generation": "mock-wg1"}},
+        "bindings": [
+          {"binding_id": "bind-mac-source", "entity_id": "mac.screen", "role": "source", "required": true},
+          {"binding_id": "bind-ipad-sink", "entity_id": "ipad.panel", "role": "sink", "required": true}
+        ],
+        "sinks": [
+          {"destination_id": "ipad-branch", "sink_binding_id": "bind-ipad-sink", "required": true}
+        ],
+        "known_generations": {"entities": {"mac.screen": "mock-g1"}, "windows": {"w1": "mock-wg2"}, "spaces": {}},
+        "membership_policy": "continue_authorized",
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "ds-invalid-whole-screen-fallback",
+      "kind": "display-session",
+      "expect": "invalid",
+      "reason": "A session required to capture a window must not silently fall back to whole-display capture (CT18)",
+      "reason_code": "whole-screen-fallback",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ds-fallback-1",
+        "principal_id": "principal-7b-1",
+        "task_id": "task-7b-1",
+        "source_binding_id": "bind-mac-source",
+        "source_capability_ref": {"capability_id": "mac.capture", "entity_id": "mac.screen",
+                                  "generation": "mock-g1",
+                                  "capture_selectors": ["full_display", "window", "region"]},
+        "capture": {"kind": "full_display", "display_entity_id": "mac.screen"},
+        "bindings": [
+          {"binding_id": "bind-mac-source", "entity_id": "mac.screen", "role": "source", "required": true},
+          {"binding_id": "bind-ipad-sink", "entity_id": "ipad.panel", "role": "sink", "required": true}
+        ],
+        "sinks": [
+          {"destination_id": "ipad-branch", "sink_binding_id": "bind-ipad-sink", "required": true}
+        ],
+        "known_generations": {"entities": {"mac.screen": "mock-g1"}, "windows": {}, "spaces": {}},
+        "required_capture_kind": "window",
+        "membership_policy": "continue_authorized",
+        "state": "prepared"
+      }
+    },
+    {
+      "fixture_id": "ds-invalid-region-out-of-bounds",
+      "kind": "display-session",
+      "expect": "invalid",
+      "reason": "Capture region must be positive-sized and lie inside its declared coordinate space (CT18)",
+      "reason_code": "region-invalid",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "session_id": "ds-region-oob-1",
+        "principal_id": "principal-7b-1",
+        "task_id": "task-7b-1",
+        "source_binding_id": "bind-omen-source",
+        "source_capability_ref": {"capability_id": "omen.capture", "entity_id": "omen.screen",
+                                  "generation": "mock-g1",
+                                  "capture_selectors": ["full_display", "window", "region"]},
+        "capture": {"kind": "region", "region": {"space_id": "omen.desktop", "generation": "mock-g1",
+                                                 "x_px": 40, "y_px": 20, "width_px": 2500, "height_px": 480}},
+        "bindings": [
+          {"binding_id": "bind-omen-source", "entity_id": "omen.screen", "role": "source", "required": true},
+          {"binding_id": "bind-tv-sink", "entity_id": "living-room-tv.panel", "role": "sink", "required": true}
+        ],
+        "sinks": [
+          {"destination_id": "tv-branch", "sink_binding_id": "bind-tv-sink", "required": true}
+        ],
+        "known_generations": {"entities": {"omen.screen": "mock-g1"}, "windows": {},
+                              "spaces": {"omen.desktop": {"generation": "mock-g1", "width_px": 1920, "height_px": 1080}}},
+        "membership_policy": "all_required",
+        "state": "prepared"
+      }
+    }
+  ]
+}

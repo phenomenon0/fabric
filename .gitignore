@@ -1,0 +1,19 @@
+BLUEPRINT.html
+*.db
+*.db-wal
+*.db-shm
+/bin/
+/fabricd
+/fabric-worker
+/fabric
+/dist/
+/.deps/
+/go.work
+/go.work.sum
+
+# Agent working notes: the plan/state a remediation loop keeps while it runs.
+# The result is the commits and the gate, not the scratchpad.
+/tasks/
+/.phase5-recon/
+*.pyc
+/scripts/__pycache__/

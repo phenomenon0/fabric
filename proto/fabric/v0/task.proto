@@ -1,0 +1,258 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "fabric/v0/envelope.proto";
+import "fabric/v0/worker.proto";
+import "google/protobuf/go_features.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
+
+message Assign {
+  string task_id = 1;
+  uint64 epoch = 2;
+  // The end of the grant on the COORDINATOR's clock. It is written for the
+  // coordinator's own bookkeeping and for operators and logs — §5.3's reaper
+  // compares the tasks.lease_until column, not this field, and no worker reads
+  // it. The worker's deadline is lease_ms below, measured locally.
+  google.protobuf.Timestamp lease_until = 3;
+  Envelope task = 4;
+  Resources reserve = 5;
+  uint64 coord_epoch = 6;  // Invariant XV: coordinator authority is epoch-fenced
+  // The attrs of the capability INSTANCE placement chose (§8's CapOf). A worker
+  // may advertise one name many times — adapters/llamaswap publishes one
+  // llm.generate per model — and `reserve` above is that instance's
+  // requires_json. Without the attrs travelling with it the handler had no way
+  // to know which instance was priced, so it re-decided from the request body
+  // and could run 30 GiB of weights against a 4 GiB reservation (Invariant XI).
+  map<string, string> cap_attrs = 7;
+  // How long the grant lasts, as a DURATION from the moment the worker receives
+  // it. lease_until above is the same grant as an instant on the coordinator's
+  // clock, and it is the coordinator's own bookkeeping (it is what §5.3's
+  // reaper compares against); a worker must not measure its own deadline with
+  // it, because the two ends of that subtraction are read from two machines'
+  // clocks. On this fleet the Pi read ~4.6 days behind omen for every run
+  // until it was given a reachable time source, which turned a 30 s grant
+  // into a 4.6-day one there and disabled the worker-side expiry entirely —
+  // and a node whose clock ran that far *ahead* would abort every attempt on
+  // its first renew tick. The renew path already re-dates the
+  // deadline as now+ttl on one clock (§8.3); this makes the first grant do the
+  // same.
+  uint64 lease_ms = 8;
+  // The rest of the capability contract placement selected. The worker checks
+  // these against the exact advertised instance before accepting the grant;
+  // otherwise a provider update between Submit and placement could silently
+  // change retry, timeout, or reply semantics.
+  bytes reply_fp = 9;
+  string request_type = 10;
+  string reply_type = 11;
+  uint32 capability_timeout_ms = 12;
+  // Fingerprint of the complete non-instance Capability contract (attrs and
+  // requires excluded). It closes the re-registration gap between placement
+  // selecting an instance and the worker accepting its grant.
+  bytes contract_fp = 13;
+  // The parent run claim copied from the durable task row. Worker-originated
+  // delegated child requests carry it beside task_id/epoch/worker_id so a
+  // handler cannot use a sibling attempt's visible lease tuple.
+  string run_token = 14;
+  // The advert generation (the chosen worker advert's boot_id) placement
+  // observed and granted against. The worker records it on the attempt and
+  // rechecks its own current generation at the send boundary, so a worker that
+  // rebooted into a newer boot cannot act under a stale placement grant
+  // (analogous to the registry Verify recheck on the gateway side). Empty on
+  // Assigns from pre-generation coordinators; a worker treats an empty value
+  // as no fence.
+  string worker_generation = 15;
+}
+
+message AssignAck {
+  string task_id = 1;
+  uint64 epoch = 2;
+  bool accepted = 3;  // the ACK is the reservation (Invariant II)
+  string reason = 4;  // human text only; never the branch key
+  Resources free = 5;
+  // A refusal MUST set error.code — STALE_COORDINATOR (Invariant XV, a lower
+  // coord_epoch), ADMISSION_REJECTED (the worker's own ledger says no) or
+  // SCHEMA_MISMATCH — so the coordinator branches on a code rather than
+  // string-matching `reason`. Invariant VIII holds on the reservation path too.
+  Error error = 6;
+}
+
+// Cancel is coordinator-originated, so it carries coord_epoch for the same
+// reason Assign does (§13.1 item 2: the fence lifted one level). A worker
+// refuses a lower coord_epoch with STALE_COORDINATOR and an epoch that is not
+// the attempt it is running with LEASE_LOST.
+message Cancel {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string reason = 3;
+  uint64 coord_epoch = 4;
+}
+
+// Start is the fenced leased -> running transition (§5.3). It is distinct from
+// AssignAck: the ACK is the reservation and happens before LEASE assigns the
+// epoch; Start is sent when the handler actually begins.
+message Start {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+}
+
+message LeaseRef {
+  string task_id = 1;
+  uint64 epoch = 2;
+}
+
+// Renew is per worker, not per task (§5.3): every 10 s a worker sends ONE Renew
+// covering every lease it holds, and the coordinator runs the fenced UPDATE once
+// per lease inside a single BEGIN IMMEDIATE — one fsync per worker per tick
+// instead of one per running task, which is what caps a ledger at ~20k running
+// tasks. Field numbers 1 and 2 changed meaning here; that is the wire break the
+// owner authorised between phase 0 and phase 1, before anything shipped.
+message Renew {
+  string worker_id = 1;
+  repeated LeaseRef leases = 2;
+}
+
+// RenewAck names the leases whose UPDATE hit 0 rows. The reply has to exist
+// because "0 rows" is per lease: the worker cancels exactly those attempts'
+// contexts now (Temporal's rule that the token is checked on heartbeat) and
+// carries on with the rest.
+message RenewAck {
+  repeated string lost = 1;
+}
+
+message Complete {
+  string task_id = 1;
+  uint64 epoch = 2;
+  oneof outcome {
+    bytes result = 3;      // <= 64 KiB inline (Invariant III)
+    string result_ref = 4; // cowrie multihash when spilled
+    Error error = 5;
+  }
+  // EXPLICIT presence: unset means "this adapter does not report cost", which
+  // §8.5's correction of the queue's spent_micro must skip, not read as free.
+  // Under the file's IMPLICIT default a metered adapter that forgot the field
+  // would bill zero and BUDGET_EXCEEDED would never fire.
+  int64 cost_micro = 6 [features.field_presence = EXPLICIT];
+  // The completion path is fenced on {task_id, lease_epoch, worker_id}, not on
+  // the epoch alone: lease_epoch is a small integer that is 1 for every task on
+  // its first attempt, so a worker that mixes up two task ids — or a foreign
+  // worker that guesses one — would otherwise commit another worker's task with
+  // a fence that reads clean. Start and Renew already carry it; §5.3's COMMIT,
+  // FAIL and PROGRESS predicates read it too, which is also what Invariant XIV's
+  // principal binding (§9.4) needs on this path.
+  string worker_id = 7;
+  // The schema of the success outcome. The coordinator checks it against the
+  // task row before committing, and a Command caller checks it before decode.
+  bytes schema_fp = 8;
+  string type_name = 9;
+}
+
+message Progress {
+  string task_id = 1;
+  uint64 epoch = 2;
+  float fraction = 3;
+  string note = 4;
+  string worker_id = 5;  // fenced on {task_id, epoch, worker_id} like Complete
+}
+
+// RunAppend is §17 row 5's journal write (NORTHSTAR.md, single truth): the
+// fenced worker→coordinator statement an agentd runtime on the fabric uses to
+// append one of its run's semantic events to the task's ledger. It is fenced
+// on {task_id, lease_epoch, worker_id} like Start/Progress/Complete. The event
+// rides task_events.payload_json verbatim (type is the open TEXT column; the
+// payload is opaque JSON) and dedupe_key carries agentd's per-run key
+// (llm:<step>, tool:<step>:<id>, approval:<requestID>) so a resume at a new
+// epoch — a new attempt — replays and dedupes the rows the predecessor wrote.
+message RunAppend {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+  string type = 4;
+  string payload = 5;    // JSON, as agentd journals it; opaque to the ledger
+  string dedupe_key = 6; // "" = no dedupe; otherwise one row per (task, key)
+}
+
+// RunRead is §17 row 5's journal read: the worker running a task asks for that
+// task's journal rows after a seq — the replay a resume reads to skip what the
+// previous attempt already did. The reply is a dedicated message (like
+// RenewAck), because the rows are data, not "it landed": the coordinator
+// always answers RunReadReply, with the error inside when the read failed.
+//
+// It carries the same {task_id, lease_epoch, worker_id} triple as every other
+// worker→coordinator op (§9.4). A read mutates nothing, but a journal holds
+// block reasons, tool arguments and whole run transcripts, so who may read one
+// is as much an authorization question as who may write one — and unlike the
+// mutating ops there is no fenced statement here to answer it. The coordinator
+// checks the triple itself: a worker reads only a task it currently holds.
+message RunRead {
+  string task_id = 1;
+  uint64 after_seq = 2;
+  uint64 epoch = 3;
+  string worker_id = 4;
+  // Zero asks for the server default. Implementations clamp larger values so
+  // one request can never materialize an unbounded transcript.
+  uint32 limit = 5;
+}
+
+message RunReadReply {
+  string events_json = 1; // JSON array of {seq, ts_ms, type, payload} rows
+  string error = 2;       // protojson of fabricv0.Error; empty = ok
+  string task_state = 3;  // the task row's coordination state, for the run projection
+  string block_reason = 4;
+  uint64 next_seq = 5;    // last returned seq, or after_seq when empty
+  bool has_more = 6;
+}
+
+// Block is §14's approval gate at handler level: the fenced worker→coordinator
+// statement a handler uses to park its own task when it discovers mid-run that
+// *this* call needs a human (a capability whose risk depends on its arguments —
+// hermes-agent's DANGEROUS_PATTERNS for tool.bash, agentd's needs_review for an
+// interrupted non-idempotent tool). It is fenced on {task_id, lease_epoch,
+// worker_id} like Start/Progress/Complete, because parking a task is taking it
+// out of the running set and only its lease holder may.
+//
+// §14's gate at Submit reads the advert's declared Risk and SideEffect and so
+// can only judge a capability; this judges a call. The two write the same
+// BLOCKED row and the same "approval-req:<task>:<attempt>" key, so one Resume
+// answers either.
+message Block {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+  string reason = 4;  // becomes tasks.block_reason; what the human is shown
+}
+
+// Delegate is the one scoped worker->coordinator child-task lane. The parent
+// attempt proves itself with the same fence as every task op plus its durable
+// run claim; capability is authorized against that parent's advertised
+// Capability.delegates policy. semantic_key is chosen by the handler and is
+// combined with parent identity by the coordinator for durable dedupe.
+message Delegate {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string worker_id = 3;
+  string run_token = 4;
+  string capability = 5;
+  bytes request = 6;
+  string semantic_key = 7;
+  // attrs constrain the delegated capability exactly as Submit attrs do. In
+  // particular, model selects the advertised model instance rather than
+  // leaving a child task to bind to an arbitrary provider of the same name.
+  map<string, string> attrs = 8;
+}
+
+// DelegateReply is a bounded poll response. A parent context cancellation
+// stops the polling worker only; the child task row already created by a prior
+// request remains durable and the same request on resume returns that row.
+message DelegateReply {
+  string child_task_id = 1;
+  bool done = 2;
+  bytes result = 3;
+  string result_ref = 4;
+  Error error = 5;
+}

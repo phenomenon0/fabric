@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fabric-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    env:
+      GOPRIVATE: github.com/phenomenon0/agentd
+      GONOSUMDB: github.com/phenomenon0/agentd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.25.13'
+          cache: true
+      - name: Verify toolchain floor
+        run: |
+          test "$(go env GOVERSION | awk '{print $1}')" = go1.25.13
+      - name: Install pinned proto tools
+        run: |
+          go install github.com/bufbuild/buf/cmd/buf@v1.72.0
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Download module graph
+        env:
+          # Scoped to this fetch step: repository tests and build scripts never
+          # receive the optional private-repository credential.
+          FABRIC_GITHUB_TOKEN: ${{ secrets.FABRIC_GITHUB_TOKEN }}
+        run: |
+          if [ -n "$FABRIC_GITHUB_TOKEN" ]; then
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="url.https://x-access-token:${FABRIC_GITHUB_TOKEN}@github.com/.insteadOf"
+            export GIT_CONFIG_VALUE_0="https://github.com/"
+          fi
+          go mod download
+      - name: Formatting, tidy, vet, race, live vet, and proto drift
+        run: make check
+      - name: Clean module-only build
+        run: make clean-build

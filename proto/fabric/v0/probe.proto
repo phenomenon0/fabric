@@ -1,0 +1,36 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "google/protobuf/go_features.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
+
+// The request/reply pair of `probe.echo`, the fabric's permanent smoke
+// capability: the one thing every node can serve, whatever hardware it has.
+//
+// It lives in the frozen v0 module for the same reason llm.proto does — the
+// capability is one contract and the caller must not have to import a node's
+// adapter package to speak to it (Invariant VI) — and it is permanent rather
+// than a test fixture because the questions it answers are the fabric's own:
+// is this node placeable, how long does a round trip to it take, and does
+// §8's filter still spread work across machines that share no capability
+// beyond a CPU. A heterogeneous fleet has no other capability in common.
+
+message ProbeRequest {
+  string text = 1;
+  // sleep_ms is how long the handler occupies its reservation. It is the
+  // knob that makes the capability a scheduling probe rather than a ping:
+  // §8.3's ledger is only observable while something is holding it, so a
+  // test of concurrency, of a lease, or of a reap needs work that lasts.
+  uint32 sleep_ms = 2;
+}
+
+message ProbeReply {
+  string text = 1;   // echoed verbatim
+  string node = 2;    // the node that ran it, as it names itself in its advert
+  string arch = 3;    // GOOS/GOARCH of the worker binary
+  uint32 took_ms = 4; // wall time inside the handler
+}

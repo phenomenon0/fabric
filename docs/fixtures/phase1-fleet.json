@@ -1,0 +1,139 @@
+{
+  "fixture_schema": "fabric.phase1-acceptance/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "purpose": "Static acceptance projections, not deployable manifests or installed capability claims",
+  "generation": "mock-g1",
+  "entities": [
+    {"entity_id":"omen","metadata":{"os":"Fedora","vendor":"mock-vendor-A"}},
+    {"entity_id":"omen.screen","relationships":[{"relation":"hosted_by","object_entity_id":"omen"}]},
+    {"entity_id":"tv.gateway"},
+    {"entity_id":"living-room-tv.panel","relationships":[{"relation":"served_via","object_entity_id":"tv.gateway"}]},
+    {"entity_id":"mac","metadata":{"os":"macOS","vendor":"mock-vendor-B"}},
+    {"entity_id":"mac.screen","relationships":[{"relation":"hosted_by","object_entity_id":"mac"}]},
+    {"entity_id":"mac.panel","relationships":[{"relation":"hosted_by","object_entity_id":"mac"}]},
+    {"entity_id":"ipad","metadata":{"os":"iOS","vendor":"mock-vendor-B"}},
+    {"entity_id":"ipad.panel","relationships":[{"relation":"hosted_by","object_entity_id":"ipad"}]},
+    {"entity_id":"fedora.panel","relationships":[{"relation":"hosted_by","object_entity_id":"omen"}]},
+    {"entity_id":"audio-host"},
+    {"entity_id":"mic-A","relationships":[{"relation":"attached_to","object_entity_id":"audio-host"}]},
+    {"entity_id":"mic-B","relationships":[{"relation":"attached_to","object_entity_id":"audio-host"}]},
+    {"entity_id":"mic-C","relationships":[{"relation":"attached_to","object_entity_id":"audio-host"}]},
+    {"entity_id":"node-x","metadata":{"vendor":"mock-vendor-A"}},
+    {"entity_id":"node-x.cam","relationships":[{"relation":"hosted_by","object_entity_id":"node-x"}]},
+    {"entity_id":"node-x.panel","relationships":[{"relation":"hosted_by","object_entity_id":"node-x"}]},
+    {"entity_id":"node-y","metadata":{"vendor":"mock-vendor-B"}},
+    {"entity_id":"headless-host"},
+    {"entity_id":"host-z"},
+    {"entity_id":"gateway-host"},
+    {"entity_id":"gateway-q","relationships":[{"relation":"hosted_by","object_entity_id":"gateway-host"}]},
+    {"entity_id":"usb-mic","relationships":[{"relation":"attached_to","object_entity_id":"host-z"},{"relation":"served_via","object_entity_id":"gateway-q"}]},
+    {"entity_id":"vnc.source"},
+    {"entity_id":"vnc.sink"}
+  ],
+  "capability_projections": [
+    {"capability_id":"omen.capture","entity_id":"omen.screen","type":"display-output","roles":["capture_source"],"transports":[{"protocol":"wayland_capture_export","direction":"send","profile":"mock-v1"}]},
+    {"capability_id":"tv.receive","entity_id":"living-room-tv.panel","type":"display-output","roles":["render_sink"],"transports":[{"protocol":"cast","direction":"receive","profile":"mock-v1"},{"protocol":"airplay","direction":"receive","profile":"mock-v1"}]},
+    {"capability_id":"mac.capture","entity_id":"mac.screen","type":"display-output","roles":["capture_source"],"transports":[{"protocol":"airplay","direction":"send","profile":"mock-v1"},{"protocol":"cast","direction":"send","profile":"mock-v1"},{"protocol":"miracast","direction":"send","profile":"mock-v1"}]},
+    {"capability_id":"mac.receive","entity_id":"mac.panel","type":"display-output","roles":["render_sink"],"transports":[{"protocol":"airplay","direction":"receive","profile":"mock-v1"}]},
+    {"capability_id":"ipad.receive","entity_id":"ipad.panel","type":"display-output","roles":["render_sink"],"transports":[{"protocol":"airplay","direction":"receive","profile":"mock-v1"}]},
+    {"capability_id":"fedora.receive","entity_id":"fedora.panel","type":"display-output","roles":["render_sink"],"transports":[{"protocol":"cast","direction":"receive","profile":"mock-v1"},{"protocol":"miracast","direction":"receive","profile":"mock-v1"}]},
+    {"capability_id":"mic-A.stream","entity_id":"mic-A","type":"mic-stream","capture_mode":"exclusive","distribution_mode":"fanout"},
+    {"capability_id":"mic-B.stream","entity_id":"mic-B","type":"mic-stream","capture_mode":"exclusive","distribution_mode":"fanout"},
+    {"capability_id":"mic-C.stream","entity_id":"mic-C","type":"mic-stream","capture_mode":"exclusive","distribution_mode":"fanout"},
+    {"capability_id":"node-x.camera","entity_id":"node-x.cam","type":"cam-stream","capture_mode":"exclusive","distribution_mode":"fanout"},
+    {"capability_id":"node-x.compute","entity_id":"node-x","type":"edge-compute-on-node","runtime_id":"mock-infer-v1","model_id":"mock-model-v1","memory_bytes":268435456,"scheduling_modes":["reserved"],"qos_profile":"mock-unmeasured"},
+    {"capability_id":"node-x.render","entity_id":"node-x.panel","type":"display-output","roles":["render_sink"],"transports":[]},
+    {"capability_id":"node-x.broadcast","entity_id":"node-x","type":"broadcast-output","route_profiles":["mock-derived-result-to-airplay"],"max_destinations":2},
+    {"capability_id":"headless.compute","entity_id":"headless-host","type":"edge-compute-on-node","runtime_id":"mock-runtime-v1","scheduling_modes":["reserved"]},
+    {"capability_id":"usb-mic.stream","entity_id":"usb-mic","type":"mic-stream","capture_mode":"exclusive","distribution_mode":"fanout"},
+    {"capability_id":"node-y.compute","entity_id":"node-y","type":"edge-compute-on-node","runtime_id":"mock-enforced-slice-v1","scheduling_modes":["reserved","time_sliced"],"quantum_ms":20,"max_concurrent_jobs":2},
+    {"capability_id":"vnc.send","entity_id":"vnc.source","type":"display-output","roles":["capture_source"],"transports":[{"protocol":"vnc","direction":"send","profile":"mock-v1"}]},
+    {"capability_id":"vnc.receive","entity_id":"vnc.sink","type":"display-output","roles":["render_sink"],"transports":[{"protocol":"vnc","direction":"receive","profile":"mock-v1"}]}
+  ],
+  "bridge_projections": [
+    {"profile_id":"mock-wayland-to-cast","enforcer_entity_id":"omen","input_protocol":"wayland_capture_export","output_protocol":"cast","evidence":"mock-only"},
+    {"profile_id":"mock-cast-to-airplay","enforcer_entity_id":"omen","input_protocol":"cast","output_protocol":"airplay","evidence":"mock-only"},
+    {"profile_id":"mock-derived-result-to-airplay","enforcer_entity_id":"node-x","input_media":"inference_result","output_protocol":"airplay","evidence":"mock-only"}
+  ],
+  "cases": [
+    {
+      "id":"EX01","journey":"7B","name":"omen Wayland region to living-room TV",
+      "capability_ids":["omen.capture","tv.receive"],"execution_host_id":"omen",
+      "capture":{"kind":"region","region":{"space_id":"omen.desktop","generation":"mock-g1","x_px":40,"y_px":20,"width_px":640,"height_px":480}},
+      "bridge_profile_ids":["mock-wayland-to-cast"],
+      "required_rights":[{"entity_id":"omen.screen","operations":["capture","raw_export"]},{"entity_id":"omen","operations":["relay"]},{"entity_id":"living-room-tv.panel","operations":["render"]}],
+      "expect":{"admission":"accept-if-all-mock-preconditions","negatives":["absent-capture-consent","absent-bridge","unsupported-tv-protocol","stale-coordinate-generation"],"freeze_tests":["CT10","CT17","CT18"]}
+    },
+    {
+      "id":"EX02","journey":"7B","name":"Mac full display to TV",
+      "capability_ids":["mac.capture","tv.receive"],"execution_host_id":"mac","capture":{"kind":"full_display","display_entity_id":"mac.screen"},"protocol":"airplay",
+      "required_rights":[{"entity_id":"mac.screen","operations":["capture","raw_export"]},{"entity_id":"living-room-tv.panel","operations":["render"]}],
+      "expect":{"admission":"accept-if-all-mock-preconditions","negatives":["protocol-version-mismatch","missing-sink-grant"],"freeze_tests":["CT04","CT17"]}
+    },
+    {
+      "id":"EX03","journey":"7B","name":"Mac window to iPad receiver",
+      "capability_ids":["mac.capture","ipad.receive"],"execution_host_id":"mac","capture":{"kind":"window","window_id":"w1","window_generation":"mock-wg1"},"protocol":"airplay",
+      "required_rights":[{"entity_id":"mac.screen","operations":["capture","raw_export"]},{"entity_id":"ipad.panel","operations":["render"]}],
+      "expect":{"admission":"accept-if-all-mock-preconditions","negatives":["absent-ipad-receiver","reused-window-id","unauthorized-fullscreen-fallback"],"freeze_tests":["CT17","CT18"]}
+    },
+    {
+      "id":"EX04","journey":"7B","name":"Mac as AirPlay target through explicit bridge",
+      "capability_ids":["omen.capture","mac.receive"],"execution_host_id":"omen","bridge_profile_ids":["mock-wayland-to-cast","mock-cast-to-airplay"],
+      "required_rights":[{"entity_id":"omen.screen","operations":["capture","raw_export"]},{"entity_id":"omen","operations":["relay"]},{"entity_id":"mac.panel","operations":["render"]}],
+      "expect":{"admission":"accept-if-all-mock-preconditions","negatives":["absent-airplay-receiver","absent-bridge-grant","assumed-protocol-conversion"],"freeze_tests":["CT10","CT17"]}
+    },
+    {
+      "id":"EX05","journey":"7B","name":"Fedora as Cast or Miracast sink",
+      "capability_ids":["mac.capture","fedora.receive"],"execution_host_id":"mac","protocol_variants":["cast","miracast"],
+      "required_rights":[{"entity_id":"mac.screen","operations":["capture","raw_export"]},{"entity_id":"fedora.panel","operations":["render"]}],
+      "expect":{"admission":"accept-matching-protocol-variant-only","negatives":["cast-to-miracast-without-bridge","absent-native-receiver"],"freeze_tests":["CT17"]}
+    },
+    {
+      "id":"EX06","journey":"7B","name":"Mac to TV and iPad broadcast",
+      "capability_ids":["mac.capture","tv.receive","ipad.receive"],"execution_host_id":"mac","protocol":"airplay","membership_policy":"continue_authorized",
+      "destinations":[{"destination_id":"tv-branch","entity_id":"living-room-tv.panel","required":true},{"destination_id":"ipad-branch","entity_id":"ipad.panel","required":false}],
+      "required_rights":[{"entity_id":"mac.screen","operations":["capture","raw_export"]},{"entity_id":"living-room-tv.panel","operations":["render"]},{"entity_id":"ipad.panel","operations":["render"]}],
+      "expect":{"admission":"accept-if-all-required-mock-preconditions","source_revocation":"stop-all-branches","ipad_revocation":"stop-ipad-continue-tv","required_sink_failure_all_required_variant":"stop-remaining-branches","negatives":["copy-tv-observation-to-ipad","revoked-ipad-route-rejoin","partial-required-acquisition"],"freeze_tests":["CT10","CT20","CT21","CT23","CT26"]}
+    },
+    {
+      "id":"EX07","journey":"7A-inputs","name":"Independent mic A B C with B fanout",
+      "capability_ids":["mic-A.stream","mic-B.stream","mic-C.stream"],"selected_source_entity_id":"mic-B","capture_mode":"exclusive",
+      "consumers":[{"consumer_id":"job-transcribe","purpose":"infer"},{"consumer_id":"job-meter","purpose":"view"}],
+      "required_rights":[{"entity_id":"mic-B","operations":["capture","consume"]}],"forbidden_implicit_rights":["persist","raw_export"],
+      "expect":{"admission":"accept-authorized-B-fanout","negatives":["A-or-C-substitution","second-B-capture","unauthorized-third-consumer","record-with-consume-grant"],"freeze_tests":["CT05","CT13","CT25"]}
+    },
+    {
+      "id":"EX08","journey":"7A","name":"Source-local camera inference with local render and derived broadcast",
+      "capability_ids":["node-x.camera","node-x.compute","node-x.render","node-x.broadcast","tv.receive","ipad.receive"],
+      "locality":{"kind":"source_host","source_binding_id":"camera","relationship_generation":"mock-g1"},"execution_host_id":"node-x","source_entity_id":"node-x.cam","runtime_id":"mock-infer-v1","model_id":"mock-model-v1","bridge_profile_ids":["mock-derived-result-to-airplay"],
+      "bindings":[{"binding_id":"camera","entity_id":"node-x.cam","role":"source"},{"binding_id":"infer","entity_id":"node-x","role":"compute","upstream_binding_ids":["camera"]},{"binding_id":"local-render","entity_id":"node-x.panel","role":"sink","upstream_binding_ids":["infer"]},{"binding_id":"tv-render","entity_id":"living-room-tv.panel","role":"sink","upstream_binding_ids":["infer"]},{"binding_id":"ipad-render","entity_id":"ipad.panel","role":"sink","upstream_binding_ids":["infer"]}],
+      "required_rights":[{"entity_id":"node-x.cam","operations":["capture","consume"]},{"entity_id":"node-x","operations":["execute","derived_export","relay"]},{"entity_id":"node-x.panel","operations":["render"]},{"entity_id":"living-room-tv.panel","operations":["render"]},{"entity_id":"ipad.panel","operations":["render"]}],"forbidden_implicit_rights":["raw_export","persist"],
+      "expect":{"admission":"accept-source-local-mock-runtime","negatives":["execute-on-omen","absent-model","undeclared-mic-access","raw-feed-export","partial-camera-lease","inference-crash-resource-reuse-without-reconciliation"],"freeze_tests":["CT05","CT10","CT14","CT15","CT23","CT26"]}
+    },
+    {
+      "id":"EX09","journey":"uniform-entities","name":"Headless compute host",
+      "capability_ids":["headless.compute"],"execution_host_id":"headless-host","locality":{"kind":"any_compatible"},
+      "required_rights":[{"entity_id":"headless-host","operations":["execute"]}],
+      "expect":{"admission":"accept-compute-only","negatives":["requested-absent-display","class-based-headless-rejection"],"freeze_tests":["CT03","CT15"]}
+    },
+    {
+      "id":"EX10","journey":"uniform-entities","name":"Gateway-served mic whose attachment host differs from gateway host",
+      "capability_ids":["usb-mic.stream"],"source_entity_id":"usb-mic","attached_host_id":"host-z","gateway_entity_id":"gateway-q","gateway_execution_host_id":"gateway-host",
+      "required_rights":[{"entity_id":"usb-mic","operations":["capture","consume"]}],
+      "expect":{"admission":"accept-nonlocal-authorized-stream-without-mic-compute","source_local_execution_host":"host-z","negatives":["assume-mic-runs-worker","source-local-inference-on-gateway-host","route-reuse-as-physical-identity"],"freeze_tests":["CT02","CT03","CT14"]}
+    },
+    {
+      "id":"EX11","journey":"uniform-entities","name":"Second vendor with supported compute slices",
+      "capability_ids":["node-y.compute"],"execution_host_id":"node-y","allocation":{"mode":"time_sliced","quantum_ms":20},
+      "required_rights":[{"entity_id":"node-y","operations":["execute"]}],
+      "expect":{"admission":"accept-only-enforced-runtime-profile","negatives":["nonpreemptible-time-slice","oversubscribed-capacity","invent-display-capability"],"freeze_tests":["CT03","CT16"]}
+    },
+    {
+      "id":"EX12","journey":"7B","name":"VNC server screen to VNC client renderer",
+      "capability_ids":["vnc.send","vnc.receive"],"protocol":"vnc","capture":{"kind":"window","window_id":"vnc-w1","window_generation":"mock-wg1"},
+      "required_rights":[{"entity_id":"vnc.source","operations":["capture","raw_export"]},{"entity_id":"vnc.sink","operations":["render"]}],"forbidden_implicit_rights":["control"],
+      "expect":{"admission":"accept-advertised-window-capture-only","negatives":["render-grant-input-injection","unsupported-window-capture","whole-screen-fallback"],"freeze_tests":["CT04","CT17","CT18"]}
+    }
+  ]
+}

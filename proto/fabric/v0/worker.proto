@@ -1,0 +1,86 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "google/protobuf/go_features.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
+
+// Resources is one int64 map, never floats (BLUEPRINT §4.1).
+// Well-known keys: cpu_milli, ram_bytes, gpu_milli, vram_bytes, disk_bytes.
+// Anything else is a custom unit ("window.level10000", "radio.ibss").
+message Resources {
+  map<string, int64> units = 1;
+}
+
+// Cost is what a metered capability charges, in micro-USD (BLUEPRINT §8.5).
+message Cost {
+  int64 per_call_micro = 1;
+  int64 per_unit_micro = 2;
+  string unit = 3;
+}
+
+message Capability {
+  string name = 1;
+  map<string, string> attrs = 2;  // model, loaded, ctx, quant, server, hwaccel ...
+  Resources requires = 3;
+  bool idempotent = 4;
+  string risk = 5;
+  string side_effect = 6;
+  uint32 timeout_ms = 7;
+  // blake3-256 over the request type's transitive import closure — the
+  // normative definition is internal/fp/fp.go, described in BLUEPRINT §10.
+  // Not a hash of the one file: it is the sorted, length-prefixed closure,
+  // with google/protobuf/* entering by path only and the Go-codegen
+  // api_level (and its go_features.proto import) excluded.
+  bytes request_fp = 8;
+  bytes reply_fp = 9;
+  Cost cost = 10;  // absent = free
+  // Full names accompany the fingerprints so a refusal can identify the two
+  // types that disagree. The fingerprint remains the routing authority.
+  string request_type = 11;
+  string reply_type = 12;
+  // Explicit child-capability authority for a handler of this capability.
+  // Empty means it cannot delegate; this is a policy, not an ambient worker
+  // credential grant.
+  repeated string delegates = 13;
+  // resumable declares that a handler of this capability replays from a
+  // durable journal/checkpoint after an interruption (contract §5:
+  // "declared continuation-capable handler"). It is the typed continuation
+  // marker: only a resumable handler may park a parent attempt on a delegated
+  // child (RequireDependency). Name-based allow-lists are not a contract.
+  bool resumable = 14;
+  // cancellation_policy is what happens to this task's delegated children when
+  // the task itself is cancelled by an operator (or expires by deadline):
+  //   "" / "detach"           - children outlive the parent (default; a
+  //                              cancelled parent's wait ends, children run on)
+  //   "owned_descendants"     - children created by this task are owned; when
+  //                              the parent is cancelled and no other live
+  //                              parent depends on a child, the child is
+  //                              cancelled too (binding cancel_when_unreferenced)
+  // Attempt loss, approval waits and dependency waits never cascade: they do
+  // not cancel the parent row (contract §5, grand-plan Phase 3).
+  string cancellation_policy = 15;
+}
+
+message Advert {
+  string worker_id = 1;  // "<node>.<boot_id>"
+  string node = 2;
+  string boot_id = 3;    // new per process start; invalidates every reservation
+  string build = 4;      // git describe of the worker binary
+  Resources total = 5;
+  Resources free = 6;    // refreshed on heartbeat; hint, not reservation ledger
+  repeated Capability caps = 7;
+  uint32 max_concurrency = 8;
+  bool draining = 9;
+  // A bloom filter over the content addresses this node's CAS already holds,
+  // read by §8's locality term (BLUEPRINT §11). Fixed 1 KiB, k=4; the geometry
+  // is object.Bloom's and a summary of any other length is not read.
+  //
+  // §11 puts it in `attrs["cas.bloom"]`, but an Advert has no attrs map — only
+  // a Capability does, and the CAS is a fact about the node, not about one
+  // capability. One typed field rather than a map plus a base64 string.
+  bytes cas_bloom = 10;
+}

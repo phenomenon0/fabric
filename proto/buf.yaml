@@ -1,0 +1,22 @@
+# Regenerate with buf v1.72.0 + protoc-gen-go v1.36.12 (BLUEPRINT §10):
+#   go install github.com/bufbuild/buf/cmd/buf@v1.72.0
+#   go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+#   make proto
+# protoc is not a fallback here: libprotoc 31.1 rejects edition 2024.
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+  except:
+    # BLUEPRINT §10/§18 fix the package at fabric.v0; buf's PACKAGE_VERSION_SUFFIX
+    # only accepts v1 and up. The spec wins.
+    - PACKAGE_VERSION_SUFFIX
+    # BLUEPRINT §10 fixes the Kind value names (COMMAND, not KIND_COMMAND) and
+    # §10 mandates protojson debug output, which emits enum value names — the
+    # prefix would be a wire-visible difference. The spec wins.
+    - ENUM_VALUE_PREFIX
+breaking:
+  use:
+    - FILE

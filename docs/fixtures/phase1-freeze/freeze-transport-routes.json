@@ -1,0 +1,826 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "freeze-transport-routes",
+  "purpose": "Display-transport route fixtures: Wayland region to TV, Mac to TV/iPad, Mac as AirPlay target, Fedora Cast/Miracast sinks, VNC directionality and a multi-sink broadcast with one revoked destination; mock profiles only, matching phase1-fleet.json EX case ids read-only.",
+  "vocabulary": {
+    "transport-route": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "route_id": "ID of the route fixture",
+        "measured": "must be false in this mock pack",
+        "capture_consent": "OS capture consent requirement {required, declared}",
+        "source": "source segment {entity_id, role, transport {protocol, direction, profile_id, protocol_versions[], qos?}}",
+        "hops": "explicit bridge hops {hop_id, bridge_profile_id, input_protocol, output_protocol, enforcer_entity_id}; bridge hops carry the conversion, so per-segment version negotiation is the bridge contract (OPEN F02/F03)",
+        "sinks": "destination segments {destination_id?, entity_id, role, transport {protocol, direction, profile_id, protocol_versions[], qos?}, required}",
+        "membership_policy": "all_required | continue_authorized (multi-sink only)",
+        "revoked_destination_ids": "destinations revoked mid-session in the scenario",
+        "fleet_case_refs": "read-only cross references to phase1-fleet.json case ids (EX01..EX12)"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "rt-valid-ex01-wayland-region-to-tv",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Fedora Wayland region export bridges to the TV cast receiver through an advertised mock bridge (EX01)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex01-wayland-tv",
+        "measured": false,
+        "capture_consent": {
+          "required": true,
+          "declared": true
+        },
+        "source": {
+          "entity_id": "omen.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "wayland_capture_export",
+            "direction": "send",
+            "profile_id": "mock-wayland-export-v1",
+            "protocol_versions": [
+              "0.1"
+            ],
+            "qos": {
+              "profile_id": "mock-wayland_capture_export-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "hops": [
+          {
+            "hop_id": "bridge-tv-1",
+            "bridge_profile_id": "mock-wayland-to-cast",
+            "input_protocol": "wayland_capture_export",
+            "output_protocol": "cast",
+            "enforcer_entity_id": "omen"
+          }
+        ],
+        "sinks": [
+          {
+            "destination_id": "tv-branch",
+            "entity_id": "living-room-tv.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "cast",
+              "direction": "receive",
+              "profile_id": "mock-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-cast-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX01"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex02-mac-full-to-tv",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Mac full-display AirPlay sender to the TV AirPlay receiver; labels imply no protocol support (EX02)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex02-mac-tv",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "airplay",
+            "direction": "send",
+            "profile_id": "mock-airplay-send-v1",
+            "protocol_versions": [
+              "1.0",
+              "1.1"
+            ],
+            "qos": {
+              "profile_id": "mock-airplay-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "tv-branch",
+            "entity_id": "living-room-tv.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0",
+                "1.1"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX02"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex03-mac-window-to-ipad",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Mac window AirPlay sender to the iPad receiver; an incompatible receiver rejects instead of choosing another source (EX03)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex03-mac-ipad",
+        "measured": false,
+        "capture_consent": {
+          "required": true,
+          "declared": true
+        },
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "airplay",
+            "direction": "send",
+            "profile_id": "mock-airplay-send-v1",
+            "protocol_versions": [
+              "1.0",
+              "1.1"
+            ],
+            "qos": {
+              "profile_id": "mock-airplay-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "ipad-branch",
+            "entity_id": "ipad.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0",
+                "1.1"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX03"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex04-mac-as-airplay-target",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Fedora capture reaches the Mac as an AirPlay target only through two explicit mock bridges (EX04)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex04-mac-target",
+        "measured": false,
+        "capture_consent": {
+          "required": true,
+          "declared": true
+        },
+        "source": {
+          "entity_id": "omen.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "wayland_capture_export",
+            "direction": "send",
+            "profile_id": "mock-wayland-export-v1",
+            "protocol_versions": [
+              "0.1"
+            ],
+            "qos": {
+              "profile_id": "mock-wayland_capture_export-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "hops": [
+          {
+            "hop_id": "bridge-1",
+            "bridge_profile_id": "mock-wayland-to-cast",
+            "input_protocol": "wayland_capture_export",
+            "output_protocol": "cast",
+            "enforcer_entity_id": "omen"
+          },
+          {
+            "hop_id": "bridge-2",
+            "bridge_profile_id": "mock-cast-to-airplay",
+            "input_protocol": "cast",
+            "output_protocol": "airplay",
+            "enforcer_entity_id": "omen"
+          }
+        ],
+        "sinks": [
+          {
+            "destination_id": "mac-branch",
+            "entity_id": "mac.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0",
+                "1.1"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX04"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex05a-fedora-cast-sink",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Fedora as a Cast sink variant; the Fedora label implies neither receiver (EX05)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex05a-fedora-cast",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "cast",
+            "direction": "send",
+            "profile_id": "mock-cast-send-v1",
+            "protocol_versions": [
+              "1.0"
+            ],
+            "qos": {
+              "profile_id": "mock-cast-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "fedora-branch",
+            "entity_id": "fedora.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "cast",
+              "direction": "receive",
+              "profile_id": "mock-cast-recv-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-cast-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX05"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex05b-fedora-miracast-sink",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Fedora as a Miracast sink variant; source/sink roles are explicit (EX05)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex05b-fedora-miracast",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "miracast",
+            "direction": "send",
+            "profile_id": "mock-miracast-send-v1",
+            "protocol_versions": [
+              "1.0"
+            ],
+            "qos": {
+              "profile_id": "mock-miracast-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "fedora-branch",
+            "entity_id": "fedora.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "miracast",
+              "direction": "receive",
+              "profile_id": "mock-miracast-recv-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-miracast-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX05"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex06-broadcast-one-revoked",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Multi-sink AirPlay broadcast with continue-authorized membership; the iPad destination is revoked mid-session while TV continues (EX06)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex06-broadcast",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "airplay",
+            "direction": "send",
+            "profile_id": "mock-airplay-send-v1",
+            "protocol_versions": [
+              "1.0",
+              "1.1"
+            ],
+            "qos": {
+              "profile_id": "mock-airplay-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "tv-branch",
+            "entity_id": "living-room-tv.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0",
+                "1.1"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          },
+          {
+            "destination_id": "ipad-branch",
+            "entity_id": "ipad.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0",
+                "1.1"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": false
+          }
+        ],
+        "membership_policy": "continue_authorized",
+        "revoked_destination_ids": [
+          "ipad-branch"
+        ],
+        "fleet_case_refs": [
+          "EX06"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-ex12-vnc-directionality",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "VNC server (send) to VNC client renderer (receive); reception never implies input control (EX12)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-ex12-vnc",
+        "measured": false,
+        "capture_consent": {
+          "required": true,
+          "declared": true
+        },
+        "source": {
+          "entity_id": "vnc.source",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "vnc",
+            "direction": "send",
+            "profile_id": "mock-vnc-server-v1",
+            "protocol_versions": [
+              "0.1"
+            ],
+            "qos": {
+              "profile_id": "mock-vnc-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "vnc-sink-branch",
+            "entity_id": "vnc.sink",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "vnc",
+              "direction": "receive",
+              "profile_id": "mock-vnc-client-v1",
+              "protocol_versions": [
+                "0.1"
+              ],
+              "qos": {
+                "profile_id": "mock-vnc-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX12"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-invalid-ex05-protocol-mismatch",
+      "kind": "transport-route",
+      "expect": "invalid",
+      "reason": "Cast sender to a Miracast-only receiver without an advertised bridge is a protocol mismatch; no assumed conversion (EX05 negative)",
+      "reason_code": "protocol-mismatch",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-invalid-cast-to-miracast",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "cast",
+            "direction": "send",
+            "profile_id": "mock-cast-send-v1",
+            "protocol_versions": [
+              "1.0"
+            ],
+            "qos": {
+              "profile_id": "mock-cast-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "fedora-branch",
+            "entity_id": "fedora.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "miracast",
+              "direction": "receive",
+              "profile_id": "mock-miracast-recv-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-miracast-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX05"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-invalid-conversion-without-bridge",
+      "kind": "transport-route",
+      "expect": "invalid",
+      "reason": "A hop that does not connect to the preceding transport segment claims a conversion it cannot perform (CT17)",
+      "reason_code": "protocol-conversion-without-bridge",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-invalid-conversion",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "cast",
+            "direction": "send",
+            "profile_id": "mock-cast-send-v1",
+            "protocol_versions": [
+              "1.0"
+            ],
+            "qos": {
+              "profile_id": "mock-cast-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "hops": [
+          {
+            "hop_id": "bridge-broken",
+            "bridge_profile_id": "mock-cast-to-airplay",
+            "input_protocol": "airplay",
+            "output_protocol": "airplay",
+            "enforcer_entity_id": "omen"
+          }
+        ],
+        "sinks": [
+          {
+            "destination_id": "mac-branch",
+            "entity_id": "mac.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0",
+                "1.1"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX04"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-invalid-ex01-absent-capture-consent",
+      "kind": "transport-route",
+      "expect": "invalid",
+      "reason": "Region capture requires declared OS capture consent; absence denies start with no fallback (EX01 negative, CT17)",
+      "reason_code": "absent-capture-consent",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-invalid-consent",
+        "measured": false,
+        "capture_consent": {
+          "required": true,
+          "declared": false
+        },
+        "source": {
+          "entity_id": "omen.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "wayland_capture_export",
+            "direction": "send",
+            "profile_id": "mock-wayland-export-v1",
+            "protocol_versions": [
+              "0.1"
+            ],
+            "qos": {
+              "profile_id": "mock-wayland_capture_export-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "hops": [
+          {
+            "hop_id": "bridge-tv-1",
+            "bridge_profile_id": "mock-wayland-to-cast",
+            "input_protocol": "wayland_capture_export",
+            "output_protocol": "cast",
+            "enforcer_entity_id": "omen"
+          }
+        ],
+        "sinks": [
+          {
+            "destination_id": "tv-branch",
+            "entity_id": "living-room-tv.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "cast",
+              "direction": "receive",
+              "profile_id": "mock-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-cast-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX01"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-valid-airplay-version-pair",
+      "kind": "transport-route",
+      "expect": "valid",
+      "reason": "Explicit protocol version negotiation: source offering 1.0+1.1 pairs with a 1.0-only AirPlay sink (CT17)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-valid-airplay-version-pair",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "airplay",
+            "direction": "send",
+            "profile_id": "mock-airplay-send-v1",
+            "protocol_versions": [
+              "1.0",
+              "1.1"
+            ],
+            "qos": {
+              "profile_id": "mock-airplay-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "ipad-branch",
+            "entity_id": "ipad.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX03"
+        ]
+      }
+    },
+    {
+      "fixture_id": "rt-invalid-airplay-version-mismatch",
+      "kind": "transport-route",
+      "expect": "invalid",
+      "reason": "Source advertises only AirPlay 1.1 while the sink supports only 1.0; the route is rejected with no silent fallback (CT17)",
+      "reason_code": "protocol-version-mismatch",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "route_id": "route-invalid-airplay-version-mismatch",
+        "measured": false,
+        "source": {
+          "entity_id": "mac.screen",
+          "role": "capture_source",
+          "transport": {
+            "protocol": "airplay",
+            "direction": "send",
+            "profile_id": "mock-airplay-send-v1",
+            "protocol_versions": [
+              "1.1"
+            ],
+            "qos": {
+              "profile_id": "mock-airplay-qos",
+              "measured": false,
+              "max_latency_ms": 250
+            }
+          }
+        },
+        "sinks": [
+          {
+            "destination_id": "ipad-branch",
+            "entity_id": "ipad.panel",
+            "role": "render_sink",
+            "transport": {
+              "protocol": "airplay",
+              "direction": "receive",
+              "profile_id": "mock-airplay-recv-v1",
+              "protocol_versions": [
+                "1.0"
+              ],
+              "qos": {
+                "profile_id": "mock-airplay-qos",
+                "measured": false,
+                "max_latency_ms": 250
+              }
+            },
+            "required": true
+          }
+        ],
+        "membership_policy": "all_required",
+        "fleet_case_refs": [
+          "EX03"
+        ]
+      }
+    }
+  ]
+}

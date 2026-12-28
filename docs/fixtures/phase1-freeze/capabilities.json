@@ -1,0 +1,596 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "capability",
+  "purpose": "Versioned capability descriptors for the six typed node capability types, plus invalids for wrong version, stale generation, capability!=authorization!=ownership violations, unsupported sharing modes and transport role/direction inconsistencies.",
+  "vocabulary": {
+    "capability": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "capability_id": "ID of the capability descriptor",
+        "entity_id": "ID of the entity that advertises the capability",
+        "type": "capability_type token; must match the envelope capability_type",
+        "type_version": "capability payload schema version; 0.1 at this freeze draft",
+        "observed_generation": "Generation minted by the identity authority for this observed incarnation",
+        "availability": "available | unavailable | unknown | quarantined",
+        "observed_at_ms": "TimeMS the descriptor was observed",
+        "valid_until_ms": "TimeMS the descriptor observation expires",
+        "recheck_generation": "optional authority-reported current generation used to detect stale descriptors",
+        "sharing": "{modes, conflict_groups?, capacity?, preemptible}",
+        "display_capability_id": "display-lease only: referenced display-output descriptor ID",
+        "allocation_modes": "display-lease only: whole_surface | region | layer",
+        "coordinate_spaces": "display-lease only: {space_id, generation, width_px, height_px} entries",
+        "roles": "display-output only: capture_source | render_sink | relay | compositor",
+        "capture_selectors": "display-output only: full_display | window | region",
+        "transports": "display-output only: one directed role per entry {transport_id, protocol, direction, protocol_versions[]?, protocol_profile?, formats[]?, qos?}; qos is the structured object {profile_id, measured:false, max_start_ms?, max_latency_ms?, max_stop_ms?} (bare strings invalid)",
+        "source_generation": "mic/cam only: observed generation of the sensor source",
+        "formats": "mic/cam/broadcast: {media, encoding, optional positive dimensions}",
+        "distribution": "mic/cam only: {modes, conflict_groups?} stream fan-out sharing",
+        "supported_consumer_contracts": "mic/cam only: advertised consumer contract names",
+        "max_stream_lifetime_ms": "mic/cam only: bounded stream lifetime",
+        "execution_host_id": "edge-compute-on-node only: ID of the execution host",
+        "runtimes": "edge-compute-on-node only: advertised runtimes with artifact formats",
+        "models": "edge-compute-on-node only: advertised models (optional in this pack)",
+        "capacity": "edge-compute-on-node only: capacity entries in declared units",
+        "scheduling": "edge-compute-on-node only: {modes, preemptible, enforcement_profile_id, quantum_ms?}",
+        "max_destinations": "broadcast-output only: positive fan-out capacity",
+        "failure_policies": "broadcast-output only: all_required | continue_authorized",
+        "output_capability_refs": "broadcast-output only: advertised destination capability IDs",
+        "route_profile_ids": "broadcast-output only: advertised route profile IDs",
+        "source_media": "broadcast-output only: source media formats"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "cap-valid-display-output-omen-capture",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "valid",
+      "reason": "Capture_source descriptor with wayland_capture_export/send; mock profile only",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "omen.capture",
+        "entity_id": "omen.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": ["omen.screen.allocation"], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "omen.wayland-export", "protocol": "wayland_capture_export", "direction": "send",
+           "protocol_versions": ["0.1"], "protocol_profile": "mock-wayland-export-v1",
+           "formats": [{"media": "video", "encoding": "wayland-shm-mock"}],
+           "qos": {"profile_id": "mock-omen-wayland-qos", "measured": false,
+                   "max_start_ms": 500, "max_latency_ms": 250, "max_stop_ms": 500}}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-valid-display-lease-tv-panel",
+      "kind": "capability",
+      "capability_type": "display-lease",
+      "expect": "valid",
+      "reason": "Display allocation capability: discovery does not itself grant a lease",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "tv.panel.lease",
+        "entity_id": "living-room-tv.panel",
+        "type": "display-lease",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["exclusive"], "conflict_groups": ["tv.panel.allocation"], "preemptible": false},
+        "display_capability_id": "tv.receive",
+        "allocation_modes": ["whole_surface"],
+        "coordinate_spaces": [
+          {"space_id": "tv.surface", "generation": "mock-g1", "width_px": 3840, "height_px": 2160}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-valid-mic-stream-mic-b",
+      "kind": "capability",
+      "capability_type": "mic-stream",
+      "expect": "valid",
+      "reason": "Independently addressable mic-B: exclusive capture with authorized fan-out distribution",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "mic-B.stream",
+        "entity_id": "mic-B",
+        "type": "mic-stream",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["exclusive"], "conflict_groups": ["mic-B.capture"], "preemptible": false},
+        "source_generation": "mock-g1",
+        "formats": [{"media": "audio", "encoding": "opus-mock"}],
+        "distribution": {"modes": ["fanout"], "conflict_groups": []},
+        "supported_consumer_contracts": ["stream-fanout-v1"],
+        "max_stream_lifetime_ms": 3600000
+      }
+    },
+    {
+      "fixture_id": "cap-valid-cam-stream-node-x",
+      "kind": "capability",
+      "capability_type": "cam-stream",
+      "expect": "valid",
+      "reason": "Observation source descriptor; local inference is a separate consumer contract",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "node-x.camera",
+        "entity_id": "node-x.cam",
+        "type": "cam-stream",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["exclusive"], "conflict_groups": ["node-x.cam.capture"], "preemptible": false},
+        "source_generation": "mock-g1",
+        "formats": [{"media": "video", "encoding": "raw-rgb-mock", "width_px": 1280, "height_px": 720}],
+        "distribution": {"modes": ["fanout"], "conflict_groups": []},
+        "supported_consumer_contracts": ["on-node-inference-v1"],
+        "max_stream_lifetime_ms": 3600000
+      }
+    },
+    {
+      "fixture_id": "cap-valid-edge-compute-node-x",
+      "kind": "capability",
+      "capability_type": "edge-compute-on-node",
+      "expect": "valid",
+      "reason": "Node-hosted compute with an advertised enforced runtime; compute grants no sensor access",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "node-x.compute",
+        "entity_id": "node-x",
+        "type": "edge-compute-on-node",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["time_sliced"], "conflict_groups": ["node-x.compute"], "preemptible": true},
+        "execution_host_id": "node-x",
+        "runtimes": [
+          {"runtime_id": "mock-infer-v1", "version": "0.1.0", "artifact_formats": ["tar-mock"],
+           "sandbox_profile": "mock-sandbox-1", "supported_io_contracts": ["cam-stream-v1", "display-v1"]}
+        ],
+        "capacity": [
+          {"unit": "concurrent_jobs", "amount": 2},
+          {"unit": "memory_bytes", "amount": 268435456}
+        ],
+        "scheduling": {"modes": ["reserved", "time_sliced"], "preemptible": true,
+                       "quantum_ms": 20, "enforcement_profile_id": "mock-enforced-slice-v1"}
+      }
+    },
+    {
+      "fixture_id": "cap-valid-broadcast-node-x",
+      "kind": "capability",
+      "capability_type": "broadcast-output",
+      "expect": "valid",
+      "reason": "Broadcast capability: fan-out with per-destination authority belongs to leases, not the descriptor",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "node-x.broadcast",
+        "entity_id": "node-x",
+        "type": "broadcast-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": ["node-x.broadcast"], "preemptible": false},
+        "max_destinations": 2,
+        "failure_policies": ["all_required", "continue_authorized"],
+        "output_capability_refs": ["node-x.render", "tv.receive"],
+        "route_profile_ids": ["mock-derived-result-to-airplay"],
+        "source_media": [{"media": "inference_result", "encoding": "json-overlay-mock"}]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-wrong-schema-version",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "Descriptor carries an unknown contract schema version; admission must fail before effects (CT01)",
+      "reason_code": "wrong-schema-version",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.2",
+        "capability_id": "cap-invalid-schema",
+        "entity_id": "omen.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "wayland_capture_export", "direction": "send"}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-wrong-type-version",
+      "kind": "capability",
+      "capability_type": "mic-stream",
+      "expect": "invalid",
+      "reason": "Unsupported capability payload version must be rejected before effects (CT01)",
+      "reason_code": "wrong-type-version",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-type-version",
+        "entity_id": "mic-A",
+        "type": "mic-stream",
+        "type_version": "9.9",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["exclusive"], "conflict_groups": [], "preemptible": false},
+        "source_generation": "mock-g1",
+        "formats": [{"media": "audio", "encoding": "opus-mock"}],
+        "distribution": {"modes": ["fanout"], "conflict_groups": []},
+        "max_stream_lifetime_ms": 3600000
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-claims-authorization",
+      "kind": "capability",
+      "capability_type": "cam-stream",
+      "expect": "invalid",
+      "reason": "Descriptor embeds an authorized-consumers list; capability discovery must not grant access",
+      "reason_code": "capability-claims-authorization",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-authz",
+        "entity_id": "node-x.cam",
+        "type": "cam-stream",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["exclusive"], "conflict_groups": [], "preemptible": false},
+        "source_generation": "mock-g1",
+        "formats": [{"media": "video", "encoding": "raw-rgb-mock"}],
+        "distribution": {"modes": ["fanout"], "conflict_groups": []},
+        "authorized_consumers": ["job-infer-x"]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-claims-ownership",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "Descriptor names an owner; a capability is not an ownership claim (capability != ownership)",
+      "reason_code": "capability-claims-ownership",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-owner",
+        "entity_id": "omen.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "wayland_capture_export", "direction": "send"}
+        ],
+        "owner_principal_id": "fleethub"
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-unsupported-sharing-mode",
+      "kind": "capability",
+      "capability_type": "mic-stream",
+      "expect": "invalid",
+      "reason": "Descriptor advertises an undeclared sharing mode; sharing modes are a closed vocabulary",
+      "reason_code": "unsupported-sharing-mode",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-sharing",
+        "entity_id": "mic-C",
+        "type": "mic-stream",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["exclusive"], "conflict_groups": [], "preemptible": false},
+        "source_generation": "mock-g1",
+        "formats": [{"media": "audio", "encoding": "opus-mock"}],
+        "distribution": {"modes": ["fanout", "quantum_shared"], "conflict_groups": []},
+        "max_stream_lifetime_ms": 3600000
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-stale-generation",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "Observed generation is older than the authority-reported incarnation; stale descriptors fail dispatch",
+      "reason_code": "stale-generation",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-stale",
+        "entity_id": "mac.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "recheck_generation": "mock-g2",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "airplay", "direction": "send", "protocol_versions": ["1.0-mock"]}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-role-direction-vnc-server-as-sink",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "VNC server is the screen source (send); listing it under a render_sink role is a role/direction inconsistency",
+      "reason_code": "role-direction-inconsistent",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-vnc-sink",
+        "entity_id": "vnc.source",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["render_sink"],
+        "capture_selectors": ["window"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "vnc", "direction": "send", "protocol_versions": ["0.1-mock"]}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-role-direction-airplay-sender-as-receiver",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "AirPlay sender is a capture_source; an airplay/receive entry on a sender role is direction-inconsistent",
+      "reason_code": "role-direction-inconsistent",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-airplay-recv",
+        "entity_id": "mac.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "airplay", "direction": "receive", "protocol_versions": ["1.0-mock"]}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-time-slice-without-enforcement",
+      "kind": "capability",
+      "capability_type": "edge-compute-on-node",
+      "expect": "invalid",
+      "reason": "Time-slicing is admitted only for an advertised runtime that enforces its capacity/QoS/preemption contract",
+      "reason_code": "time-slice-without-enforcement",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-slice",
+        "entity_id": "node-y",
+        "type": "edge-compute-on-node",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["time_sliced"], "conflict_groups": [], "preemptible": true},
+        "execution_host_id": "node-y",
+        "runtimes": [
+          {"runtime_id": "mock-enforced-slice-v1", "version": "0.1.0", "artifact_formats": ["tar-mock"]}
+        ],
+        "capacity": [{"unit": "concurrent_jobs", "amount": 2}],
+        "scheduling": {"modes": ["reserved", "time_sliced"], "preemptible": true, "quantum_ms": 20}
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-unsupported-required-field",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "Unsupported required field is not in the declared vocabulary; strict validation rejects unknown discriminators",
+      "reason_code": "unknown-field",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-unknown-field",
+        "entity_id": "omen.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "wayland_capture_export", "direction": "send"}
+        ],
+        "hdcp_enforced": true
+      }
+    },
+    {
+      "fixture_id": "cap-valid-display-output-relay-role",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "valid",
+      "reason": "A relay-role display entity forwards between hops in both directions; relay never implies protocol conversion (matrix J3 / taxonomy 6.1)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "relay-hub.display-relay",
+        "entity_id": "relay-hub-1",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": ["relay-hub-1.forward"], "preemptible": false},
+        "roles": ["relay"],
+        "transports": [
+          {"transport_id": "relay-hub.airplay-send", "protocol": "airplay", "direction": "send",
+           "protocol_versions": ["1.0", "1.1"], "protocol_profile": "mock-relay-airplay-v1",
+           "qos": {"profile_id": "mock-relay-airplay-qos", "measured": false, "max_latency_ms": 300}},
+          {"transport_id": "relay-hub.miracast-recv", "protocol": "miracast", "direction": "receive",
+           "protocol_versions": ["1.0"], "protocol_profile": "mock-relay-miracast-v1",
+           "qos": {"profile_id": "mock-relay-miracast-qos", "measured": false, "max_latency_ms": 400}}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-valid-display-output-compositor-role",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "valid",
+      "reason": "A compositor-role display capability arbitrates layered contributors; layout authority remains a separate allocation/grant concern (matrix J3 / taxonomy 6.1)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "room-tv.compositor.cap",
+        "entity_id": "room-tv.compositor",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["partitioned"], "conflict_groups": ["room-tv.compositor.conflict"], "preemptible": false},
+        "roles": ["compositor"],
+        "transports": []
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-role-direction-vnc-server-as-receiver",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "VNC server is the screen source and always exports (send); a vnc-server transport entry with direction receive is role/direction-inconsistent",
+      "reason_code": "role-direction-inconsistent",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-vnc-recv",
+        "entity_id": "vnc.source",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["window"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "vnc", "direction": "receive", "protocol_versions": ["0.1-mock"]}
+        ]
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-compositor-claims-layout-authority",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "A compositor descriptor may advertise the role but must not claim layout authority; layout authority lives in allocations/grants (F04 / matrix J3)",
+      "reason_code": "layout-authority-without-grant",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-layout-auth",
+        "entity_id": "room-tv.compositor",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["partitioned"], "conflict_groups": [], "preemptible": false},
+        "roles": ["compositor"],
+        "transports": [],
+        "layout_authority_id": "layout-authority-1"
+      }
+    },
+    {
+      "fixture_id": "cap-invalid-bare-string-qos",
+      "kind": "capability",
+      "capability_type": "display-output",
+      "expect": "invalid",
+      "reason": "QoS must be the structured object form with measured:false; a bare-string QoS value is rejected (taxonomy 12)",
+      "reason_code": "invalid-field",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "capability_id": "cap-invalid-qos-string",
+        "entity_id": "mac.screen",
+        "type": "display-output",
+        "type_version": "0.1",
+        "observed_generation": "mock-g1",
+        "availability": "available",
+        "observed_at_ms": 1757000000000,
+        "valid_until_ms": 1757003600000,
+        "sharing": {"modes": ["shared_read"], "conflict_groups": [], "preemptible": false},
+        "roles": ["capture_source"],
+        "capture_selectors": ["full_display", "window", "region"],
+        "transports": [
+          {"transport_id": "t1", "protocol": "airplay", "direction": "send",
+           "protocol_versions": ["1.0"], "qos": "mock-low-latency"}
+        ]
+      }
+    }
+  ]
+}

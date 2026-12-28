@@ -1,0 +1,36 @@
+edition = "2024";
+
+package fabric.v0;
+
+import "google/protobuf/go_features.proto";
+
+option go_package = "github.com/phenomenon0/fabric/proto/fabric/v0;fabricv0";
+option features.field_presence = IMPLICIT;
+option features.(pb.go).api_level = API_OPEN;  // BLUEPRINT §15.1 struct literals
+
+// The request/reply pair of `agent.run`, the capability that hosts an agentd
+// runtime on the fabric (BLUEPRINT §17 row 5, NORTHSTAR.md).
+//
+// It lives in the frozen v0 module for the same reason probe.proto and
+// llm.proto do: the capability is one contract and a caller must not import a
+// node's adapter package to speak to it (Invariant VI). The run's *journal*
+// is not this wire: the single-truth decision is that the run's semantic
+// events are rows in the run task's task_events ledger, so their payloads
+// ride the journal's opaque payload_json with agentd's per-run dedupe keys —
+// typed run-event protos are a later refinement, not a row-5 requirement.
+//
+// The field set here is deliberately v0-minimal; additive evolution is a
+// non-breaking wire change and C3/C4 will grow it as the adapter's real needs
+// land (workspace/ObjectRef inputs ride TaskOption.Inputs, not this message).
+
+message RunRequest {
+  string prompt = 1;     // the user query that starts the run
+  uint32 max_steps = 2;  // cap on loop steps; 0 = the runtime's default
+  string model = 3;      // model constraint; empty = placement decides (§8)
+}
+
+message RunReply {
+  string summary = 1;  // the run's final assistant text
+  uint32 steps = 2;    // steps the run took
+  string status = 3;   // "completed" | "failed" | "cancelled" | "blocked"
+}

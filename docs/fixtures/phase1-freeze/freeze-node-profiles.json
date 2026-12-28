@@ -1,0 +1,331 @@
+{
+  "fixture_schema": "fabric.phase1-freeze/v0.1",
+  "contract_schema": "fabric.contracts/v0.1",
+  "evidence": "draft-mock-only",
+  "family": "freeze-node-profiles",
+  "purpose": "Freeze-fixture node profiles: a compute-only host, a gateway-served I/O-only resource and a mixed I/O+compute node, all mock/design fixtures with measured=false, cross-referencing phase1-fleet.json case ids read-only.",
+  "vocabulary": {
+    "node-profile": {
+      "doc_fields": {
+        "schema_version": "contract schema version, must equal fabric.contracts/v0.1",
+        "node_profile_id": "ID of the profile fixture",
+        "entity_id": "fleet entity the profile describes",
+        "profile_kind": "compute-only | io-only | mixed-io-compute",
+        "vendor_label": "non-semantic vendor metadata",
+        "measured": "must be false in this mock pack",
+        "relationships": "entity relationships: {relation, object_entity_id, object_vendor_id?}; cross-vendor relationships are valid (no vendor-equality rule)",
+        "capabilities": "advertised capabilities: {capability_id, capability_type, available}",
+        "absent_capability_types": "capability types explicitly not advertised",
+        "gateway_entity_id": "io-only: access gateway serving the resource",
+        "fleet_case_refs": "read-only cross references to phase1-fleet.json case ids (EX01..EX12)",
+        "vendor_id": "vendor label of the profile entity (mock-vendor-A | mock-vendor-B); both labels must appear across the family (CT03 two-vendor story)",
+        "model": "model/hardware tag of the profile entity (non-semantic metadata)"
+      }
+    }
+  },
+  "fixtures": [
+    {
+      "fixture_id": "fp-valid-compute-only-headless",
+      "kind": "node-profile",
+      "profile_kind": "compute-only",
+      "expect": "valid",
+      "reason": "Headless host advertises only edge compute; requesting a local display must fail compatibility without class-based exclusion (EX09)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-headless-1",
+        "entity_id": "headless-host",
+        "profile_kind": "compute-only",
+        "vendor_label": "mock-vendor-A",
+        "measured": false,
+        "capabilities": [
+          {
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "display-output",
+          "display-lease",
+          "mic-stream",
+          "cam-stream",
+          "broadcast-output"
+        ],
+        "fleet_case_refs": [
+          "EX09"
+        ],
+        "vendor_id": "mock-vendor-A",
+        "model": "headless-model-1"
+      }
+    },
+    {
+      "fixture_id": "fp-valid-io-only-gateway-mic",
+      "kind": "node-profile",
+      "profile_kind": "io-only",
+      "expect": "valid",
+      "reason": "Gateway-served mic has stable identity and I/O capability but no compute descriptor; gateway is not the sensor's local host (EX10)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-usb-mic-1",
+        "entity_id": "usb-mic",
+        "profile_kind": "io-only",
+        "vendor_label": "mock-vendor-B",
+        "measured": false,
+        "relationships": [
+          {
+            "relation": "attached_to",
+            "object_entity_id": "host-z"
+          },
+          {
+            "relation": "served_via",
+            "object_entity_id": "gateway-q"
+          }
+        ],
+        "capabilities": [
+          {
+            "capability_id": "usb-mic.stream",
+            "capability_type": "mic-stream",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "edge-compute-on-node",
+          "display-output",
+          "display-lease",
+          "cam-stream",
+          "broadcast-output"
+        ],
+        "gateway_entity_id": "gateway-q",
+        "fleet_case_refs": [
+          "EX10"
+        ],
+        "vendor_id": "mock-vendor-B",
+        "model": "usb-mic-model-1"
+      }
+    },
+    {
+      "fixture_id": "fp-valid-mixed-node-x",
+      "kind": "node-profile",
+      "profile_kind": "mixed-io-compute",
+      "expect": "valid",
+      "reason": "Mixed I/O + compute node: camera observation, on-node inference and local render advertise together (EX08, second vendor semantics overlap EX11)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-node-x-1",
+        "entity_id": "node-x",
+        "profile_kind": "mixed-io-compute",
+        "vendor_label": "mock-vendor-A",
+        "measured": false,
+        "relationships": [
+          {
+            "relation": "hosted_by",
+            "object_entity_id": "node-x"
+          }
+        ],
+        "capabilities": [
+          {
+            "capability_id": "node-x.camera",
+            "capability_type": "cam-stream",
+            "available": true
+          },
+          {
+            "capability_id": "node-x.compute",
+            "capability_type": "edge-compute-on-node",
+            "available": true
+          },
+          {
+            "capability_id": "node-x.render",
+            "capability_type": "display-output",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "mic-stream",
+          "display-lease",
+          "broadcast-output"
+        ],
+        "fleet_case_refs": [
+          "EX08",
+          "EX11"
+        ],
+        "vendor_id": "mock-vendor-A",
+        "model": "node-x-model-1"
+      }
+    },
+    {
+      "fixture_id": "fp-invalid-compute-only-with-display",
+      "kind": "node-profile",
+      "profile_kind": "compute-only",
+      "expect": "invalid",
+      "reason": "A compute-only profile must not advertise a display output; unsupported bindings fail without vendor rules (EX09 negatives)",
+      "reason_code": "profile-kind-capability-mismatch",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-invalid-display-1",
+        "entity_id": "headless-host",
+        "profile_kind": "compute-only",
+        "vendor_label": "mock-vendor-A",
+        "measured": false,
+        "capabilities": [
+          {
+            "capability_id": "headless.compute",
+            "capability_type": "edge-compute-on-node",
+            "available": true
+          },
+          {
+            "capability_id": "phantom.display",
+            "capability_type": "display-output",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "mic-stream",
+          "cam-stream"
+        ],
+        "fleet_case_refs": [
+          "EX09"
+        ],
+        "vendor_id": "mock-vendor-A",
+        "model": "headless-model-phantom-1"
+      }
+    },
+    {
+      "fixture_id": "fp-invalid-io-only-with-compute",
+      "kind": "node-profile",
+      "profile_kind": "io-only",
+      "expect": "invalid",
+      "reason": "A gateway-served I/O resource must not claim an on-node compute runtime; compute placement and authority stay separate (EX10)",
+      "reason_code": "profile-kind-capability-mismatch",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-invalid-compute-1",
+        "entity_id": "usb-mic",
+        "profile_kind": "io-only",
+        "vendor_label": "mock-vendor-B",
+        "measured": false,
+        "relationships": [
+          {
+            "relation": "served_via",
+            "object_entity_id": "gateway-q"
+          }
+        ],
+        "capabilities": [
+          {
+            "capability_id": "usb-mic.stream",
+            "capability_type": "mic-stream",
+            "available": true
+          },
+          {
+            "capability_id": "phantom.infer",
+            "capability_type": "edge-compute-on-node",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "display-output"
+        ],
+        "gateway_entity_id": "gateway-q",
+        "fleet_case_refs": [
+          "EX10"
+        ],
+        "vendor_id": "mock-vendor-B",
+        "model": "usb-mic-model-phantom-1"
+      }
+    },
+    {
+      "fixture_id": "fp-invalid-measured-claim",
+      "kind": "node-profile",
+      "profile_kind": "mixed-io-compute",
+      "expect": "invalid",
+      "reason": "No fixture in this pack may claim measured hardware support; measured=true is rejected (draft-mock-only evidence)",
+      "reason_code": "measured-claim",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-invalid-measured-1",
+        "entity_id": "node-x",
+        "profile_kind": "mixed-io-compute",
+        "vendor_label": "mock-vendor-A",
+        "measured": true,
+        "capabilities": [
+          {
+            "capability_id": "node-x.compute",
+            "capability_type": "edge-compute-on-node",
+            "available": true
+          },
+          {
+            "capability_id": "node-x.camera",
+            "capability_type": "cam-stream",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "mic-stream",
+          "display-lease"
+        ],
+        "fleet_case_refs": [
+          "EX08"
+        ],
+        "vendor_id": "mock-vendor-A",
+        "model": "node-x-model-1"
+      }
+    },
+    {
+      "fixture_id": "fp-valid-cross-vendor-relations",
+      "kind": "node-profile",
+      "profile_kind": "mixed-io-compute",
+      "expect": "valid",
+      "reason": "Two-vendor relationship graph: a vendor-A mixed node hosted by a vendor-B host and attached to a vendor-B camera passes relationship validation (CT03)",
+      "mock": true,
+      "doc": {
+        "schema_version": "fabric.contracts/v0.1",
+        "node_profile_id": "profile-cross-vendor-1",
+        "entity_id": "flt.edge-1",
+        "profile_kind": "mixed-io-compute",
+        "vendor_label": "mock-vendor-A",
+        "vendor_id": "mock-vendor-A",
+        "model": "edge-node-model-2",
+        "measured": false,
+        "relationships": [
+          {
+            "relation": "hosted_by",
+            "object_entity_id": "flt.host-b",
+            "object_vendor_id": "mock-vendor-B"
+          },
+          {
+            "relation": "attached_to",
+            "object_entity_id": "flt.camera-b",
+            "object_vendor_id": "mock-vendor-B"
+          }
+        ],
+        "capabilities": [
+          {
+            "capability_id": "flt.edge-1.compute",
+            "capability_type": "edge-compute-on-node",
+            "available": true
+          },
+          {
+            "capability_id": "flt.edge-1.cam",
+            "capability_type": "cam-stream",
+            "available": true
+          }
+        ],
+        "absent_capability_types": [
+          "mic-stream",
+          "display-output",
+          "display-lease",
+          "broadcast-output"
+        ],
+        "fleet_case_refs": [
+          "EX08",
+          "EX11"
+        ]
+      }
+    }
+  ]
+}
